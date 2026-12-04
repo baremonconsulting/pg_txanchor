@@ -6,7 +6,7 @@
 | D2 | Narrow MVP. VM or storage snapshot restore and clones are unsupported. The operator designates the authoritative branch together with PostgreSQL timeline history. Divergent nodes are rebuilt from the authoritative source. No external epoch or fencing service in the MVP. |
 | D3 | v1 supports direct PostgreSQL connections only. Session and transaction pooling can be added only after a separate end-to-end proof. |
 | D4 | A release requires Jan's explicit manual GO after TXA-9 and a review of the evidence. Green CI never releases. |
-| D5 | Open – owner decision pending |
+| D5 | `A` allows INSERT, UPDATE and DELETE on ordinary permanent heap tables free of user triggers, rules and partitioning. With `D5-FK=prove`, foreign-key cases qualify after a separate successful proof. |
 | D6 | Open – owner decision pending |
 | D7 | Open – owner decision pending |
 | P1 | The copyright notice is `Copyright (c) 2026, Baremon s.r.o.`. |

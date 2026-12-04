@@ -14,7 +14,7 @@ jobs:
       PRIMARY_PORT: "55491"
       STANDBY_PORT: "55492"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Configure isolated paths
         run: |
@@ -29,7 +29,7 @@ jobs:
           sudo apt-get install -y bison flex libicu-dev libipc-run-perl libreadline-dev libssl-dev zlib1g-dev
 
       - name: Run repository contract tests
-        run: python3 -m unittest -v test/test_txa1_contract.py
+        run: python3 -m unittest discover -v -s test -p 'test_*.py'
 
       - name: Build pinned PostgreSQL 19
         run: |

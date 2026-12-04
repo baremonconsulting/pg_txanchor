@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   build-test-pg19:
     runs-on: ubuntu-24.04
@@ -15,7 +18,7 @@ jobs:
       PRIMARY_PORT: "55491"
       STANDBY_PORT: "55492"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Configure isolated paths
         run: |
@@ -72,7 +75,7 @@ jobs:
 
       - name: Upload lab evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: pg-txanchor-lab-evidence
           path: ${{ env.LAB_ROOT }}/evidence

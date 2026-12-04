@@ -1,0 +1,43 @@
+{
+  "controls_runs": 1,
+  "false_diverged": 0,
+  "false_satisfied": 0,
+  "independent_writer_systems": 20,
+  "outcomes": {
+    "AUTHORITY_UNKNOWN": 2,
+    "CLUSTER_MISMATCH": 102,
+    "DIVERGED": 1395,
+    "HISTORY_UNKNOWN": 12,
+    "NOT_COVERED": 2031,
+    "SATISFIED": 16729,
+    "TOPOLOGY_CHANGED": 4341,
+    "UNSUPPORTED": 103,
+    "completed_only_false_acceptances": 2031,
+    "lossy_numeric_false_acceptances": 1395,
+    "source_anchors": 2415
+  },
+  "result": "PASS",
+  "runs_per_core_case": 20,
+  "seeds": [
+    41031,
+    41032,
+    41033,
+    41034,
+    41035,
+    41036,
+    41037,
+    41038,
+    41039,
+    41040,
+    41041,
+    41042,
+    41043,
+    41044,
+    41045,
+    41046,
+    41047,
+    41048,
+    41049,
+    41050
+  ]
+}

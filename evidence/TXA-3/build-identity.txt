@@ -1,0 +1,15 @@
+seed=41031
+runs=20
+jobs=2
+port=55801
+pg_source=/home/azureuser/txa3-lineage.j1ykgI/pg-source
+postgresql_commit=5c839a2a08b9b87a349be97371fac6c5a2873b10
+2026-12-04T10:43:34Z
+Linux 7.0.0-1020-azure x86_64
+ '--prefix=/home/azureuser/pg_txanchor-txa1/.lab-build/pg/REL_19_0' '--enable-debug' '--enable-cassert' '--enable-tap-tests' '--with-openssl'
+postgres (PostgreSQL) 19.0
+e5cb4491cfdb8f7db3b148106759ddf777890c6e7cf45e10678ee1a04d40b449  /home/azureuser/txa3-lineage.j1ykgI/pg19/bin/postgres
+47564dead7761dde30089748785a3fa80ed28cbe7b43afd999d88ff2221ed5e0  /home/azureuser/txa3-lineage.j1ykgI/pg19/bin/pg_waldump
+daa7163fe63dce7e7fe60014961379c6bfc9ffddf0a8dbfb5fbe6bf2992d57db  /home/azureuser/txa3-lineage.j1ykgI/pg19/lib/postgresql/pg_txanchor.so
+TXA3_GDB=/home/azureuser/txa3-lineage.j1ykgI/packages/root/usr/bin/gdb
+TXA3_GDB_PREFIX=sudo -n timeout -k 5s 85s env LD_LIBRARY_PATH=/home/azureuser/txa3-lineage.j1ykgI/packages/root/usr/lib/x86_64-linux-gnu

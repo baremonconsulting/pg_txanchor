@@ -22,6 +22,3 @@ evidence/TXA-2/final/extension.sha256
 evidence/TXA-2/final/installcheck.log
 evidence/TXA-2/final/lab-identity.txt
 evidence/TXA-2/final/lab.conf
-evidence/TXA-3/build-identity.txt
-evidence/TXA-3/pgxs-installcheck.log
-evidence/TXA-3/result.md

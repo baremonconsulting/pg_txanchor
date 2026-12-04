@@ -5,8 +5,9 @@ import shutil
 import subprocess
 from dataclasses import replace
 
+from capture_boundaries import configure
 from capture_oracle import Lab, lsn_text, need_oracle, query, require, value
-from lineage import Authority, Point, history_bytes
+from lineage import COVERED, coverage, history_bytes, release
 from lineage_lab import add_anchors, advance, observational_read, recovery_options
 
 
@@ -44,24 +45,43 @@ def history_cases(fixture, reader, authority, common, new):
 def rejoin_control(fixture, stale, writer, authority, common):
     isolated = fixture.copy_node(stale.data, "rejoin-control", **recovery_options(upstream=writer))
     require((isolated.data / "standby.signal").exists(), "old standby evidence does not retain standby mode")
+    startup = "started"
+    startup_log = fixture.evidence.path / "rejoin-control.log"
+    markers = ("is ready to accept read-only connections",)
     try:
         # A failed startup is also a negative control when PostgreSQL positively
         # attributes it to the old divergent recovery position.
         fixture.start(isolated)
     except subprocess.CalledProcessError:
         fixture.stop(isolated)
-        log = (fixture.evidence.path / "rejoin-control.log").read_text()
-        need_oracle(any(phrase in log for phrase in ("not a child of this server's history",
-                                                     "requested timeline", "unexpected timeline ID")),
+        startup = "rejected"
+        markers = ("not a child of this server's history", "requested timeline", "unexpected timeline ID")
+        log = startup_log.read_text()
+        need_oracle(any(phrase in log for phrase in markers),
                     "T23 replica stopped without an independently explained timeline failure")
-        fixture.evidence.status("T23", outcome="startup rejected divergent rejoin",
-                                node=isolated.name)
-        return
+        # Keep the startup log and observe the same storage offline on its
+        # original timeline if PostgreSQL rejects the rejoin at startup.
+        configure(isolated.data, **recovery_options(),
+                  recovery_target_timeline=str(common[-1].origin.tli))
+        isolated = replace(isolated, name="rejoin-offline")
+        fixture.start(isolated)
+    sample = fixture.await_replay(isolated, common[-1].end + 1, common[-1].origin.tli)
+    need_oracle(sample.completed.end > common[-1].end, "T23 lost its divergent replay witness")
     before, _, _ = observational_read(fixture, "T23", isolated, authority, common,
                                        "UNSUPPORTED", unsupported=True)
-    require(before.completed.tli == 1 and before.completed.end > common[-1].end,
-            "T23 control lost the divergent replay witness")
+    need_oracle(before.completed.tli == common[-1].origin.tli and before.completed.end > common[-1].end,
+                "T23 read did not see the divergent replay position")
+    observational_read(fixture, "T23-undesignated", isolated, authority, common, "AUTHORITY_UNKNOWN")
+    designated = replace(authority, endpoints=authority.endpoints | {isolated.port})
+    observational_read(fixture, "T23-designated", isolated, designated, common, "TOPOLOGY_CHANGED")
     fixture.stop(isolated)
+    raw_log = startup_log.read_bytes()
+    witness = next((line for line in raw_log.decode().splitlines()
+                    if any(phrase in line for phrase in markers)), None)
+    need_oracle(witness is not None, "T23 lacks the PostgreSQL startup witness")
+    fixture.evidence.save("rejoin", dict(case="T23", startup=startup, target=isolated.name,
+                          startup_log=startup_log.name, endpoint=isolated.port, witness=witness,
+                          startup_log_sha256=hashlib.sha256(raw_log).hexdigest()))
 
 
 def reused_timeline(fixture, replica, old_authority, clone_authority, anchors):
@@ -79,6 +99,39 @@ def reused_timeline(fixture, replica, old_authority, clone_authority, anchors):
                           false_strict_tli=len(rows)))
 
 
+def reused_anchor(fixture, reader, authority, foreign):
+    timeline = foreign.origin.tli
+    approved = authority.history.branch(timeline)
+    need_oracle(timeline == authority.history.tli == 2 and approved is not None and
+                approved[2] != foreign.origin.forks, "T17b-anchor did not reuse a conflicting timeline")
+    need_oracle(approved[0] <= foreign.start < foreign.end <= approved[1],
+                "T17b-anchor record interval is outside the authoritative branch")
+    fixture.await_replay(reader, foreign.end, timeline)
+    before, after, (row,) = observational_read(
+        fixture, "T17b-anchor", reader, authority, [foreign], "HISTORY_UNKNOWN", compare_v1=True,
+    )
+    need_oracle(all(sample.completed.tli == timeline and sample.completed.end >= foreign.end
+                    for sample in (before, after)), "T17b-anchor lacks completed replay coverage")
+    need_oracle(row["receipt"] is None, "T17b-anchor unexpectedly found the other branch's receipt")
+    comparison = row["baseline"]
+    require(comparison["numeric"] and comparison["strict_tli"] and
+            comparison["token_fields_only"] == "SATISFIED", "T17b-anchor baselines did not accept")
+    fixture.evidence.save("history-conflict", dict(case="T17b-anchor", authority=approved[2],
+                          clone=foreign.origin.forks, request=foreign.request))
+
+
+def limitation_witnesses(fixture, label, authority, before, after, anchors, rows):
+    designated = replace(authority, endpoints=authority.endpoints | {after.endpoint})
+    initial = replace(before, unsupported=False)
+    final = replace(after, unsupported=False)
+    for anchor, row in zip(anchors, rows, strict=True):
+        pre = coverage(designated, initial, anchor)
+        verdict = release(designated, initial, final, anchor) if pre == COVERED else pre
+        fixture.evidence.save("limitations", dict(case=label, request=anchor.request,
+                              verdict=verdict, receipt=row["receipt"]))
+        require(verdict == "SATISFIED", f"{label} declared-endpoint witness did not verify")
+
+
 def identical_timeline(fixture, base, prefix, original_writer, old_authority, fork, unique, seed):
     clone = fixture.promote_archive(base, "identical-writer", prefix, fork)
     before = fixture.authority(clone, [])
@@ -94,11 +147,13 @@ def identical_timeline(fixture, base, prefix, original_writer, old_authority, fo
     fixture.seal(clone, archive, 2, fresh.end)
     reader = fixture.standby(base, "identical-standby", archive=archive, upstream=clone)
     fixture.await_replay(reader, fresh.end, 2)
-    _, _, rows = observational_read(fixture, "T17c", reader, old_authority,
-                                      [unique, fork], "AUTHORITY_UNKNOWN")
+    anchors = [unique, fork]
+    initial, final, rows = observational_read(fixture, "T17c", reader, old_authority,
+                                              anchors, "AUTHORITY_UNKNOWN")
     require(rows[0]["receipt"] is None and rows[1]["receipt"] is not None and
             rows[0]["baseline"]["numeric"] and rows[0]["baseline"]["strict_tli"],
             "T17c lacked a unique missing commit, shared ancestor or baseline sensitivity")
+    limitation_witnesses(fixture, "T17c", old_authority, initial, final, anchors, rows)
     fixture.evidence.save("identical-history", dict(case="T17c", sha256=hashlib.sha256(ours).hexdigest(),
                           history=ours.decode(), unique=unique.request, shared=fork.request))
     fixture.stop(reader)
@@ -157,10 +212,12 @@ def incarnation_controls(fixture, old_authority, common, seed):
     replica = fixture.standby(fixture.backup(restored, "snapshot-base"),
                               "snapshot-standby", upstream=restored)
     fixture.await_replay(replica, child.end, authority.history.tli)
-    _, _, rows = observational_read(fixture, "T34b", replica, authority, [original, shared],
-                                      "UNSUPPORTED", unsupported=True)
+    anchors = [original, shared]
+    initial, final, rows = observational_read(fixture, "T34b", replica, authority, anchors,
+                                               "UNSUPPORTED", unsupported=True)
     require(rows[0]["baseline"]["numeric"] and rows[0]["baseline"]["strict_tli"] and
             rows[0]["receipt"] is None and rows[1]["receipt"] is not None,
             "T34b lacks numeric sensitivity and retained shared receipt")
+    limitation_witnesses(fixture, "T34b", authority, initial, final, anchors, rows)
     fixture.stop(replica)
     fixture.stop(restored)

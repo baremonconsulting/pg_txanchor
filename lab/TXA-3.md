@@ -1,20 +1,20 @@
 # TXA-03 lineage and authority proof
 
-This lab checks the exact-token lineage on PostgreSQL 19.0. It uses TXA-2 to capture logged receipts, a bounded Python history reader and a separate SQL snapshot to verify which receipts are present. The operator designation is part of each fixture and binds the direct loopback endpoints to the authoritative writer. Use TXA-04 for the client and the full protected-read protocol.
+This lab checks exact-token lineage at model level on PostgreSQL 19.0. The Python model uses both replay positions from privileged `pg_stat_recovery` observations and checks the protected snapshot against TXA-2 receipts. The harness supplies the operator's endpoint designation, the anchor's originating branch history, and the COMMIT start LSN from the independent WAL oracle.
 
 ## Run
 
 Build and install the pinned PostgreSQL and extension as in the [lab guide](README.md). The probe needs the assertion/debug build and its clean `REL_19_0` source checkout. It needs Python with psycopg2 and GDB that can attach to the lab's own PostgreSQL startup processes. Set `TXA3_GDB_PREFIX` to an authorized debugger invocation if the lab's ptrace configuration requires it.
 
 ```bash
-export PG_CONFIG="$HOME/.local/pg_txanchor/pg/REL_19_0/bin/pg_config"
-export TXA3_PG_SRC="$HOME/.local/pg_txanchor/src/postgresql-REL_19_0"
-export TXA3_ROOT="$HOME/.local/pg_txanchor/txa3-run-41031"
+export PG_CONFIG="$TXA_BUILD_ROOT/pg/REL_19_0/bin/pg_config"
+export TXA3_PG_SRC="$TXA_BUILD_ROOT/src/postgresql-REL_19_0"
+export TXA3_ROOT="$(mktemp -d /var/tmp/pg_txanchor-txa3.XXXXXX)/proof"
 export TXA3_PORT=55801
 export TXA3_SEED=41031 TXA3_RUNS=20 TXA3_JOBS=2
 make all install PG_CONFIG="$PG_CONFIG"
 ./lab/verify_lineage.sh
-python3 -B lab/audit_lineage.py "$TXA3_ROOT/matrix"
+python3 -B lab/audit_lineage.py "$TXA3_ROOT/matrix" --case-counts "$TXA3_ROOT/case-counts.tsv"
 ```
 
 Choose a fresh root with room for retained clusters and an unused port range. The runner reserves 24 sequential loopback ports per seed. The test topology has one primary and up to two active standbys. Alternate promotion branches and unsupported controls use isolated data directories. The scripts stop their own servers and keep the data, WAL copies and diagnostics.
@@ -23,8 +23,17 @@ The matrix prepares an independently archived original WAL stream and a bounded 
 
 The T35 debugger stops startup after redo of the first out-of-prefix COMMIT and before completed replay publication. The proof compares the protected snapshot's marker receipt with both replay pairs from a separate session. The T14 gate stops before publication of the first new-timeline replay record and measures the received timeline at the downstream standby. These are fixture controls on the stock binary, with the source lines derived from the verified release checkout.
 
+## Branch identity controls
+
+- T16–T16d exercise the bounded Python parser against a fixture directory. The PostgreSQL backend uses its normal history files.
+- T17b presents an untrusted target on a reused timeline number. T17b-anchor reverses the direction and presents an anchor from the conflicting branch to an eligible standby. The token-only comparison adopts the authority's ancestry and uses the encoded end LSN. The independent oracle supplies the actual origin and interval.
+- T23 records three readings on the divergent node. The operator marks the first unsupported. The other readings measure the effect of placing the endpoint outside or inside the declared set. If PostgreSQL refuses the attempted rejoin, the same storage is observed offline on its original timeline and the startup witness is retained.
+- T17c and T34b retain the original operator-based refusals. The lab records separate limitation witnesses by admitting those endpoints and reevaluating the original observations against the actual receipts.
+
 ## Evidence
 
-Each seed records the source anchors and decoded WAL, sealed archive hashes, branch and authority observations, snapshot receipts, comparisons with the baselines and exact outcomes. `audit_lineage.py` reconciles the recorded case results with the original capture records, checks the required cohort sizes and independently checks the replay gate observations. A missing oracle or fixture barrier leaves the run blocked. The baseline comparisons demonstrate sensitivity when numeric or completed-only checks would accept a missing receipt or stale topology.
+Each seed records the source anchors and decoded WAL, sealed archive hashes, branch and authority observations, snapshot receipts, and comparisons with the baselines. `audit_lineage.py` derives lost commits from the recorded fork, counts incorrect candidate verdicts, reports the limitation witnesses separately, and emits `case-counts.tsv` beside `audit.json`. A missing oracle or fixture barrier leaves the run blocked.
+
+The client proof in TXA-4 covers the initial coverage decision, authority configuration and change detection, production endpoint identity, and token transport. TXA-6 covers token v2 and the bounded history and replay checks under application privileges. TXA-7 reruns the evidence against the C validator with varied fork placement and write load. TXA-8 measures extra WAL in the capture path. [Carried-over acceptance items](../docs/decisions.md#carried-over-acceptance-items)
 
 [TXA-03 result](../evidence/TXA-3/result.md) · [Validation matrix](../docs/validation.md)

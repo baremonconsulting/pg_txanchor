@@ -19,7 +19,7 @@ from capture_oracle import (
 )
 from lineage import (
     COVERED, Anchor, Authority, HistoryError, Observation, Point, baselines, coverage, eligibility,
-    history_bytes, parse_history, release,
+    history_bytes, parse_history, release, token_fields_only,
 )
 
 
@@ -262,7 +262,7 @@ def advance(node, end):
 
 def observational_read(fixture, label, node, authority, anchors, expected, *, gate=None,
                        history_dir=None, unsupported=False, marker=None, missing_receipts=False,
-                       log_case=True):
+                       log_case=True, compare_v1=False):
     """Measure protected rows and the release decision in the controlled lab."""
     with node.connection() as conn:
         before = observe(node, conn, history_dir, unsupported)
@@ -301,6 +301,8 @@ def observational_read(fixture, label, node, authority, anchors, expected, *, ga
         comparison = baselines(after, anchor)
         comparison["completed_only"] = (pre == COVERED and
                                         coverage(authority, after, anchor) == COVERED)
+        if compare_v1:
+            comparison["token_fields_only"] = token_fields_only(authority, before, after, anchor)
         item = dict(request=anchor.request, actual=actual, expected=want,
                     origin=anchor.origin.tli, xid=anchor.xid, start=anchor.start,
                     end=anchor.end, receipt=receipt, baseline=comparison)
@@ -309,8 +311,10 @@ def observational_read(fixture, label, node, authority, anchors, expected, *, ga
             fixture.evidence.save("failed-observation", dict(case=label, target=node.name,
                                   before=asdict(before), after=asdict(after), observation=item))
             require(False, f"{label} wanted {want} for {anchor.request}; got {actual}, receipt={receipt}")
-    fixture.evidence.save("observations", dict(case=label, target=node.name, before=asdict(before),
-                          after=asdict(after), observations=outcomes, snapshot=snapshot,
+    scope = dict(system=authority.system, database=authority.database,
+                 history=asdict(authority.history), endpoints=sorted(authority.endpoints))
+    fixture.evidence.save("observations", dict(case=label, target=node.name, authority=scope,
+                          before=asdict(before), after=asdict(after), observations=outcomes, snapshot=snapshot,
                           snapshot_time=time_seen, marker=marker.request if marker else None,
                           marker_receipt=rows.get(marker.request) if marker else None,
                           replay_oracle=asdict(independent) if independent else None))

@@ -12,7 +12,10 @@ from pathlib import Path
 
 from capture_oracle import Evidence, FLUSH_SQL, INSERT_SQL, LOW_XID, Lab, lsn, lsn_text, need_oracle, query, require, value, xid
 from lineage import Point
-from lineage_controls import history_cases, identical_timeline, incarnation_controls, rejoin_control, reused_timeline
+from lineage_controls import (
+    history_cases, identical_timeline, incarnation_controls, rejoin_control, reused_anchor,
+    reused_timeline,
+)
 from lineage_lab import (
     Fixture, SEGMENT, add_anchors, advance, decode, observational_read, observe,
     replay_breakpoint, segment_name,
@@ -190,26 +193,33 @@ def cascading(fixture, base, prefix, relay, writer, fork, common, lost, new):
     return downstream
 
 
-def lossless(fixture, base, full, common, lost, seed, *, conflicting=None):
-    last = lost[-1]
-    outcome = fixture.promote_archive(base, "lossless-writer", full, last)
-    identity = fixture.authority(outcome, [])
+def promote_lossless(fixture, base, full, last):
+    writer = fixture.promote_archive(base, "lossless-writer", full, last)
+    identity = fixture.authority(writer, [])
     need_oracle(identity.history.forks == ((1, last.end),), "T10 did not inherit every old COMMIT")
+    return writer
+
+
+def lossless(fixture, base, full, common, lost, seed, *, writer=None, conflicting=None):
+    if writer is None:
+        writer = promote_lossless(fixture, base, full, lost[-1])
+    else:
+        fixture.start(writer)
     if conflicting:
-        advance(outcome, conflicting[1][-1].end)
-    lab = Lab(fixture.evidence, outcome.data, outcome.port, outcome.db)
-    title = add_anchors(lab, seed, "lossless", 1)
+        advance(writer, conflicting[1][-1].end)
+    lab = Lab(fixture.evidence, writer.data, writer.port, writer.db)
+    latest, = add_anchors(lab, seed, "lossless", 1)
     archive = fixture.path / "lossless-archive"
     shutil.copytree(full, archive)
-    fixture.seal(outcome, archive, 2, title[-1].end)
-    probe = fixture.standby(base, "lossless-standby", archive=archive, upstream=outcome)
-    fixture.await_replay(probe, title[-1].end, 2)
-    authority = fixture.authority(outcome, [probe])
+    fixture.seal(writer, archive, 2, latest.end)
+    probe = fixture.standby(base, "lossless-standby", archive=archive, upstream=writer)
+    fixture.await_replay(probe, latest.end, 2)
+    authority = fixture.authority(writer, [probe])
     observational_read(fixture, "T10", probe, authority, common + lost, "SATISFIED")
     if conflicting:
         reused_timeline(fixture, probe, conflicting[0], authority, conflicting[1])
     fixture.stop(probe)
-    fixture.stop(outcome)
+    fixture.stop(writer)
 
 
 def run_scenario(fixture, random_seed, count, controls):
@@ -222,11 +232,17 @@ def run_scenario(fixture, random_seed, count, controls):
     need_oracle(authority.history.tli == 2 and authority.history.forks == ((1, fork.end),),
                 "B did not promote at the expected parent COMMIT end")
     stale_cases(fixture, stale, authority, common, lost)
+    alternate_writer = foreign = None
     if controls:
         rejoin_control(fixture, stale, authority_writer, authority, common)
+        alternate_writer = promote_lossless(fixture, base, full, lost[-1])
+        alternate_lab = Lab(fixture.evidence, alternate_writer.data,
+                            alternate_writer.port, alternate_writer.db)
+        foreign, = add_anchors(alternate_lab, seed, "foreign-origin", 1)
+        fixture.stop(alternate_writer)
 
     # Keep the new history advancing so the old numeric rule demonstrably accepts lost WAL.
-    advance(authority_writer, watermarks[-1])
+    advance(authority_writer, max(watermarks[-1], foreign.end) if foreign else watermarks[-1])
     writer_lab = Lab(fixture.evidence, authority_writer.data, authority_writer.port, authority_writer.db)
     new = add_anchors(writer_lab, seed, "authority", 2)
     archive = fixture.path / "authority-archive"
@@ -235,6 +251,8 @@ def run_scenario(fixture, random_seed, count, controls):
     reader = fixture.standby(base, "authority-standby", archive=archive, upstream=authority_writer)
     target = fixture.authority(authority_writer, [reader])
     fixture.await_replay(reader, new[-1].end, 2)
+    if foreign:
+        reused_anchor(fixture, reader, target, foreign)
     observe_lossy(fixture, "T11", reader, target, common, lost)
     fork_proof(fixture, authority_writer, prefix, full, archive, fork)
     observe_lossy(fixture, "T12", reader, target, common, lost)
@@ -274,7 +292,8 @@ def run_scenario(fixture, random_seed, count, controls):
     observe_lossy(fixture, "T15", archive_only, final, common, lost, new + latest)
     fixture.stop(archive_only)
     fixture.stop(reader)
-    lossless(fixture, base, full, common, lost, seed, conflicting=(authority, new) if controls else None)
+    lossless(fixture, base, full, common, lost, seed, writer=alternate_writer,
+             conflicting=(authority, new) if controls else None)
     if controls:
         identical_timeline(fixture, base, prefix, authority_writer, authority, fork, new[-1], seed)
         incarnation_controls(fixture, authority, common, seed)
@@ -305,7 +324,7 @@ def main():
     parser.add_argument("--count", type=int, default=100)
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--jobs", type=int, default=1)
-    parser.add_argument("--controls", action="store_true")
+    parser.add_argument("--controls", action="store_true", help="run branch-identity controls in every seed")
     args = parser.parse_args()
     require(args.count >= 100, "G1-C2 requires at least 100 tracked exact tokens")
     require(0 < args.jobs <= args.runs and 1024 <= args.port <= 65535 - args.runs * 24,
@@ -316,7 +335,7 @@ def main():
         for i in range(args.runs):
             seed = args.seed + i
             futures.append(executor.submit(run_seed, args.root / f"s{seed}", seed,
-                                           args.port + i * 24, args.count, args.controls and i == 0))
+                                           args.port + i * 24, args.count, args.controls))
         results = [f.result() for f in futures]
     with (args.root / "run-summary.json").open("w") as out:
         json.dump(results, out, indent=2)

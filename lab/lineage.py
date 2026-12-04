@@ -3,7 +3,7 @@
 import os
 import re
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 HISTORY_LIMIT = 65536
@@ -117,6 +117,7 @@ class Observation:
     receiver_tli: int | None
     recovery: bool
     backend: int
+    # An operator declaration about the endpoint, supplied by the lab.
     unsupported: bool = False
 
 
@@ -185,3 +186,16 @@ def baselines(observation, anchor):
                local[0] <= anchor.start < anchor.end <= local[1] and numeric)
     return dict(numeric=numeric, strict_tli=numeric and observation.completed.tli == anchor.origin.tli,
                 local_ancestry=lineage)
+
+
+def token_fields_only(authority, initial, final, anchor):
+    """Model the ambiguity of v1 using only its encoded timeline and record end."""
+    timeline = anchor.origin.tli
+    branch = authority.history.branch(timeline)
+    if branch is None:
+        return "HISTORY_UNKNOWN"
+    # Use an end-only comparison. The token supplies neither the real start
+    # LSN nor evidence that its ancestry matches the authority's.
+    assumed = replace(anchor, origin=History(timeline, branch[2]), start=anchor.end - 1)
+    verdict = coverage(authority, initial, assumed)
+    return release(authority, initial, final, assumed) if verdict == COVERED else verdict

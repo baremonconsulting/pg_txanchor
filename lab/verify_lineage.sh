@@ -33,4 +33,5 @@ bin=$("$PG_CONFIG" --bindir)
 } | tee "$ROOT/build-identity.txt"
 "$PYTHON" -B "$LAB_DIR/verify_lineage.py" --root "$ROOT/matrix" --port "$PORT" \
     --seed "$SEED" --runs "$RUNS" --jobs "$JOBS" --controls |& tee "$ROOT/matrix.log"
-"$PYTHON" -B "$LAB_DIR/audit_lineage.py" "$ROOT/matrix" | tee "$ROOT/audit.json"
+"$PYTHON" -B "$LAB_DIR/audit_lineage.py" "$ROOT/matrix" \
+    --case-counts "$ROOT/case-counts.tsv" | tee "$ROOT/audit.json"

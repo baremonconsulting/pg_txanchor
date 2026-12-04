@@ -10,14 +10,14 @@ Build and install the pinned PostgreSQL and extension as in the [lab guide](READ
 export PG_CONFIG="$TXA_BUILD_ROOT/pg/REL_19_0/bin/pg_config"
 export TXA3_PG_SRC="$TXA_BUILD_ROOT/src/postgresql-REL_19_0"
 export TXA3_ROOT="$(mktemp -d /var/tmp/pg_txanchor-txa3.XXXXXX)/proof"
-export TXA3_PORT=55801
+export TXA3_PORT=16500
 export TXA3_SEED=41031 TXA3_RUNS=20 TXA3_JOBS=2
 make all install PG_CONFIG="$PG_CONFIG"
 ./lab/verify_lineage.sh
 python3 -B lab/audit_lineage.py "$TXA3_ROOT/matrix" --case-counts "$TXA3_ROOT/case-counts.tsv"
 ```
 
-Choose a fresh root with room for the clusters and an unused port range. The runner reserves 24 sequential loopback ports per seed. The test topology has one primary and up to two active standbys. Alternate promotion branches and unsupported controls use isolated data directories. The scripts stop their own servers and preserve the case records and diagnostics.
+Choose a fresh root with room for the clusters. The runner checks that its block of 24 sequential loopback ports per seed is available and lies outside Linux's ephemeral client port range. The test topology has one primary and up to two active standbys. Alternate promotion branches and unsupported controls use isolated data directories. The scripts stop their own servers and preserve the case records and diagnostics.
 
 The GitHub workflow sets `TXA3_PRUNE_SUCCESSFUL_FIXTURES=1` to release each seed's physical scratch files after the servers stop, the seed audit passes, and the final sealed archive files match their recorded hashes. The workflow retains evidence and startup diagnostics for failed seeds. Local runs keep their stopped clusters and WAL copies by default.
 

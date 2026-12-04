@@ -26,6 +26,7 @@ from lineage import (
 
 DB = "postgres"
 SEGMENT = 1 << 20
+PORTS_PER_SEED = 24
 _WAL = re.compile(r"[0-9A-F]{24}")
 REPLAY_SQL = """
     SELECT (pg_control_system()).system_identifier,
@@ -55,11 +56,17 @@ class Fixture:
         self.evidence = evidence
         self.programs = Programs(evidence)
         self.port = port
+        self.port_limit = port + PORTS_PER_SEED
         self.running = {}
 
-    def init_writer(self, name):
-        node = Node(name, self.path / name, self.port)
+    def allocate_port(self):
+        require(self.port < self.port_limit, "seed exhausted its loopback port block")
+        port = self.port
         self.port += 1
+        return port
+
+    def init_writer(self, name):
+        node = Node(name, self.path / name, self.allocate_port())
         self.programs.run("cluster.log", "initdb", "--no-locale", "--encoding=UTF8",
                           "--auth-local=trust", "--auth-host=trust", "--wal-segsize=1",
                           "-D", node.data)
@@ -84,7 +91,8 @@ class Fixture:
             log = output.read_text(errors="replace") if output.is_file() else ""
             markers = ("No space left on device", "Disk quota exceeded",
                        "Cannot allocate memory", "Address already in use", "Permission denied")
-            failure = dict(node=node.name, disk_free_bytes=shutil.disk_usage(node.data.parent).free,
+            failure = dict(node=node.name, port=node.port,
+                           disk_free_bytes=shutil.disk_usage(node.data.parent).free,
                            log_markers=[marker for marker in markers if marker in log])
             print(json.dumps({"startup_failure": failure}), flush=True)
             try:
@@ -115,8 +123,7 @@ class Fixture:
         return data
 
     def copy_node(self, base, name, **options):
-        node = Node(name, self.path / name, self.port)
-        self.port += 1
+        node = Node(name, self.path / name, self.allocate_port())
         command = ["cp", "-a", "--reflink=auto", str(base), str(node.data)]
         self.evidence.save("commands", dict(argv=command))
         subprocess.run(command, check=True, timeout=60)

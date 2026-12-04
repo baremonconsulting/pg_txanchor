@@ -5,6 +5,7 @@ import hashlib
 import json
 import random
 import shutil
+import socket
 import traceback
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -19,7 +20,7 @@ from lineage_controls import (
     reused_timeline,
 )
 from lineage_lab import (
-    Fixture, SEGMENT, add_anchors, advance, decode, observational_read, observe,
+    Fixture, PORTS_PER_SEED, SEGMENT, add_anchors, advance, decode, observational_read, observe,
     replay_breakpoint, segment_name,
 )
 
@@ -346,11 +347,31 @@ def run_seed(root, seed, port, count, controls, prune_successful_fixtures=False)
     return result
 
 
+def check_loopback_ports(first, runs):
+    last = first + runs * PORTS_PER_SEED - 1
+    require(runs > 0 and 1024 <= first <= last <= 65535, "invalid lab port block")
+    port_range = Path("/proc/sys/net/ipv4/ip_local_port_range")
+    try:
+        low, high = map(int, port_range.read_text().split())
+    except (OSError, ValueError) as error:
+        raise RuntimeError("BLOCKED: cannot read the Linux ephemeral port range") from error
+    need_oracle(last < low or first > high,
+                f"loopback port block {first}-{last} overlaps the Linux ephemeral range {low}-{high}")
+    for port in range(first, last + 1):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                listener.bind(("127.0.0.1", port))
+            except OSError as error:
+                raise RuntimeError(f"BLOCKED: loopback port {port} is unavailable: {error.strerror}") from error
+    print(f"Checked loopback ports {first}-{last}, Linux ephemeral range {low}-{high}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--seed", type=int, required=True)
-    parser.add_argument("--port", type=int, default=55801)
+    parser.add_argument("--port", type=int, default=16500)
     parser.add_argument("--count", type=int, default=100)
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--jobs", type=int, default=1)
@@ -359,15 +380,15 @@ def main():
                         help="release physical files after a successful seed audit")
     args = parser.parse_args()
     require(args.count >= 100, "G1-C2 requires at least 100 tracked exact tokens")
-    require(0 < args.jobs <= args.runs and 1024 <= args.port <= 65535 - args.runs * 24,
-            "invalid worker count or lab port range")
+    require(0 < args.jobs <= args.runs, "invalid worker count")
+    check_loopback_ports(args.port, args.runs)
     args.root.mkdir(parents=True)
     with ThreadPoolExecutor(max_workers=args.jobs) as executor:
         futures = []
         for i in range(args.runs):
             seed = args.seed + i
             futures.append(executor.submit(run_seed, args.root / f"s{seed}", seed,
-                                           args.port + i * 24, args.count, args.controls,
+                                           args.port + i * PORTS_PER_SEED, args.count, args.controls,
                                            args.prune_successful_fixtures))
         results = [f.result() for f in futures]
     with (args.root / "run-summary.json").open("w") as out:

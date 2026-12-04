@@ -13,7 +13,7 @@ ROOT=${TXA3_ROOT:?Set TXA3_ROOT to a fresh absolute directory}
 SEED=${TXA3_SEED:-41031}
 RUNS=${TXA3_RUNS:-20}
 JOBS=${TXA3_JOBS:-2}
-PORT=${TXA3_PORT:-55801}
+PORT=${TXA3_PORT:-16500}
 DATA_OPTIONS=()
 if [[ ${TXA3_PRUNE_SUCCESSFUL_FIXTURES:-0} == 1 ]]; then
     DATA_OPTIONS+=(--prune-successful-fixtures)

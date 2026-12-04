@@ -6,7 +6,7 @@ import subprocess
 from dataclasses import replace
 
 from capture_boundaries import configure
-from capture_oracle import Lab, lsn_text, need_oracle, query, require, value
+from capture_oracle import Lab, lsn_text, need_oracle, query, require, settle_catalogs, value
 from lineage import COVERED, coverage, history_bytes, release
 from lineage_lab import add_anchors, advance, observational_read, recovery_options
 
@@ -168,6 +168,7 @@ def incarnation_controls(fixture, old_authority, common, seed):
     with identity_writer.connection() as conn:
         query(conn, "CREATE EXTENSION pg_txanchor")
         query(conn, "CREATE EXTENSION pg_walinspect")
+        settle_catalogs(conn)
     old_lab = Lab(fixture.evidence, writer.data, writer.port, identity_writer.db)
     identity_token, = add_anchors(old_lab, seed, "same-name", 1)
     old_member = fixture.authority(identity_writer, [])

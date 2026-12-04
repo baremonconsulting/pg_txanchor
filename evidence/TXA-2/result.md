@@ -44,6 +44,23 @@ logs and earlier failed fixtures remain in the Azure lab directories.
 measurement and complete candidate evidence. The original receipt-only
 verification follows.
 
+### CI catalogue preparation follow-up
+
+GitHub Actions passed the TXA-2 exact capture matrix and PGXS regressions
+on `dfaaf44`. The TXA-3 step stopped at the first common write of seed
+41031 with `UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS` after fixture setup.
+Both lineage database setup paths now settle their catalogues after
+extension installation and before measuring capture. [GitHub Actions run](https://github.com/baremonconsulting/pg_txanchor/actions/runs/47382723434)
+
+The focused Azure run matched all 101 common and 12 lost anchors and
+passed the independent system and database incarnation controls. The
+complete G1-C1 rerun matched 10,016 application and 10,016 receipt
+commits. All three PGXS regressions and physical replay passed.
+[Verification summary](b4/ci-fixture/verification.json) · [Lineage fixture preflight](b4/ci-fixture/lineage-preflight.log) · [G1-C1 cases](b4/ci-fixture/cases.jsonl) · [Source manifest](b4/ci-fixture/source.sha256)
+
+**Amendments (2026-12-04).** Recorded the lineage fixture correction and
+the repeat verification.
+
 ## Archived receipt-only result on 0.2.0
 
 **G1-C1 passed for the receipt-only cohort on PostgreSQL 19.0.** The Azure run matched all 10,016 armed transactions to individual decoded COMMIT records across 32 concurrent physical sessions. Every session completed 313 eligible transactions, and 4,992 transactions used a released savepoint. Across the bulk run and focused fixtures, 10,030 exact tokens matched the independent records, including the boundary alignment controls. The 33 excluded attempts returned zero exact tokens. [Machine audit](final/token-audit.json) · [Case results](final/capture/cases.jsonl)

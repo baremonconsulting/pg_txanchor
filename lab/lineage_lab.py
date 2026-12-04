@@ -16,7 +16,8 @@ import psycopg2
 
 from capture_boundaries import Programs, configure
 from capture_oracle import (
-    FLUSH_SQL, INSERT_SQL, LOW_XID, Lab, connect, lsn, lsn_text, need_oracle, query, require, value,
+    FLUSH_SQL, INSERT_SQL, LOW_XID, Lab, connect, lsn, lsn_text, need_oracle, query, require,
+    settle_catalogs, value,
 )
 from lineage import (
     COVERED, Anchor, Authority, HistoryError, Observation, Point, baselines, coverage, eligibility,
@@ -80,6 +81,7 @@ class Fixture:
         with node.connection() as conn:
             query(conn, "CREATE EXTENSION pg_txanchor")
             query(conn, "CREATE EXTENSION pg_walinspect")
+            settle_catalogs(conn)
         return node
 
     def start(self, node):

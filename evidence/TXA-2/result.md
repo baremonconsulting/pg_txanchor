@@ -61,6 +61,25 @@ commits. All three PGXS regressions and physical replay passed.
 **Amendments (2026-12-04).** Recorded the lineage fixture correction and
 the repeat verification.
 
+### CI startup process selection follow-up
+
+GitHub Actions passed the TXA-2 matrix and the PGXS and physical replay
+checks on `ac7f74c`. The TXA-3 matrix passed 19 of 20 seeds, including
+41031. Seed 41041 stopped in T35 when a child exited after enumeration and
+reading its `/proc` status raised `ProcessLookupError` (`ESRCH`). The
+fixture now skips that stale entry and requires exactly one child with the
+expected parent, startup process title and PostgreSQL executable before
+launching the debugger. [GitHub Actions run](https://github.com/baremonconsulting/pg_txanchor/actions/runs/47385428138)
+
+A focused Azure test reproduced `ESRCH` on the prior source, then passed
+all five controls with the fix. The complete G1-C1 rerun matched 10,016
+application and 10,016 receipt commits. All three PGXS regressions and
+physical replay passed. The full TXA-3 debugger matrix runs in GitHub
+Actions. [Verification summary](b4/ci-proc/verification.json) · [Startup selection test](b4/ci-proc/startup-selection.py) · [Test log](b4/ci-proc/startup-selection.log) · [G1-C1 cases](b4/ci-proc/cases.jsonl) · [Source manifest](b4/ci-proc/source.sha256)
+
+**Amendments (2026-12-04).** Recorded the startup process selection fix and
+the repeat verification.
+
 ## Archived receipt-only result on 0.2.0
 
 **G1-C1 passed for the receipt-only cohort on PostgreSQL 19.0.** The Azure run matched all 10,016 armed transactions to individual decoded COMMIT records across 32 concurrent physical sessions. Every session completed 313 eligible transactions, and 4,992 transactions used a released savepoint. Across the bulk run and focused fixtures, 10,030 exact tokens matched the independent records, including the boundary alignment controls. The 33 excluded attempts returned zero exact tokens. [Machine audit](final/token-audit.json) · [Case results](final/capture/cases.jsonl)

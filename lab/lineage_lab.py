@@ -371,7 +371,7 @@ def replay_breakpoint(fixture, node, label, end, *, preceding_end=None):
                 require(os.path.samefile(proc / "exe", fixture.programs.bin / "postgres"),
                         "unexpected startup executable")
                 ids.append(int(child))
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             continue
     need_oracle(len(ids) == 1, f"could not identify the isolated startup of {node.name}")
     state = fixture.path / f"gdb-{label}"

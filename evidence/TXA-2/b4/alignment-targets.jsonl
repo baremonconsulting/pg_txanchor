@@ -1,0 +1,8 @@
+{"application": false, "case": "T12a", "end": "0/03001FA0", "request": "txa2-20261204T165439Z.BxMPXV-bnd-0001", "start": "0/03001F78", "target": "0/3002000"}
+{"application": false, "case": "T12a", "end": "0/03004000", "request": "txa2-20261204T165439Z.BxMPXV-bnd-0002", "start": "0/03003FD8", "target": "0/3004000"}
+{"application": false, "case": "T12b", "end": "0/03FFFFC0", "request": "txa2-20261204T165439Z.BxMPXV-bnd-0003", "start": "0/03FFFF98", "target": "0/4000000"}
+{"application": false, "case": "T12b", "end": "0/05000048", "request": "txa2-20261204T165439Z.BxMPXV-bnd-0004", "start": "0/04FFFFF8", "target": "0/5000000"}
+{"application": true, "case": "T12a", "end": "0/03001FA0", "request": "txa2-20261204T165439Z.BxMPXV-app-bnd-0001", "start": "0/03001F78", "target": "0/3002000"}
+{"application": true, "case": "T12a", "end": "0/03004000", "request": "txa2-20261204T165439Z.BxMPXV-app-bnd-0002", "start": "0/03003FD8", "target": "0/3004000"}
+{"application": true, "case": "T12b", "end": "0/03FFFFC0", "request": "txa2-20261204T165439Z.BxMPXV-app-bnd-0003", "start": "0/03FFFF98", "target": "0/4000000"}
+{"application": true, "case": "T12b", "end": "0/05000048", "request": "txa2-20261204T165439Z.BxMPXV-app-bnd-0004", "start": "0/04FFFFF8", "target": "0/5000000"}

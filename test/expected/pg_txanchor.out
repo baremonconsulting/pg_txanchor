@@ -2,7 +2,7 @@ CREATE EXTENSION pg_txanchor;
 SELECT txanchor.probe_version();
                probe_version                
 --------------------------------------------
- pg_txanchor/0.2.0 pg19-exact-capture-probe
+ pg_txanchor/0.3.0 pg19-exact-capture-probe
 (1 row)
 
 SELECT extversion, extrelocatable
@@ -10,7 +10,7 @@ FROM pg_extension
 WHERE extname = 'pg_txanchor';
  extversion | extrelocatable 
 ------------+----------------
- 0.2.0      | f
+ 0.3.0      | f
 (1 row)
 
 DROP EXTENSION pg_txanchor;

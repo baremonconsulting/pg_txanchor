@@ -1,0 +1,11 @@
+2026-12-04T16:54:39Z
+Linux 7.0.0-1020-azure x86_64
+PostgreSQL 19.0
+ '--prefix=/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/pg/REL_19_0' '--enable-debug' '--enable-cassert' '--enable-tap-tests' '--with-openssl'
+2.9.10 (dt dec pq3 ext lo64)
+LAB_ROOT=/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/full.GGOCLr/lab
+PG_CONFIG=/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/full.GGOCLr/pg/bin/pg_config
+PRIMARY_PORT=56610
+PYTHON=/usr/bin/python3
+CLIENTS=32
+TRANSACTIONS_PER_CLIENT=313

@@ -30,20 +30,53 @@ Preserve the raw files in `final/` and `failures/`, along with archives, logs, a
 
 ## Exact capture protocol
 
-On an operator-provisioned direct connection, preload the probe with a standalone `SELECT txanchor.probe_version()`. Send each command as a separate statement.
+On an operator-provisioned direct connection, preload the probe with a standalone
+`SELECT txanchor.probe_version()`. Send each command as a separate statement.
+Start the transaction with a simple-query `BEGIN`. The probe supports bound
+parameters and cached DML plans when it can verify the original statement,
+the resolved parameter types and the executed target.
 
 ```sql
 BEGIN;
 SELECT txanchor.arm('request-1');
-SELECT txanchor.capture_write('request-1', 'operation-1', 'payload');
+INSERT INTO app_widget (id, label) VALUES (10, 'new');
+UPDATE app_widget SET label = 'ready' WHERE id = 10;
 COMMIT;
 SELECT txanchor.take_commit_token('request-1');
 ```
 
-Check for `ARMED` and `CAPTURED` before committing a request that needs an anchor. The probe supports one INSERT into its protected receipt table. It accepts a scalar API call with literal text or text parameters, savepoint creation and release, and changes to `synchronous_commit`. `pg_current_xact_id_if_assigned()` can read the top-level XID in the armed transaction. The operator owns the extension objects and keeps their definitions and server durability settings stable while clients use capture.
+Check for `ARMED` before using application DML capture. Version 0.3.0 accepts
+direct `INSERT ... VALUES` or `DEFAULT VALUES`, single-table `UPDATE` and
+single-table `DELETE` on ordinary permanent heaps. The probe checks the
+original relation, the single executed target, the expressions and the
+relation metadata. It accepts proved core scalar operations and core B-tree
+index support on the allowed types. Native TOAST on the target is eligible.
+Foreign-key checks qualify for the separately verified immediate,
+nondeferrable `NO ACTION` and `RESTRICT` scope. Capture invalidates the
+request on unproved effects, including rewrite rules, user triggers,
+partitioning, sequence access and writes to temporary, unlogged or foreign
+tables.
 
-The result belongs to that request and physical backend. Consume it once, in the first standalone statement after COMMIT. A mismatched request discards it. Savepoint rollback, 2PC, arbitrary application SQL, changed receipt table semantics, and asynchronous commits are ineligible. A rolled-back or failed write can also return an unavailable result. The exact token carries format version, system identifier, database OID, WAL insertion timeline, top-level `xid8`, COMMIT end LSN and request ID.
+Savepoint creation and release and changes to `synchronous_commit` remain
+eligible. Use standalone `SELECT pg_current_xact_id_if_assigned()` to observe
+the top-level XID during the armed transaction. The 0.2.0 SQL API retains its
+receipt-only scope until `ALTER EXTENSION pg_txanchor UPDATE`. On either
+version, tests can call `txanchor.capture_write(request_id, op_id, payload)`
+once to insert an explicit receipt and verify its `CAPTURED` outcome.
+
+The result belongs to that request and physical backend. Consume it once, in
+the first standalone statement after COMMIT. A mismatched request discards
+it. Savepoint rollback, 2PC, an ineligible receipt table and asynchronous
+commits are refused. Abort and durability outcomes follow the existing
+transaction lifecycle. The token carries the format version, system
+identifier, database OID, WAL insertion timeline, top-level `xid8`, COMMIT
+end LSN and request ID.
 
 The schema and API are restricted by default. Grant schema usage and only the four API functions to the designated client role. `capture_write` runs as the extension owner with a fixed `search_path` to insert into the protected table. Keep direct table access and DDL with the operator.
 
-The full matrix checks at least 10,000 eligible transactions across at least 32 direct sessions. For each exact token it records an independently observed full XID, COMMIT record and writer flush before retrieval. T12a and T12b also match the completed replay end on separate paused inclusive recovery targets. [Evidence and recorded commands](../evidence/TXA-2/result.md)
+The full matrix checks at least 10,000 eligible application transactions across
+at least 32 direct sessions and reruns the receipt-only controls. It matches
+operation IDs, heap WAL and the top-level COMMIT independently of the token.
+The paired WAL test compares armed and unarmed application writes. T12a and
+T12b also match the completed replay end on separate paused inclusive recovery
+targets. [Evidence and recorded commands](../evidence/TXA-2/result.md)

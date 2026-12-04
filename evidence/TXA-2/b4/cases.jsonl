@@ -1,0 +1,59 @@
+{"case": "G1-C1", "expected": 10016, "result": "PASS", "scan_end": "0/0342DF88", "scan_start": "0/0307BEA8", "sessions": 32, "verified": 10016, "with_savepoint": 4992}
+{"case": "T01/T02", "intervening_end": "0/03432F38", "intervening_writer": 381735, "result": "PASS", "writer": 381734, "writer_end": "0/03432E00", "writer_flush": "0/03432F38"}
+{"case": "T03/T03c", "commit_records": 0, "excluded": 4, "no_wal_end": "0/03432F38", "no_xid_end": "0/03432F38", "no_xid_start": "0/03432F38", "result": "PASS"}
+{"case": "T04", "exact": 1, "excluded": 2, "result": "PASS"}
+{"case": "T03b", "commit_records": 0, "prune_records": 69, "result": "PASS"}
+{"case": "T05/T05b/T05c", "excluded": 12, "pure": [{"commit_end": "0/035B8CF8", "final_flush": "0/035DE860", "flush_before_take": "0/035B8CD0", "request": "txa2-20261204T165439Z.BxMPXV-temp"}, {"commit_end": "0/035B8D20", "final_flush": "0/035DE860", "flush_before_take": "0/035B8CD0", "request": "txa2-20261204T165439Z.BxMPXV-unlogged"}], "result": "PASS"}
+{"case": "T06/T29", "exact": 1, "excluded": 2, "result": "PASS"}
+{"case": "T28/T33", "exact": 1, "excluded": 9, "result": "PASS"}
+{"case": "T33-reinstall", "new_extension": 16497, "old_extension": 16471, "old_request": "txa2-20261204T165439Z.BxMPXV-old-extension", "result": "PASS", "retained_full_xid": 15725, "retained_operation": "op-txa2-20261204T165439Z.BxMPXV-old-extension", "retained_relation": "retained.capture_receipts"}
+{"case": "T33-hook-chain", "exact": 2, "module": "auto_explain", "result": "PASS"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-conflict-nothing", "result": "PASS", "scope": "conflict-nothing"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-conflict-update", "result": "PASS", "scope": "conflict-update"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-merge", "result": "PASS", "scope": "merge"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-copy", "result": "PASS", "scope": "copy"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-truncate", "result": "PASS", "scope": "truncate"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-ddl", "result": "PASS", "scope": "ddl"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-sequence-function", "result": "PASS", "scope": "sequence-function"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-sequence-default", "result": "PASS", "scope": "sequence-default"}
+{"adjacent_positive": true, "case": "B4-refused", "note": "SQLSTATE=42809", "outcome": "UNAVAILABLE:NO_TOKEN", "request": "txa2-20261204T165439Z.BxMPXV-direct-toast", "result": "PASS", "scope": "direct-toast"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-user-trigger", "result": "PASS", "scope": "user-trigger"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-rule-redirect", "result": "PASS", "scope": "rule-redirect"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-view-target", "result": "PASS", "scope": "view-target"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-partitioned", "result": "PASS", "scope": "partitioned"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-partition", "result": "PASS", "scope": "partition"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-inheritance-parent", "result": "PASS", "scope": "inheritance-parent"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-inheritance-child", "result": "PASS", "scope": "inheritance-child"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-temporary", "result": "PASS", "scope": "temporary"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-unlogged", "result": "PASS", "scope": "unlogged"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-foreign", "result": "PASS", "scope": "foreign"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-materialised-view", "result": "PASS", "scope": "materialised-view"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-large-object", "result": "PASS", "scope": "large-object"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-notify-utility", "result": "PASS", "scope": "notify-utility"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-notify-call", "result": "PASS", "scope": "notify-call"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-volatile-write", "result": "PASS", "scope": "volatile-write"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-multi-statement", "result": "PASS", "scope": "multi-statement"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-writable-cte", "result": "PASS", "scope": "writable-cte"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-insert-select", "result": "PASS", "scope": "insert-select"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-update-from", "result": "PASS", "scope": "update-from"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-delete-using", "result": "PASS", "scope": "delete-using"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-row-security", "result": "PASS", "scope": "row-security"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-domain", "result": "PASS", "scope": "domain"}
+{"case": "B4-special-refusals", "cases": ["2PC", "sync-off", "subabort", "zero-row"], "result": "PASS"}
+{"case": "B4-FK-positive", "immediate": ["NO ACTION", "RESTRICT"], "outcomes": 8, "result": "PASS"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-fk-cascade", "result": "PASS", "scope": "fk-cascade"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-fk-null", "result": "PASS", "scope": "fk-null"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-fk-default", "result": "PASS", "scope": "fk-default"}
+{"adjacent_positive": true, "case": "B4-refused", "note": null, "outcome": "UNAVAILABLE:UNSUPPORTED_EFFECT", "request": "txa2-20261204T165439Z.BxMPXV-fk-deferred", "result": "PASS", "scope": "fk-deferred"}
+{"case": "B4-TOAST", "relation": 16618, "result": "PASS", "writes": 3}
+{"bytes": 539, "case": "B4-no-extra-WAL", "extra_bytes": 0, "extra_records": 0, "operations": ["insert", "update", "delete"], "records": 5, "result": "PASS"}
+{"case": "B4-streaming-replay", "end": "0/042CDDB8", "replay": "0/042CEA90", "result": "PASS", "rows": 20032}
+{"case": "B4-G1-C1-bulk", "deletes": 10016, "eligible": 10016, "end": "0/042CDDB8", "exact": 10016, "independent_preimages": 20032, "inserts": 10016, "released_savepoints": 20032, "result": "PASS", "sessions": 32, "start": "0/03F387F0", "updates": 10016}
+{"case": "T12a", "commit_end": "0/03004000", "commit_start": "0/03003FD8", "replay_end": "0/03004000", "result": "PASS", "timeline": 1}
+{"case": "T12b", "commit_end": "0/05000048", "commit_start": "0/04FFFFF8", "replay_end": "0/05000048", "result": "PASS", "timeline": 1}
+{"case": "T12a-application", "commit_end": "0/03004000", "commit_start": "0/03003FD8", "replay_end": "0/03004000", "result": "PASS", "timeline": 1}
+{"case": "T12b-application", "commit_end": "0/05000048", "commit_start": "0/04FFFFF8", "replay_end": "0/05000048", "result": "PASS", "timeline": 1}
+{"case": "T06b", "end": "0/01BDDB68", "excluded": 1, "flush_before_take": "0/01BDDB68", "result": "PASS", "setting": "off"}
+{"async_write_survived": false, "case": "T06-restart", "exact": 1, "excluded": 1, "result": "PASS"}
+{"case": "T06b-application", "end": "0/01BE1930", "excluded": 1, "flush_before_take": "0/01BE1930", "result": "PASS", "setting": "off"}
+{"async_write_survived": false, "case": "T06-restart-application", "exact": 1, "excluded": 1, "result": "PASS"}

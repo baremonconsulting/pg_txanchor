@@ -1,6 +1,6 @@
 # TXAnchor extension
 comment = 'Failover-aware read-your-writes validation probe'
-default_version = '0.2.0'
+default_version = '0.3.0'
 module_pathname = '$libdir/pg_txanchor'
 relocatable = false
 trusted = false

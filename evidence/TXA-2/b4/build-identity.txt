@@ -1,0 +1,13 @@
+Linux 7.0.0-1020-azure x86_64
+/usr/bin/cc
+cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+Copyright (C) 2023 Free Software Foundation, Inc.
+This is free software; see the source for copying conditions.  There is NO
+warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+
+PostgreSQL 19.0
+ '--prefix=/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/pg/REL_19_0' '--enable-debug' '--enable-cassert' '--enable-tap-tests' '--with-openssl'
+5c839a2a08b9b87a349be97371fac6c5a2873b10
+451e2d33ec1af576b6189293e33ef234e358cb416085e5c5317cd2e69dbe7cd2  /var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/full.GGOCLr/pg/bin/postgres
+81a8adfe02caca7cb5bf83a9a7e84a1ce260c60adfeefa733d1cf66685931bb0  /var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/full.GGOCLr/pg/bin/pg_config
+8d57ace80b713876dd21f11920ba5615c8f64f22565cf9b9e07a8da1e49e02d5  /var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/full.GGOCLr/pg/bin/pg_waldump

@@ -3,6 +3,7 @@
 #include "access/detoast.h"
 #include "access/genam.h"
 #include "access/table.h"
+#include "access/transam.h"
 #include "access/xact.h"
 #include "access/xlog.h"
 #include "catalog/dependency.h"
@@ -19,14 +20,20 @@
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/planner.h"
+#include "parser/analyze.h"
 #include "parser/parsetree.h"
+#include "tcop/pquery.h"
 #include "tcop/utility.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
+#include "utils/fmgrprotos.h"
 #include "utils/lsyscache.h"
+#include "utils/portal.h"
 #include "utils/rel.h"
 #include "utils/relcache.h"
 #include "utils/timestamp.h"
+
+#include "txa_dml.h"
 
 PG_MODULE_MAGIC;
 
@@ -64,14 +71,23 @@ typedef struct TxaRequest
 typedef struct TxaCapture
 {
     bool explicit_begin;
+    bool protocol_proved;
     bool prearm_effect_seen;
     bool armed;
+    bool application_dml;
     bool writing;
+    bool receipt_written;
+    bool dml_ran;
+    bool dml_finishing;
     bool internal_insert_seen;
     bool precommit_valid;
     TxaRequest request;
     TxaReason reason;
     Oid relation_oid;
+    QueryDesc *dml;
+    List *foreign_key_peers;
+    XLogRecPtr dml_start;
+    XLogRecPtr observed_end;
     XLogRecPtr write_end;
     XLogRecPtr prior_commit_end;
     FullTransactionId full_xid;
@@ -95,15 +111,21 @@ static bool lifecycle_ready;
 static TxaCapture capture;
 static TxaResult result;
 static TxaCall executing_call;
+static Oid executing_function;
+static post_parse_analyze_hook_type previous_post_parse_analyze;
+static needs_fmgr_hook_type previous_needs_fmgr;
+static fmgr_hook_type previous_fmgr;
 static planner_hook_type previous_planner;
 static ExecutorStart_hook_type previous_executor_start;
 static ExecutorRun_hook_type previous_executor_run;
+static ExecutorFinish_hook_type previous_executor_finish;
 static ProcessUtility_hook_type previous_process_utility;
 
 void _PG_init(void);
 
 PG_FUNCTION_INFO_V1(pg_txanchor_probe_version);
 PG_FUNCTION_INFO_V1(pg_txanchor_arm);
+PG_FUNCTION_INFO_V1(pg_txanchor_arm_dml);
 PG_FUNCTION_INFO_V1(pg_txanchor_capture_write);
 PG_FUNCTION_INFO_V1(pg_txanchor_take_commit_token);
 
@@ -306,26 +328,123 @@ txa_call_allowed(TxaCall call)
     return result.pending ? call == TXA_CALL_TAKE : call == TXA_CALL_ARM;
 }
 
+static TxaCall
+txa_query_call(Query *query)
+{
+    if (query->commandType == CMD_SELECT && query->rtable == NIL &&
+        query->jointree->fromlist == NIL && query->jointree->quals == NULL &&
+        query->cteList == NIL && query->rowMarks == NIL &&
+        query->limitOffset == NULL && query->limitCount == NULL &&
+        query->sortClause == NIL && query->distinctClause == NIL &&
+        query->groupClause == NIL && query->groupingSets == NIL &&
+        query->havingQual == NULL && !query->hasSubLinks &&
+        !query->hasAggs && !query->hasWindowFuncs && !query->hasTargetSRFs &&
+        query->setOperations == NULL)
+        return txa_target_call(query->targetList);
+    return TXA_CALL_OTHER;
+}
+
+static bool
+txa_ri_active(void)
+{
+    return capture.dml_finishing && capture.foreign_key_peers != NIL &&
+           DatumGetInt32(pg_trigger_depth(NULL)) > 0;
+}
+
+static bool
+txa_ri_query_allowed(Query *query)
+{
+    XLogRecPtr before;
+    bool allowed;
+
+    if (!txa_ri_active())
+        return false;
+    before = XactLastRecEnd;
+    allowed = txa_ri_query(query, capture.foreign_key_peers);
+    if (XactLastRecEnd != before)
+        txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
+    return allowed;
+}
+
+static void
+txa_observe_between_writes(void)
+{
+    if (capture.armed && capture.application_dml && capture.dml == NULL &&
+        !capture.writing && XactLastRecEnd != capture.observed_end)
+        txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
+}
+
+static void
+txa_post_parse_analyze(ParseState *pstate, Query *query, const JumbleState *jstate)
+{
+    if (previous_post_parse_analyze)
+        previous_post_parse_analyze(pstate, query, jstate);
+
+    if (txa_ri_query_allowed(query))
+        return;
+    if (capture.explicit_begin && !capture.writing && !txa_dml_parse_parameters(pstate))
+    {
+        capture.protocol_proved = false;
+        if (capture.application_dml)
+            txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
+    }
+    if (capture.armed && capture.application_dml && !capture.writing)
+    {
+        txa_observe_between_writes();
+        if (txa_dml_command(query->commandType))
+        {
+            if (capture.dml != NULL ||
+                !txa_dml_query(query, pstate->p_sourcetext, false))
+                txa_other_statement();
+        }
+        else if (query->commandType != CMD_UTILITY &&
+                 !txa_call_allowed(txa_query_call(query)))
+            txa_other_statement();
+        txa_observe_between_writes();
+    }
+}
+
+/*
+ * Parse and Bind can invoke user-defined type I/O or domain checks without
+ * entering the statement's executor. Observe user function entry during that
+ * interval as well as checking resolved expressions and parameter types.
+ */
+static bool
+txa_needs_fmgr(Oid function)
+{
+    return (previous_needs_fmgr && previous_needs_fmgr(function)) ||
+           (capture.armed && capture.application_dml &&
+            function >= FirstNormalObjectId);
+}
+
+static void
+txa_fmgr(FmgrHookEventType event, FmgrInfo *function, Datum *arg)
+{
+    if (previous_fmgr)
+        previous_fmgr(event, function, arg);
+    if (event == FHET_START && capture.armed && capture.application_dml &&
+        function->fn_oid >= FirstNormalObjectId &&
+        function->fn_oid != executing_function)
+        txa_other_statement();
+}
+
 static PlannedStmt *
 txa_planner(Query *query, const char *query_string, int cursor_options,
             ParamListInfo bound_params, ExplainState *es)
 {
     if (!capture.writing && (IsTransactionBlock() || result.pending))
     {
-        TxaCall call = TXA_CALL_OTHER;
-
-        if (query->commandType == CMD_SELECT && query->rtable == NIL &&
-            query->jointree->fromlist == NIL && query->jointree->quals == NULL &&
-            query->cteList == NIL && query->rowMarks == NIL &&
-            query->limitOffset == NULL && query->limitCount == NULL &&
-            query->sortClause == NIL && query->distinctClause == NIL &&
-            query->groupClause == NIL && query->groupingSets == NIL &&
-            query->havingQual == NULL && !query->hasSubLinks &&
-            !query->hasAggs && !query->hasWindowFuncs && !query->hasTargetSRFs &&
-            query->setOperations == NULL)
-            call = txa_target_call(query->targetList);
-        if (!txa_call_allowed(call))
+        txa_observe_between_writes();
+        if (capture.armed && capture.application_dml && capture.dml == NULL &&
+            txa_dml_command(query->commandType))
+        {
+            if (!txa_dml_query(query, query_string, true))
+                txa_other_statement();
+        }
+        else if (!(txa_ri_query_allowed(query)) &&
+                 !txa_call_allowed(txa_query_call(query)))
             txa_other_statement();
+        txa_observe_between_writes();
     }
 
     if (previous_planner)
@@ -362,7 +481,28 @@ txa_executor_start(QueryDesc *desc, int eflags)
         else
             txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
     }
+    else if (capture.armed && capture.application_dml && capture.dml == NULL &&
+             txa_dml_command(stmt->commandType))
+    {
+        List *peers = NIL;
+
+        txa_observe_between_writes();
+        if (capture.reason == TXA_REASON_NONE &&
+            !(eflags & (EXEC_FLAG_EXPLAIN_ONLY | EXEC_FLAG_SKIP_TRIGGERS)) &&
+            txa_dml_plan(desc, &peers) && XactLastRecEnd == capture.observed_end)
+        {
+            capture.dml = desc;
+            capture.dml_start = XactLastRecEnd;
+            capture.foreign_key_peers = peers;
+        }
+        else
+        {
+            list_free(peers);
+            txa_other_statement();
+        }
+    }
     else if ((IsTransactionBlock() || result.pending) &&
+             !(txa_ri_active() && txa_ri_plan(stmt, capture.foreign_key_peers)) &&
              !txa_call_allowed(txa_plan_call(stmt)))
         txa_other_statement();
 
@@ -370,17 +510,47 @@ txa_executor_start(QueryDesc *desc, int eflags)
         previous_executor_start(desc, eflags);
     else
         standard_ExecutorStart(desc, eflags);
+
+    if (capture.dml == desc &&
+        (!txa_dml_open_indexes(desc) || XactLastRecEnd != capture.dml_start))
+        txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
 }
 
 static void
 txa_executor_run(QueryDesc *desc, ScanDirection direction, uint64 count)
 {
     TxaCall saved_call = executing_call;
+    Oid saved_function = executing_function;
+
+    if (capture.dml == desc)
+    {
+        if (capture.dml_ran || !ScanDirectionIsForward(direction) || count != 0 ||
+            XactLastRecEnd != capture.dml_start)
+            txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
+        capture.dml_ran = true;
+    }
+    else
+    {
+        txa_observe_between_writes();
+        /* A portal can be started by Bind before an application arms. */
+        if (capture.armed && capture.application_dml && !capture.writing &&
+            !(txa_ri_active() && txa_ri_plan(desc->plannedstmt, capture.foreign_key_peers)) &&
+            !txa_call_allowed(txa_plan_call(desc->plannedstmt)))
+            txa_other_statement();
+    }
 
     if (capture.writing || saved_call != TXA_CALL_OTHER || !ScanDirectionIsForward(direction))
         executing_call = TXA_CALL_OTHER;
     else if (capture.explicit_begin || result.pending)
         executing_call = txa_plan_call(desc->plannedstmt);
+    executing_function = InvalidOid;
+    if (executing_call != TXA_CALL_OTHER)
+    {
+        TargetEntry *entry = linitial_node(TargetEntry,
+                                            desc->plannedstmt->planTree->targetlist);
+
+        executing_function = castNode(FuncExpr, entry->expr)->funcid;
+    }
 
     PG_TRY();
     {
@@ -392,8 +562,67 @@ txa_executor_run(QueryDesc *desc, ScanDirection direction, uint64 count)
     PG_FINALLY();
     {
         executing_call = saved_call;
+        executing_function = saved_function;
     }
     PG_END_TRY();
+}
+
+static bool
+txa_record_write(XLogRecPtr before)
+{
+    FullTransactionId top = GetTopFullTransactionIdIfAny();
+
+    if (!FullTransactionIdIsValid(top) || XactLastRecEnd <= before ||
+        (FullTransactionIdIsValid(capture.full_xid) &&
+         !FullTransactionIdEquals(capture.full_xid, top)))
+    {
+        txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
+        return false;
+    }
+    capture.full_xid = top;
+    capture.write_end = capture.observed_end = XactLastRecEnd;
+    return true;
+}
+
+static void
+txa_executor_finish(QueryDesc *desc)
+{
+    bool tracked = capture.dml == desc;
+
+    if (tracked)
+        capture.dml_finishing = true;
+
+    PG_TRY();
+    {
+        if (previous_executor_finish)
+            previous_executor_finish(desc);
+        else
+            standard_ExecutorFinish(desc);
+    }
+    PG_FINALLY();
+    {
+        if (tracked)
+            capture.dml_finishing = false;
+    }
+    PG_END_TRY();
+
+    if (tracked)
+    {
+        if (capture.reason == TXA_REASON_NONE)
+        {
+            if (!capture.dml_ran || desc->estate->es_total_processed == 0)
+            {
+                if (XactLastRecEnd != capture.dml_start)
+                    txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
+            }
+            else
+                txa_record_write(capture.dml_start);
+        }
+        capture.dml = NULL;
+        capture.dml_ran = false;
+        list_free(capture.foreign_key_peers);
+        capture.foreign_key_peers = NIL;
+    }
 }
 
 static bool
@@ -439,6 +668,10 @@ txa_process_utility(PlannedStmt *stmt, const char *query_string,
         (((TransactionStmt *) node)->kind == TRANS_STMT_BEGIN ||
          ((TransactionStmt *) node)->kind == TRANS_STMT_START);
 
+    txa_observe_between_writes();
+    if (capture.armed && capture.application_dml &&
+        (capture.dml != NULL || !txa_dml_single_statement(query_string)))
+        txa_other_statement();
     if (result.pending || capture.writing ||
         (IsTransactionBlock() && (!begin || capture.explicit_begin) &&
          !txa_utility_allowed(node)))
@@ -451,9 +684,17 @@ txa_process_utility(PlannedStmt *stmt, const char *query_string,
         standard_ProcessUtility(stmt, query_string, read_only_tree, context,
                                 params, query_env, dest, qc);
 
-    if (begin && context == PROCESS_UTILITY_TOPLEVEL && IsTransactionBlock() &&
-        GetCurrentTransactionNestLevel() == 1)
+    if (begin && !capture.explicit_begin && context == PROCESS_UTILITY_TOPLEVEL &&
+        IsTransactionBlock() && GetCurrentTransactionNestLevel() == 1)
+    {
+        XLogRecPtr before = XactLastRecEnd;
+
         capture.explicit_begin = true;
+        capture.protocol_proved = ActivePortal != NULL && ActivePortal->cplan == NULL &&
+                                  txa_dml_single_statement(query_string) &&
+                                  txa_dml_prepared_parameters() &&
+                                  XactLastRecEnd == before;
+    }
 }
 
 static void
@@ -466,7 +707,7 @@ txa_precommit(void)
         txa_invalidate(TXA_REASON_NO_SUPPORTED_WRITE);
         return;
     }
-    if (XactLastRecEnd != capture.write_end ||
+    if (capture.dml != NULL || XactLastRecEnd != capture.write_end ||
         (MyXactFlags & XACT_FLAGS_ACCESSEDTEMPNAMESPACE))
     {
         txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
@@ -565,12 +806,20 @@ _PG_init(void)
     /* A backend that loaded us mid-transaction must finish that transaction. */
     lifecycle_ready = !IsTransactionState();
 
+    previous_post_parse_analyze = post_parse_analyze_hook;
+    post_parse_analyze_hook = txa_post_parse_analyze;
+    previous_needs_fmgr = needs_fmgr_hook;
+    needs_fmgr_hook = txa_needs_fmgr;
+    previous_fmgr = fmgr_hook;
+    fmgr_hook = txa_fmgr;
     previous_planner = planner_hook;
     planner_hook = txa_planner;
     previous_executor_start = ExecutorStart_hook;
     ExecutorStart_hook = txa_executor_start;
     previous_executor_run = ExecutorRun_hook;
     ExecutorRun_hook = txa_executor_run;
+    previous_executor_finish = ExecutorFinish_hook;
+    ExecutorFinish_hook = txa_executor_finish;
     previous_process_utility = ProcessUtility_hook;
     ProcessUtility_hook = txa_process_utility;
     RegisterXactCallback(txa_xact_callback, NULL);
@@ -580,11 +829,11 @@ _PG_init(void)
 Datum
 pg_txanchor_probe_version(PG_FUNCTION_ARGS)
 {
-    PG_RETURN_TEXT_P(cstring_to_text("pg_txanchor/0.2.0 pg19-exact-capture-probe"));
+    PG_RETURN_TEXT_P(cstring_to_text("pg_txanchor/0.3.0 pg19-exact-capture-probe"));
 }
 
-Datum
-pg_txanchor_arm(PG_FUNCTION_ARGS)
+static Datum
+txa_arm(FunctionCallInfo fcinfo, bool application_dml)
 {
     char *id = txa_request_id(PG_GETARG_DATUM(0));
 
@@ -599,6 +848,9 @@ pg_txanchor_arm(PG_FUNCTION_ARGS)
         PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:WRITER_REQUIRED"));
     if (capture.armed)
         PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:ALREADY_ARMED"));
+    if (application_dml && (!capture.protocol_proved || ActivePortal == NULL ||
+                            !txa_dml_single_statement(ActivePortal->sourceText)))
+        PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:PROTOCOL_UNPROVED"));
     /* Catalog lookups can prune a page without assigning an XID. */
     if (capture.prearm_effect_seen ||
         FullTransactionIdIsValid(GetTopFullTransactionIdIfAny()) ||
@@ -606,10 +858,26 @@ pg_txanchor_arm(PG_FUNCTION_ARGS)
         PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS"));
 
     capture.request.extension_oid = get_extension_oid("pg_txanchor", false);
+    if (application_dml && XLogRecPtrIsValid(XactLastRecEnd))
+        PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS"));
     capture.request.user_oid = GetOuterUserId();
     strlcpy(capture.request.id, id, sizeof(capture.request.id));
+    capture.observed_end = XactLastRecEnd;
+    capture.application_dml = application_dml;
     capture.armed = true;
     PG_RETURN_TEXT_P(cstring_to_text("ARMED"));
+}
+
+Datum
+pg_txanchor_arm(PG_FUNCTION_ARGS)
+{
+    return txa_arm(fcinfo, false);
+}
+
+Datum
+pg_txanchor_arm_dml(PG_FUNCTION_ARGS)
+{
+    return txa_arm(fcinfo, true);
 }
 
 Datum
@@ -631,7 +899,9 @@ pg_txanchor_capture_write(PG_FUNCTION_ARGS)
     }
     if (capture.reason != TXA_REASON_NONE)
         PG_RETURN_TEXT_P(cstring_to_text("UNAVAILABLE:TRANSACTION_INELIGIBLE"));
-    if (executing_call != TXA_CALL_WRITE || XLogRecPtrIsValid(capture.write_end))
+    txa_observe_between_writes();
+    if (executing_call != TXA_CALL_WRITE || capture.receipt_written ||
+        capture.dml != NULL || capture.reason != TXA_REASON_NONE)
     {
         txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
         PG_RETURN_TEXT_P(cstring_to_text("UNAVAILABLE:CONTROLLED_CALL_REQUIRED"));
@@ -660,12 +930,14 @@ pg_txanchor_capture_write(PG_FUNCTION_ARGS)
     }
     table_close(relation, NoLock);
 
-    capture.full_xid = GetTopFullTransactionId();
+    txa_observe_between_writes();
+    if (capture.reason != TXA_REASON_NONE)
+        PG_RETURN_TEXT_P(cstring_to_text("UNAVAILABLE:TRANSACTION_INELIGIBLE"));
     values[0] = PG_GETARG_DATUM(0);
     values[1] = PG_GETARG_DATUM(1);
     values[2] = PG_GETARG_DATUM(2);
     values[3] = TimestampTzGetDatum(GetCurrentTimestamp());
-    values[4] = UInt64GetDatum(U64FromFullTransactionId(capture.full_xid));
+    values[4] = UInt64GetDatum(U64FromFullTransactionId(GetTopFullTransactionId()));
     before = XactLastRecEnd;
 
     capture.writing = true;
@@ -689,12 +961,12 @@ pg_txanchor_capture_write(PG_FUNCTION_ARGS)
     PG_END_TRY();
 
     if (!capture.internal_insert_seen || capture.reason != TXA_REASON_NONE ||
-        XactLastRecEnd <= before)
+        !txa_record_write(before))
     {
         txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
         PG_RETURN_TEXT_P(cstring_to_text("UNAVAILABLE:TRANSACTION_INELIGIBLE"));
     }
-    capture.write_end = XactLastRecEnd;
+    capture.receipt_written = true;
     PG_RETURN_TEXT_P(cstring_to_text("CAPTURED"));
 }
 

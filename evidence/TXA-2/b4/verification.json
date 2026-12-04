@@ -1,0 +1,79 @@
+{
+  "adjacent_positive_controls": 39,
+  "application_boundaries": [
+    {
+      "application": true,
+      "case": "T12a-application",
+      "data_dir": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/full.GGOCLr/lab/txa2-boundary.47ondhnj/T12a-application",
+      "expected_end": "0/03004000",
+      "replayed_end": "0/03004000",
+      "replayed_tli": 1,
+      "system": 7715493529258207339,
+      "token": "TXA1:v1:exact:7715493529258207339:16384:1:668:0/3004000:txa2-20261204T165439Z.BxMPXV-app-bnd-0002",
+      "witness": "op-txa2-20261204T165439Z.BxMPXV-app-bnd-0002",
+      "xid": 668
+    },
+    {
+      "application": true,
+      "case": "T12b-application",
+      "data_dir": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/full.GGOCLr/lab/txa2-boundary.47ondhnj/T12b-application",
+      "expected_end": "0/05000048",
+      "replayed_end": "0/05000048",
+      "replayed_tli": 1,
+      "system": 7715493529258207339,
+      "token": "TXA1:v1:exact:7715493529258207339:16384:1:670:0/5000048:txa2-20261204T165439Z.BxMPXV-app-bnd-0004",
+      "witness": "op-txa2-20261204T165439Z.BxMPXV-app-bnd-0004",
+      "xid": 670
+    }
+  ],
+  "application_crash": {
+    "async_write_survived": false,
+    "case": "T06-restart-application",
+    "exact": 1,
+    "excluded": 1,
+    "result": "PASS"
+  },
+  "application_heap_changes": {
+    "delete": 10016,
+    "insert": 10016,
+    "update": 10016
+  },
+  "checks": [
+    "11 repository tests",
+    "ShellCheck",
+    "3 PGXS regressions",
+    "physical replay",
+    "verified installed extension and source digests"
+  ],
+  "input_archive_sha256": "851464f8373b116149affb6fa74b224eb1d1082f333c0ad5ec81ee934d02fc7d",
+  "mirrored_exact_commits": {
+    "application": 10016,
+    "receipt": 10016
+  },
+  "paired_wal": {
+    "bytes": 539,
+    "case": "B4-no-extra-WAL",
+    "extra_bytes": 0,
+    "extra_records": 0,
+    "operations": [
+      "insert",
+      "update",
+      "delete"
+    ],
+    "records": 5,
+    "result": "PASS"
+  },
+  "pg_source": "5c839a2a08b9b87a349be97371fac6c5a2873b10",
+  "refused_scope_cases": 35,
+  "result": "PASS",
+  "retained_azure_run": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/full.GGOCLr",
+  "retained_capture_directory": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/full.GGOCLr/lab/evidence/txa2-20261204T165439Z.BxMPXV",
+  "retained_log_sha256": {
+    "capture.log": "09e4cd9c35ff77b1b7b5b2dc66dae676060382d7e4fc9c56829051ad62ae5a84",
+    "contracts.log": "f531b4885d9614db76a3bb24373a84246243609ce2df4de409e0761f60488c9d",
+    "installcheck.log": "984908744be922295f2a242528c3e31295ae84f97338ca63e32d512d293788d5",
+    "replay.log": "e43761d8e4ab5d1a3bc33e461c4acff7471070d5991d9b2992e1a166935e96fe",
+    "shellcheck.log": "602f8419784cf3389f21393cd71439f685b232fbee961acd411c90b7b460c355"
+  },
+  "source_manifest_sha256": "79b9ed700f0ac00c8c5305bad0d8a4c82ad45d70a339dd4c401ec1c21de7764f"
+}

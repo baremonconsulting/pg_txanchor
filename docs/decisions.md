@@ -9,7 +9,7 @@
 | D5 | Open – owner decision pending |
 | D6 | Open – owner decision pending |
 | D7 | Open – owner decision pending |
-| P1 | Open – owner decision pending |
+| P1 | The copyright notice is `Copyright (c) 2026, Baremon s.r.o.`. |
 
 ## Carried-over acceptance items
 

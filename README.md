@@ -30,3 +30,7 @@ See [the lab guide](lab/README.md) and [TXA-1 evidence](evidence/TXA-1/result.md
 - [Validation plan](docs/validation.md)
 
 Jan Suchánek is the sole merge and release authority. No release is created automatically from CI.
+
+## License
+
+PostgreSQL License (SPDX identifier `PostgreSQL`). [License text](LICENSE)

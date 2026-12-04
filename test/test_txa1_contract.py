@@ -43,6 +43,8 @@ class Txa1RepositoryContractTests(unittest.TestCase):
         self.assertIn("REFUSE", start_lab)
 
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertNotIn("${{ runner.temp }}", ci)
+        self.assertIn("$RUNNER_TEMP", ci)
         self.assertIn("libipc-run-perl", ci)
         self.assertIn("python3 -m unittest", ci)
         self.assertIn("./lab/start_lab.sh", ci)

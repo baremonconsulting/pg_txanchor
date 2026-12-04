@@ -11,14 +11,17 @@ jobs:
     timeout-minutes: 45
     env:
       PG_TAG: REL_19_0
-      PG_SRC: ${{ runner.temp }}/postgresql-19
-      PG_BUILD: ${{ runner.temp }}/postgresql-19-build
-      PG_PREFIX: ${{ runner.temp }}/postgresql-19-prefix
-      LAB_ROOT: ${{ runner.temp }}/pg-txanchor-lab
       PRIMARY_PORT: "55491"
       STANDBY_PORT: "55492"
     steps:
       - uses: actions/checkout@v4
+
+      - name: Configure isolated paths
+        run: |
+          echo "PG_SRC=$RUNNER_TEMP/postgresql-19" >> "$GITHUB_ENV"
+          echo "PG_BUILD=$RUNNER_TEMP/postgresql-19-build" >> "$GITHUB_ENV"
+          echo "PG_PREFIX=$RUNNER_TEMP/postgresql-19-prefix" >> "$GITHUB_ENV"
+          echo "LAB_ROOT=$RUNNER_TEMP/pg-txanchor-lab" >> "$GITHUB_ENV"
 
       - name: Install PostgreSQL build dependencies
         run: |

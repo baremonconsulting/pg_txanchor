@@ -5,7 +5,7 @@ from dataclasses import replace
 
 from lab.lineage import (
     HISTORY_LIMIT, Anchor, Authority, History, HistoryError, Observation, Point,
-    coverage, parse_history, release,
+    baselines, coverage, parse_history, release, token_fields_only,
 )
 
 
@@ -40,6 +40,19 @@ class LineageProbeTests(unittest.TestCase):
         conflict = replace(self.target, history=parse_history(3, b"1\t0/108\n2\t0/200\n"))
         self.assertEqual("AUTHORITY_UNKNOWN", coverage(self.authority, route, self.anchor))
         self.assertEqual("HISTORY_UNKNOWN", coverage(self.authority, conflict, self.anchor))
+
+    def test_exact_anchor_from_another_branch_with_the_same_timeline(self):
+        authority = replace(self.authority, history=History(2, ((1, 0x100),)))
+        eligible = replace(self.target, history=authority.history, receiver_tli=2,
+                           completed=Point(0x190, 2), started=Point(0x190, 2))
+        forked = replace(self.anchor, origin=History(2, ((1, 0x108),)), start=0x160, end=0x180)
+        behind = replace(eligible, completed=Point(0x170, 2), started=Point(0x170, 2))
+
+        self.assertEqual("HISTORY_UNKNOWN", coverage(authority, eligible, forked))
+        self.assertTrue(baselines(eligible, forked)["numeric"])
+        self.assertTrue(baselines(eligible, forked)["strict_tli"])
+        self.assertEqual("BEHIND", token_fields_only(authority, behind, behind, forked))
+        self.assertEqual("SATISFIED", token_fields_only(authority, eligible, eligible, forked))
 
     def test_history_rejects_missing_root_unordered_and_oversize(self):
         for raw in (b"2\t0/100\n", b"2\t0/100\n1\t0/200\n",

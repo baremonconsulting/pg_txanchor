@@ -5,16 +5,22 @@ import hashlib
 import json
 import random
 import shutil
+import socket
 import traceback
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
+from audit_lineage import audit_seed, rows
 from capture_oracle import Evidence, FLUSH_SQL, INSERT_SQL, LOW_XID, Lab, lsn, lsn_text, need_oracle, query, require, value, xid
 from lineage import Point
-from lineage_controls import history_cases, identical_timeline, incarnation_controls, rejoin_control, reused_timeline
+from lineage_controls import (
+    history_cases, identical_timeline, incarnation_controls, rejoin_control, reused_anchor,
+    reused_timeline,
+)
 from lineage_lab import (
-    Fixture, SEGMENT, add_anchors, advance, decode, observational_read, observe,
+    Fixture, PORTS_PER_SEED, SEGMENT, add_anchors, advance, decode, observational_read, observe,
     replay_breakpoint, segment_name,
 )
 
@@ -190,26 +196,33 @@ def cascading(fixture, base, prefix, relay, writer, fork, common, lost, new):
     return downstream
 
 
-def lossless(fixture, base, full, common, lost, seed, *, conflicting=None):
-    last = lost[-1]
-    outcome = fixture.promote_archive(base, "lossless-writer", full, last)
-    identity = fixture.authority(outcome, [])
+def promote_lossless(fixture, base, full, last):
+    writer = fixture.promote_archive(base, "lossless-writer", full, last)
+    identity = fixture.authority(writer, [])
     need_oracle(identity.history.forks == ((1, last.end),), "T10 did not inherit every old COMMIT")
+    return writer
+
+
+def lossless(fixture, base, full, common, lost, seed, *, writer=None, conflicting=None):
+    if writer is None:
+        writer = promote_lossless(fixture, base, full, lost[-1])
+    else:
+        fixture.start(writer)
     if conflicting:
-        advance(outcome, conflicting[1][-1].end)
-    lab = Lab(fixture.evidence, outcome.data, outcome.port, outcome.db)
-    title = add_anchors(lab, seed, "lossless", 1)
+        advance(writer, conflicting[1][-1].end)
+    lab = Lab(fixture.evidence, writer.data, writer.port, writer.db)
+    latest, = add_anchors(lab, seed, "lossless", 1)
     archive = fixture.path / "lossless-archive"
     shutil.copytree(full, archive)
-    fixture.seal(outcome, archive, 2, title[-1].end)
-    probe = fixture.standby(base, "lossless-standby", archive=archive, upstream=outcome)
-    fixture.await_replay(probe, title[-1].end, 2)
-    authority = fixture.authority(outcome, [probe])
+    fixture.seal(writer, archive, 2, latest.end)
+    probe = fixture.standby(base, "lossless-standby", archive=archive, upstream=writer)
+    fixture.await_replay(probe, latest.end, 2)
+    authority = fixture.authority(writer, [probe])
     observational_read(fixture, "T10", probe, authority, common + lost, "SATISFIED")
     if conflicting:
         reused_timeline(fixture, probe, conflicting[0], authority, conflicting[1])
     fixture.stop(probe)
-    fixture.stop(outcome)
+    fixture.stop(writer)
 
 
 def run_scenario(fixture, random_seed, count, controls):
@@ -222,11 +235,17 @@ def run_scenario(fixture, random_seed, count, controls):
     need_oracle(authority.history.tli == 2 and authority.history.forks == ((1, fork.end),),
                 "B did not promote at the expected parent COMMIT end")
     stale_cases(fixture, stale, authority, common, lost)
+    alternate_writer = foreign = None
     if controls:
         rejoin_control(fixture, stale, authority_writer, authority, common)
+        alternate_writer = promote_lossless(fixture, base, full, lost[-1])
+        alternate_lab = Lab(fixture.evidence, alternate_writer.data,
+                            alternate_writer.port, alternate_writer.db)
+        foreign, = add_anchors(alternate_lab, seed, "foreign-origin", 1)
+        fixture.stop(alternate_writer)
 
     # Keep the new history advancing so the old numeric rule demonstrably accepts lost WAL.
-    advance(authority_writer, watermarks[-1])
+    advance(authority_writer, max(watermarks[-1], foreign.end) if foreign else watermarks[-1])
     writer_lab = Lab(fixture.evidence, authority_writer.data, authority_writer.port, authority_writer.db)
     new = add_anchors(writer_lab, seed, "authority", 2)
     archive = fixture.path / "authority-archive"
@@ -235,6 +254,8 @@ def run_scenario(fixture, random_seed, count, controls):
     reader = fixture.standby(base, "authority-standby", archive=archive, upstream=authority_writer)
     target = fixture.authority(authority_writer, [reader])
     fixture.await_replay(reader, new[-1].end, 2)
+    if foreign:
+        reused_anchor(fixture, reader, target, foreign)
     observe_lossy(fixture, "T11", reader, target, common, lost)
     fork_proof(fixture, authority_writer, prefix, full, archive, fork)
     observe_lossy(fixture, "T12", reader, target, common, lost)
@@ -274,49 +295,101 @@ def run_scenario(fixture, random_seed, count, controls):
     observe_lossy(fixture, "T15", archive_only, final, common, lost, new + latest)
     fixture.stop(archive_only)
     fixture.stop(reader)
-    lossless(fixture, base, full, common, lost, seed, conflicting=(authority, new) if controls else None)
+    lossless(fixture, base, full, common, lost, seed, writer=alternate_writer,
+             conflicting=(authority, new) if controls else None)
     if controls:
         identical_timeline(fixture, base, prefix, authority_writer, authority, fork, new[-1], seed)
         incarnation_controls(fixture, authority, common, seed)
 
 
-def run_seed(root, seed, port, count, controls):
+def prune_completed_fixture(evidence, identity):
+    root = evidence.path
+    data = root / "fixture-data"
+    physical_root = data.resolve(strict=True)
+    stats, mismatches = audit_seed(root, identity, rows(root, "writer")[0], defaultdict(list))
+    require(not mismatches and stats["false_satisfied"] == stats["false_diverged"] == 0,
+            f"{root.name}: seed audit failed before fixture cleanup")
+    sealed = {Path(record["archive"]) / name: digest
+              for record in rows(root, "wal-copies") for name, digest in record["files"]}
+    need_oracle(sealed, f"{root.name}: sealed archive inventory is empty")
+    for path, digest in sealed.items():
+        need_oracle(path.resolve(strict=True).is_relative_to(physical_root) and
+                    hashlib.sha256(path.read_bytes()).hexdigest() == digest,
+                    f"{root.name}: final archive hash mismatch for {path.name}")
+    free = shutil.disk_usage(root).free
+    shutil.rmtree(data)
+    evidence.save("storage", dict(phase="fixture pruned", verified_archive_files=len(sealed),
+                                  available_before=free, available_after=shutil.disk_usage(root).free))
+
+
+def run_seed(root, seed, port, count, controls, prune_successful_fixtures=False):
     root.mkdir(parents=True)
     e = Evidence(root)
-    fixture = Fixture(root, e, port)
-    e.save("run", dict(seed=seed, common_minimum=count, first_port=port, controls=controls))
+    data = root
+    if prune_successful_fixtures:
+        data = root / "fixture-data"
+        data.mkdir()
+    fixture = Fixture(data, e, port)
+    identity = dict(seed=seed, common_minimum=count, first_port=port, controls=controls)
+    e.save("run", identity)
     try:
-        run_scenario(fixture, seed, count, controls)
+        try:
+            run_scenario(fixture, seed, count, controls)
+        finally:
+            fixture.close()
+        if prune_successful_fixtures:
+            prune_completed_fixture(e, identity)
     except Exception as error:
         e.save("failure", dict(error=repr(error), traceback=traceback.format_exc()))
         raise
-    finally:
-        fixture.close()
     result = dict(seed=seed, evidence=str(root), result="PASS")
     print(json.dumps(result), flush=True)
     return result
+
+
+def check_loopback_ports(first, runs):
+    last = first + runs * PORTS_PER_SEED - 1
+    require(runs > 0 and 1024 <= first <= last <= 65535, "invalid lab port block")
+    port_range = Path("/proc/sys/net/ipv4/ip_local_port_range")
+    try:
+        low, high = map(int, port_range.read_text().split())
+    except (OSError, ValueError) as error:
+        raise RuntimeError("BLOCKED: cannot read the Linux ephemeral port range") from error
+    need_oracle(last < low or first > high,
+                f"loopback port block {first}-{last} overlaps the Linux ephemeral range {low}-{high}")
+    for port in range(first, last + 1):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                listener.bind(("127.0.0.1", port))
+            except OSError as error:
+                raise RuntimeError(f"BLOCKED: loopback port {port} is unavailable: {error.strerror}") from error
+    print(f"Checked loopback ports {first}-{last}, Linux ephemeral range {low}-{high}", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--seed", type=int, required=True)
-    parser.add_argument("--port", type=int, default=55801)
+    parser.add_argument("--port", type=int, default=16500)
     parser.add_argument("--count", type=int, default=100)
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--jobs", type=int, default=1)
-    parser.add_argument("--controls", action="store_true")
+    parser.add_argument("--controls", action="store_true", help="run branch-identity controls in every seed")
+    parser.add_argument("--prune-successful-fixtures", action="store_true",
+                        help="release physical files after a successful seed audit")
     args = parser.parse_args()
     require(args.count >= 100, "G1-C2 requires at least 100 tracked exact tokens")
-    require(0 < args.jobs <= args.runs and 1024 <= args.port <= 65535 - args.runs * 24,
-            "invalid worker count or lab port range")
+    require(0 < args.jobs <= args.runs, "invalid worker count")
+    check_loopback_ports(args.port, args.runs)
     args.root.mkdir(parents=True)
     with ThreadPoolExecutor(max_workers=args.jobs) as executor:
         futures = []
         for i in range(args.runs):
             seed = args.seed + i
             futures.append(executor.submit(run_seed, args.root / f"s{seed}", seed,
-                                           args.port + i * 24, args.count, args.controls and i == 0))
+                                           args.port + i * PORTS_PER_SEED, args.count, args.controls,
+                                           args.prune_successful_fixtures))
         results = [f.result() for f in futures]
     with (args.root / "run-summary.json").open("w") as out:
         json.dump(results, out, indent=2)

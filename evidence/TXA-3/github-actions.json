@@ -1,0 +1,29 @@
+{
+  "checkout": "4c0879d262926f230fe80908c04bcffa548cb581",
+  "checkout_tree": "6a3f562fcdb0a5d482decdacfe2236748bc8c7f2",
+  "conclusion": "success",
+  "earlier_failed_runs": [
+    47351021514,
+    47353851391
+  ],
+  "github_repository": "baremonconsulting/pg_txanchor",
+  "head": "599194cff9c882b2d5a7b1aec9c4d5b996b68c12",
+  "job": 145124636691,
+  "lineage_artifact": {
+    "id": 15851914068,
+    "sha256": "sha256:af61246af85689f6c06b3d6c577aea40f47b800b8ec28e9b2f5fd48fe192867b",
+    "size_bytes": 976118
+  },
+  "matrix_completed_at": "2026-12-04T14:49:52Z",
+  "matrix_started_at": "2026-12-04T14:48:29Z",
+  "pull_request": 5,
+  "regression_artifact": {
+    "id": 15853741876,
+    "sha256": "sha256:8d9a3c8f1f4c0704304ebe96982ad9dac2fa34c3a6fb6a29801213c96b956fb7"
+  },
+  "source_files": 124,
+  "source_manifest_sha256": "9f7caa2918e0cf8896c561327cffbcb43b967747ac71414be0dd528afb90077c",
+  "verified_debugger_hits": 40,
+  "verified_final_archive_files": 380,
+  "workflow_run": 47357155627
+}

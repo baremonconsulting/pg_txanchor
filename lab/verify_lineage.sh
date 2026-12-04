@@ -13,7 +13,11 @@ ROOT=${TXA3_ROOT:?Set TXA3_ROOT to a fresh absolute directory}
 SEED=${TXA3_SEED:-41031}
 RUNS=${TXA3_RUNS:-20}
 JOBS=${TXA3_JOBS:-2}
-PORT=${TXA3_PORT:-55801}
+PORT=${TXA3_PORT:-16500}
+DATA_OPTIONS=()
+if [[ ${TXA3_PRUNE_SUCCESSFUL_FIXTURES:-0} == 1 ]]; then
+    DATA_OPTIONS+=(--prune-successful-fixtures)
+fi
 case "$ROOT" in (/*) ;; (*) printf 'TXA3_ROOT must be absolute\n' >&2; exit 2 ;; esac
 test "$(git -C "$TXA3_PG_SRC" rev-parse HEAD)" = 5c839a2a08b9b87a349be97371fac6c5a2873b10
 test "$(git -C "$TXA3_PG_SRC" rev-parse 'REL_19_0^{commit}')" = 5c839a2a08b9b87a349be97371fac6c5a2873b10
@@ -32,5 +36,6 @@ bin=$("$PG_CONFIG" --bindir)
     printf 'TXA3_GDB=%s\nTXA3_GDB_PREFIX=%s\n' "$TXA3_GDB" "$TXA3_GDB_PREFIX"
 } | tee "$ROOT/build-identity.txt"
 "$PYTHON" -B "$LAB_DIR/verify_lineage.py" --root "$ROOT/matrix" --port "$PORT" \
-    --seed "$SEED" --runs "$RUNS" --jobs "$JOBS" --controls |& tee "$ROOT/matrix.log"
-"$PYTHON" -B "$LAB_DIR/audit_lineage.py" "$ROOT/matrix" | tee "$ROOT/audit.json"
+    --seed "$SEED" --runs "$RUNS" --jobs "$JOBS" --controls "${DATA_OPTIONS[@]}" |& tee "$ROOT/matrix.log"
+"$PYTHON" -B "$LAB_DIR/audit_lineage.py" "$ROOT/matrix" \
+    --case-counts "$ROOT/case-counts.tsv" | tee "$ROOT/audit.json"

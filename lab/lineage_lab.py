@@ -1,6 +1,7 @@
 """Cluster, WAL and replay observations for the isolated TXA-03 lab."""
 
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -19,12 +20,13 @@ from capture_oracle import (
 )
 from lineage import (
     COVERED, Anchor, Authority, HistoryError, Observation, Point, baselines, coverage, eligibility,
-    history_bytes, parse_history, release,
+    history_bytes, parse_history, release, token_fields_only,
 )
 
 
 DB = "postgres"
 SEGMENT = 1 << 20
+PORTS_PER_SEED = 24
 _WAL = re.compile(r"[0-9A-F]{24}")
 REPLAY_SQL = """
     SELECT (pg_control_system()).system_identifier,
@@ -54,11 +56,17 @@ class Fixture:
         self.evidence = evidence
         self.programs = Programs(evidence)
         self.port = port
+        self.port_limit = port + PORTS_PER_SEED
         self.running = {}
 
-    def init_writer(self, name):
-        node = Node(name, self.path / name, self.port)
+    def allocate_port(self):
+        require(self.port < self.port_limit, "seed exhausted its loopback port block")
+        port = self.port
         self.port += 1
+        return port
+
+    def init_writer(self, name):
+        node = Node(name, self.path / name, self.allocate_port())
         self.programs.run("cluster.log", "initdb", "--no-locale", "--encoding=UTF8",
                           "--auth-local=trust", "--auth-host=trust", "--wal-segsize=1",
                           "-D", node.data)
@@ -75,8 +83,23 @@ class Fixture:
         return node
 
     def start(self, node):
-        self.programs.start(node.data, node.name)
         self.running[node.name] = node
+        try:
+            self.programs.start(node.data, node.name)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            output = self.evidence.path / f"{node.name}.log"
+            log = output.read_text(errors="replace") if output.is_file() else ""
+            markers = ("No space left on device", "Disk quota exceeded",
+                       "Cannot allocate memory", "Address already in use", "Permission denied")
+            failure = dict(node=node.name, port=node.port,
+                           disk_free_bytes=shutil.disk_usage(node.data.parent).free,
+                           log_markers=[marker for marker in markers if marker in log])
+            print(json.dumps({"startup_failure": failure}), flush=True)
+            try:
+                self.evidence.save("startup-failure", failure)
+            except OSError:
+                pass  # The job log still has the diagnostic if the disk is full.
+            raise
 
     def stop(self, node):
         status = subprocess.run([self.programs.bin / "pg_ctl", "-D", node.data, "status"],
@@ -100,8 +123,7 @@ class Fixture:
         return data
 
     def copy_node(self, base, name, **options):
-        node = Node(name, self.path / name, self.port)
-        self.port += 1
+        node = Node(name, self.path / name, self.allocate_port())
         command = ["cp", "-a", "--reflink=auto", str(base), str(node.data)]
         self.evidence.save("commands", dict(argv=command))
         subprocess.run(command, check=True, timeout=60)
@@ -262,7 +284,7 @@ def advance(node, end):
 
 def observational_read(fixture, label, node, authority, anchors, expected, *, gate=None,
                        history_dir=None, unsupported=False, marker=None, missing_receipts=False,
-                       log_case=True):
+                       log_case=True, compare_v1=False):
     """Measure protected rows and the release decision in the controlled lab."""
     with node.connection() as conn:
         before = observe(node, conn, history_dir, unsupported)
@@ -301,6 +323,8 @@ def observational_read(fixture, label, node, authority, anchors, expected, *, ga
         comparison = baselines(after, anchor)
         comparison["completed_only"] = (pre == COVERED and
                                         coverage(authority, after, anchor) == COVERED)
+        if compare_v1:
+            comparison["token_fields_only"] = token_fields_only(authority, before, after, anchor)
         item = dict(request=anchor.request, actual=actual, expected=want,
                     origin=anchor.origin.tli, xid=anchor.xid, start=anchor.start,
                     end=anchor.end, receipt=receipt, baseline=comparison)
@@ -309,8 +333,10 @@ def observational_read(fixture, label, node, authority, anchors, expected, *, ga
             fixture.evidence.save("failed-observation", dict(case=label, target=node.name,
                                   before=asdict(before), after=asdict(after), observation=item))
             require(False, f"{label} wanted {want} for {anchor.request}; got {actual}, receipt={receipt}")
-    fixture.evidence.save("observations", dict(case=label, target=node.name, before=asdict(before),
-                          after=asdict(after), observations=outcomes, snapshot=snapshot,
+    scope = dict(system=authority.system, database=authority.database,
+                 history=asdict(authority.history), endpoints=sorted(authority.endpoints))
+    fixture.evidence.save("observations", dict(case=label, target=node.name, authority=scope,
+                          before=asdict(before), after=asdict(after), observations=outcomes, snapshot=snapshot,
                           snapshot_time=time_seen, marker=marker.request if marker else None,
                           marker_receipt=rows.get(marker.request) if marker else None,
                           replay_oracle=asdict(independent) if independent else None))

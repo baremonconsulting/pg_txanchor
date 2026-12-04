@@ -1,7 +1,0 @@
-echo "# +++ regress install-check in  +++" && /home/azureuser/txa3-lineage.j1ykgI/pg19/lib/postgresql/pgxs/src/makefiles/../../src/test/regress/pg_regress --inputdir=./ --bindir='/home/azureuser/txa3-lineage.j1ykgI/pg19/bin'    --inputdir=test --schedule=test/serial_schedule
-# +++ regress install-check in  +++
-# using postmaster on 127.0.0.1, port 56401
-ok 1         - pg_txanchor                                24 ms
-ok 2         - pg_txanchor_capture                      1338 ms
-1..2
-# All 2 tests passed.

@@ -26,11 +26,13 @@ jobs:
           echo "PG_BUILD=$RUNNER_TEMP/postgresql-19-build" >> "$GITHUB_ENV"
           echo "PG_PREFIX=$RUNNER_TEMP/postgresql-19-prefix" >> "$GITHUB_ENV"
           echo "LAB_ROOT=$RUNNER_TEMP/pg-txanchor-lab" >> "$GITHUB_ENV"
+          echo "TXA3_ROOT=$RUNNER_TEMP/txa3-lineage" >> "$GITHUB_ENV"
+          echo "TXA3_INPUT=$RUNNER_TEMP/txa3-lineage-input" >> "$GITHUB_ENV"
 
       - name: Install PostgreSQL build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y bison flex libicu-dev libipc-run-perl libreadline-dev libssl-dev zlib1g-dev python3-psycopg2 shellcheck
+          sudo apt-get install -y bison flex gdb libicu-dev libipc-run-perl libreadline-dev libssl-dev zlib1g-dev python3-psycopg2 shellcheck
 
       - name: Run repository contract tests
         run: |
@@ -87,3 +89,35 @@ jobs:
           if [[ -x "$PG_PREFIX/bin/pg_ctl" ]]; then
             PG_CONFIG="$PG_PREFIX/bin/pg_config" ./lab/stop_lab.sh
           fi
+
+      - name: Run TXA-3 lineage matrix
+        id: lineage
+        shell: bash
+        env:
+          TXA3_GDB_PREFIX: "sudo -n timeout -k 5s 85s"
+          TXA3_PRUNE_SUCCESSFUL_FIXTURES: "1"
+        run: |
+          mkdir "$TXA3_INPUT"
+          git rev-parse HEAD > "$TXA3_INPUT/source-commit.txt"
+          git ls-files -z -- . ':(exclude)evidence/TXA-3/**' |
+            xargs -0r sha256sum > "$TXA3_INPUT/source.sha256"
+          test -s "$TXA3_INPUT/source.sha256"
+          PG_CONFIG="$PG_PREFIX/bin/pg_config" TXA3_PG_SRC="$PG_SRC" ./lab/verify_lineage.sh
+          sha256sum --strict --check --quiet "$TXA3_INPUT/source.sha256"
+
+      - name: Upload TXA-3 lineage evidence
+        if: always() && (steps.lineage.outcome == 'success' || steps.lineage.outcome == 'failure')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pg-txanchor-lineage-evidence
+          path: |
+            ${{ env.TXA3_INPUT }}/
+            ${{ env.TXA3_ROOT }}/build-identity.txt
+            ${{ env.TXA3_ROOT }}/audit.json
+            ${{ env.TXA3_ROOT }}/case-counts.tsv
+            ${{ env.TXA3_ROOT }}/matrix/run-summary.json
+            ${{ env.TXA3_ROOT }}/matrix/s*/*.jsonl
+            !${{ env.TXA3_ROOT }}/matrix/s*/commands.jsonl
+            !${{ env.TXA3_ROOT }}/matrix/s*/failure.jsonl
+            ${{ env.TXA3_ROOT }}/matrix/s*/gdb-*.log
+          if-no-files-found: error

@@ -1,14 +1,18 @@
 """Reconcile TXA-03 scenario outcomes with the recorded receipt and WAL evidence."""
 
 import argparse
+import csv
 import json
-from collections import Counter
+from collections import Counter, defaultdict
+from hashlib import sha256
 from pathlib import Path
 
 
 CORE = ("T10", "T11", "T12", "T13", "T14", "T15", "T27", "T35")
 BRANCH = {"T16", "T16a-descendant-only", "T16a-unproved", "T16b", "T16c", "T16d",
-          "T17a", "T17b", "T17c", "T23", "T34", "T34b"}
+          "T17a", "T17b", "T17b-anchor", "T17c", "T23", "T23-undesignated",
+          "T23-designated", "T34", "T34b"}
+CORE_VIEWS = (set(CORE) - {"T35"}) | {"T35-inside", "T35-race", "T35-stale", "T14-before-switch"}
 LOSSY = {"T11", "T12", "T13", "T14", "T15"}
 REFUSALS = {
     "T16": "HISTORY_UNKNOWN",
@@ -18,8 +22,11 @@ REFUSALS = {
     "T16d": "HISTORY_UNKNOWN",
     "T17a": "CLUSTER_MISMATCH",
     "T17b": "HISTORY_UNKNOWN",
+    "T17b-anchor": "HISTORY_UNKNOWN",
     "T17c": "AUTHORITY_UNKNOWN",
     "T23": "UNSUPPORTED",
+    "T23-undesignated": "AUTHORITY_UNKNOWN",
+    "T23-designated": "TOPOLOGY_CHANGED",
     "T34": "CLUSTER_MISMATCH",
     "T34b": "UNSUPPORTED",
 }
@@ -46,21 +53,45 @@ def lsn(text):
     return (int(high, 16) << 32) + int(low, 16)
 
 
-def audit_seed(path, summary):
+def check_original_cohorts(path, writer, captures, wal, cut):
+    common = {key for key, row in captures.items() if row["case"] == "common"}
+    labelled_lost = {key for key, row in captures.items() if row["case"] in {"lost", "marker"}}
+    original = {key for key, row in wal.items()
+                if (row["system"], row["database_oid"], row["timeline"]) ==
+                (writer["system"], writer["database_oid"], 1)}
+    fork = lsn(cut["fork"])
+    losing = {key for key in original if lsn(wal[key]["commit"][1]) > fork}
+    check(losing == labelled_lost and original - losing == common and
+          len(common) == cut["common_tokens"] and len(losing) == cut["lost_tokens"],
+          f"{path.name}: capture labels disagree with COMMITs around the recorded fork")
+    return common, losing
+
+
+def excluded_by_fork(view, wal_record):
+    authority = view["authority"]
+    fork = dict(authority["history"]["forks"]).get(wal_record["timeline"])
+    return (fork is not None and lsn(wal_record["commit"][1]) > fork and
+            (wal_record["system"], wal_record["database_oid"]) ==
+            (authority["system"], authority["database"]))
+
+
+def audit_seed(path, summary, writer, measurements):
     cases = keyed(rows(path, "cases"), "case")
     views = keyed(rows(path, "observations"), "case")
     captures = keyed(rows(path, "attempts"), "request")
     wal = keyed(rows(path, "oracle"), "request")
-    losing = {k for k, row in captures.items() if row["case"] in {"lost", "marker"}}
-    common = {k for k, row in captures.items() if row["case"] == "common"}
-    check(len(common) >= 100 and losing and set(captures) == set(wal),
+    check(set(captures) == set(wal), f"{path.name}: incomplete capture oracle")
+    cut, = rows(path, "fork-oracle")
+    common, losing = check_original_cohorts(path, writer, captures, wal, cut)
+    check(len(common) >= 100 and losing,
           f"{path.name}: incomplete capture oracle")
     check(all(case in cases and cases[case]["result"] == "PASS" for case in CORE),
           f"{path.name}: missing core outcome")
     check(all(cases[case]["count"] >= 100 for case in CORE), f"{path.name}: small cohort")
-    if summary["controls"]:
-        check(BRANCH <= set(cases) and all(cases[c]["result"] == "PASS" for c in BRANCH),
-              f"{path.name}: incomplete G1-C3 controls")
+    required_views = CORE_VIEWS | (BRANCH if summary["controls"] else set())
+    check(set(views) == required_views and set(cases) == required_views | {"T35"} and
+          all(case["result"] == "PASS" for case in cases.values()),
+          f"{path.name}: missing or unexpected scenario results")
 
     for key, row in wal.items():
         anchor, record = captures[key], row["commit"]
@@ -77,10 +108,13 @@ def audit_seed(path, summary):
               f"{path.name}: unmatched original token {key}")
 
     stats = Counter()
+    numeric_missing = Counter()
+    mismatches = []
     for case, view in views.items():
         check(view["before"]["backend"] == view["after"]["backend"] and
               view["snapshot"] and view["snapshot_time"], f"{path.name}/{case}: missing snapshot affinity")
         seen = keyed(view["observations"], "request")
+        check(len(seen) == cases[case]["count"] and seen, f"{path.name}/{case}: wrong case count")
         if case in LOSSY:
             check(common | losing <= set(seen.keys()), f"{path.name}/{case}: missing true positives or lost controls")
         elif case in {"T10", "T35-stale"}:
@@ -95,6 +129,7 @@ def audit_seed(path, summary):
             require_receipt = (a["operation"], a["top"])
             receipt = outcome["receipt"]
             exact_receipt = receipt is not None and tuple(receipt) == require_receipt
+            numeric_missing[case] += outcome["baseline"]["numeric"] and receipt is None
             want = outcome["expected"]
             if case in LOSSY:
                 want = "DIVERGED" if request in losing else "SATISFIED"
@@ -116,15 +151,20 @@ def audit_seed(path, summary):
                 want = "SATISFIED"
             elif case in REFUSALS:
                 want = REFUSALS[case]
-            check(outcome["actual"] == want == outcome["expected"] and
-                  (outcome["actual"] != "SATISFIED" or exact_receipt), f"{path.name}/{case}: wrong outcome for {request}")
+            actual = outcome["actual"]
+            stats["false_satisfied"] += actual == "SATISFIED" and (not exact_receipt or want != "SATISFIED")
+            stats["false_diverged"] += actual == "DIVERGED" and (receipt is not None or not excluded_by_fork(view, wal[request]))
+            if actual != want or outcome["expected"] != want:
+                mismatches.append(f"{path.name}/{case}: wrong outcome for {request}, wanted {want}, saw {actual}")
             if case != "T27":
                 record = wal[request]["commit"]
                 check((outcome["start"], outcome["end"], outcome["xid"]) ==
                       (lsn(record[0]), lsn(record[1]), a["top"]), f"{path.name}/{case}: anchor drift")
-            stats[outcome["actual"]] += 1
+            stats[actual] += 1
 
-    cut, = rows(path, "fork-oracle")
+    for case, result in cases.items():
+        measurements[case].append((result["count"], numeric_missing[case]))
+
     race = views["T35-race"]
     marker = cut["marker"]
     marker_token = next(row for row in captures.values() if row["case"] == "marker")
@@ -143,40 +183,122 @@ def audit_seed(path, summary):
     check(views["T13"]["after"]["completed"]["tli"] == 3 and
           views["T15"]["after"]["receiver_tli"] is None, f"{path.name}: multi-hop or archive-only evidence missing")
     if summary["controls"]:
-        check_branch_controls(path, views, wal)
+        stats["known_limitation_witnesses"] = check_branch_controls(path, views, wal, cut)
     stats["source_anchors"] = len(captures)
-    return stats
+    return stats, mismatches
 
 
-def check_branch_controls(path, views, wal):
+def check_foreign_anchor(views, wal, conflict):
+    view = views["T17b-anchor"]
+    witness, = view["observations"]
+    origin = wal[witness["request"]]
+    start, end = map(lsn, origin["commit"][:2])
+    authority = view["authority"]["history"]
+    check(conflict["request"] == witness["request"] and
+          authority["tli"] == origin["timeline"] == 2 and
+          conflict["authority"] == authority["forks"] and
+          conflict["clone"] == views["T10"]["authority"]["history"]["forks"] and
+          conflict["clone"] != conflict["authority"] and
+          authority["forks"][-1][1] <= start < end,
+          "T17b-anchor lacks a foreign record inside the authoritative timeline interval")
+    check(all(view[phase]["completed"]["tli"] == 2 and view[phase]["completed"]["end"] >= end and
+              view[phase]["endpoint"] in view["authority"]["endpoints"]
+              for phase in ("before", "after")) and
+          witness["receipt"] is None and witness["baseline"]["token_fields_only"] == "SATISFIED",
+          "T17b-anchor lacks an eligible, caught-up target and a missing receipt")
+
+
+def check_rejoin(path, views, cut):
+    evidence, = rows(path, "rejoin")
+    check(evidence["startup"] in {"started", "rejected"} and evidence["case"] == "T23",
+          "T23 lacks the startup outcome")
+    log = path / "rejoin-control.log"
+    witness = evidence["witness"]
+    check(evidence["startup_log"] == log.name and len(evidence["startup_log_sha256"]) == 64,
+          "T23 lacks the recorded startup log identity")
+    if log.is_file():
+        raw = log.read_bytes()
+        check(sha256(raw).hexdigest() == evidence["startup_log_sha256"] and
+              witness in raw.decode().splitlines(), "T23 startup log witness changed")
+    if evidence["startup"] == "rejected":
+        check(evidence["target"] == "rejoin-offline" and
+              any(text in witness for text in ("not a child of this server's history",
+                                               "requested timeline", "unexpected timeline ID")),
+              "T23 startup refusal was not tied to conflicting timelines")
+    else:
+        check(evidence["target"] == "rejoin-control" and "is ready to accept read-only connections" in witness,
+              "T23 lacks a live rejoin observation")
+    for label, declared, designated in (
+        ("T23", True, False), ("T23-undesignated", False, False), ("T23-designated", False, True),
+    ):
+        view = views[label]
+        check(view["target"] == evidence["target"] and (evidence["endpoint"] in
+              view["authority"]["endpoints"]) == designated, f"{label} changed the target or membership")
+        for phase in ("before", "after"):
+            observed = view[phase]
+            check(observed["unsupported"] == declared and observed["endpoint"] == evidence["endpoint"] and
+                  observed["completed"]["tli"] == 1 and observed["completed"]["end"] > lsn(cut["fork"]),
+                  f"{label} lacks the same divergent replay evidence")
+
+
+def check_limitations(path, views, wal):
+    witnesses = rows(path, "limitations")
+    indexed = {(row["case"], row["request"]): row for row in witnesses}
+    expected = {(case, row["request"]) for case in ("T17c", "T34b")
+                for row in views[case]["observations"]}
+    check(set(indexed) == expected and len(witnesses) == len(expected) == 4,
+          "Missing, duplicate or unexpected known limitation witnesses")
+    for case in ("T17c", "T34b"):
+        missing, shared = views[case]["observations"]
+        check(missing["receipt"] is None and
+              shared["receipt"] == wal[shared["request"]]["observed_receipt"], f"{case} lacks the receipt contrast")
+        for outcome in (missing, shared):
+            witness = indexed[case, outcome["request"]]
+            check(witness["verdict"] == "SATISFIED" and witness["receipt"] == outcome["receipt"],
+                  f"{case}: declared-endpoint witness did not preserve the observed receipt and verdict")
+    return len(witnesses)
+
+
+def check_branch_controls(path, views, wal, cut):
     history = keyed(rows(path, "history-controls"), "case")
     check(history["T16a-descendant-only"]["files"] == ["00000003.history"] and
           not history["T16"]["files"], "T16 missing-history controls not isolated")
-    conflict, = rows(path, "history-conflict")
+    conflicts = keyed(rows(path, "history-conflict"), "case")
     identical, = rows(path, "identical-history")
+    check(set(conflicts) == {"T17b", "T17b-anchor"}, "T17b collision directions are incomplete")
+    conflict = conflicts["T17b"]
     check(conflict["authority"] != conflict["clone"] and
           len(identical["sha256"]) == 64 and identical["history"], "incomplete reused-timeline witnesses")
-    for label in ("T17b", "T17c", "T34b"):
+    for label in ("T17b", "T17b-anchor", "T17c", "T34b"):
         witness = views[label]["observations"][0]
         check(witness["baseline"]["numeric"] and witness["baseline"]["strict_tli"] and
               witness["receipt"] is None, f"{label} lacks numeric and strict-timeline sensitivity")
-    for label in ("T17c", "T34b"):
-        check(views[label]["observations"][1]["receipt"] is not None, f"{label} lacks the shared receipt")
+    check_foreign_anchor(views, wal, conflicts["T17b-anchor"])
     t34 = views["T34"]
     old = wal[t34["observations"][0]["request"]]
     check(t34["after"]["system"] == old["system"] and t34["after"]["database"] != old["database_oid"],
           "T34 did not replace the database within the same system")
-    if "T23" not in views:
-        check("requested timeline" in (path / "rejoin-control.log").read_text(),
-              "T23 startup refusal was not tied to conflicting timelines")
+    check_rejoin(path, views, cut)
+    return check_limitations(path, views, wal)
 
 
-def audit(root):
+def write_case_counts(path, measurements):
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        table = csv.writer(stream, delimiter="\t", lineterminator="\n")
+        table.writerow(("scenario", "runs", "min_tracked", "max_tracked", "numeric_false_accepts_missing"))
+        for case, values in sorted(measurements.items()):
+            cohort, numeric_missing = zip(*values, strict=True)
+            table.writerow((case, len(values), min(cohort), max(cohort), sum(numeric_missing)))
+
+
+def audit(root, *, case_counts=None):
     with (root / "run-summary.json").open() as stream:
         results = json.load(stream)
     check(len(results) >= 20, "G1-C2 requires 20 independent seeded runs per scenario")
     seeds = set()
     aggregate = Counter()
+    measurements = defaultdict(list)
+    mismatches = []
     controls = 0
     systems = set()
     for result in results:
@@ -185,19 +307,33 @@ def audit(root):
         path = root / f"s{seed}"
         identity, = rows(path, "run")
         check(identity["seed"] == seed, f"{path.name}: wrong seed identity")
-        system = rows(path, "writer")[0]["system"]
+        writer = rows(path, "writer")[0]
+        system = writer["system"]
         check(system not in systems, f"{path.name}: writer system ID reused")
         seeds.add(seed)
         systems.add(system)
         controls += identity["controls"]
-        aggregate.update(audit_seed(path, identity))
-    check(controls >= 1, "G1-C3 requires controlled negative and positive evidence")
+        statistics, errors = audit_seed(path, identity, writer, measurements)
+        aggregate.update(statistics)
+        mismatches.extend(errors)
+    check(controls >= 5, "G1-C3 requires controlled negative and positive evidence in at least five seeds")
+    false_satisfied = aggregate.pop("false_satisfied", 0)
+    false_diverged = aggregate.pop("false_diverged", 0)
+    known_limitation_witnesses = aggregate.pop("known_limitation_witnesses")
+    check(false_satisfied == false_diverged == 0,
+          f"Incorrect candidate outcomes: false SATISFIED={false_satisfied}, false DIVERGED={false_diverged}")
+    check(not mismatches, next(iter(mismatches), ""))
+    if case_counts is not None:
+        write_case_counts(case_counts, measurements)
     return dict(result="PASS", seeds=sorted(seeds), independent_writer_systems=len(systems),
                 runs_per_core_case=len(seeds), controls_runs=controls, outcomes=dict(aggregate),
-                false_satisfied=0, false_diverged=0)
+                false_satisfied=false_satisfied, false_diverged=false_diverged,
+                known_limitation_witnesses=known_limitation_witnesses)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    print(json.dumps(audit(parser.parse_args().root), sort_keys=True, indent=2))
+    parser.add_argument("--case-counts", type=Path)
+    args = parser.parse_args()
+    print(json.dumps(audit(args.root, case_counts=args.case_counts), sort_keys=True, indent=2))

@@ -1,1 +1,0 @@
-No postmaster.pid in the retained matrix or baseline directories.

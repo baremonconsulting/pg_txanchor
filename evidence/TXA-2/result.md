@@ -1,6 +1,14 @@
 # TXA-2 exact commit capture · Human Review
 
-**G1-C1 passed on PostgreSQL 19.0.** The Azure run matched all 10,016 armed transactions to individual decoded COMMIT records across 32 concurrent physical sessions. Every session completed 313 eligible transactions, and 4,992 transactions used a released savepoint. Across the bulk run and focused fixtures, 10,030 exact tokens matched the independent records, including the boundary alignment controls. The 33 excluded attempts returned zero exact tokens. [Machine audit](final/token-audit.json) · [Case results](final/capture/cases.jsonl)
+**G1-C1 passed for the receipt-only cohort on PostgreSQL 19.0.** The Azure run matched all 10,016 armed transactions to individual decoded COMMIT records across 32 concurrent physical sessions. Every session completed 313 eligible transactions, and 4,992 transactions used a released savepoint. Across the bulk run and focused fixtures, 10,030 exact tokens matched the independent records, including the boundary alignment controls. The 33 excluded attempts returned zero exact tokens. [Machine audit](final/token-audit.json) · [Case results](final/capture/cases.jsonl)
+
+## Scope of this result
+
+- This result proves capture via `XactLastCommitEnd` and its checks for one controlled INSERT into `txanchor.capture_receipts` per armed transaction.
+- Application DML is outside this proof. `txanchor.arm` refuses a transaction with prior effects. After arming, the probe accepts its API calls, transaction and savepoint commands, `synchronous_commit` settings, and the XID read documented in the lab guide. Other statements invalidate capture with `UNSUPPORTED_EFFECT`. [Exact capture protocol](../../lab/README.md#exact-capture-protocol)
+- The v1 scope of supported WAL-logged DML requires a proven application DML allowlist and recognition of the operation boundary.
+- The receipt-only cohort is the smallest proved scope. Its receipt INSERT generates additional WAL, leaving the "no extra WAL in core mode" target unproved.
+- Owner decision D5 pending.
 
 The supported write is one controlled INSERT into the protected, permanent heap receipt table. The client explicitly arms the top-level transaction on a direct connection and consumes the matching result once in the first standalone statement after COMMIT. Savepoints may be created and released. A rollback to a savepoint disqualifies the request even when the controlled row survives. The active PostgreSQL configuration requires `fsync=on`, `wal_level` at least `replica`, and synchronous local commit. The operator owns the extension objects and keeps their definitions and durability settings stable while clients use capture. [Protocol](../../lab/README.md)
 
@@ -27,7 +35,7 @@ The expected full XID comes from a non-assigning PostgreSQL query after the cont
 - Source manifest SHA-256 `a9abc5f92ee8905b433924ddba0d6971c34b86ea7b82612a424d664ef68b0c74` covers the tested worktree apart from generated TXA-2 evidence. The checked inputs were identical before and after the run. [Source manifest](source.sha256) · [Archive identity](final/input-archive.sha256)
 - Run `./lab/start_lab.sh`, `./lab/verify_exact_capture.sh`, `make installcheck`, `./lab/verify_replay.sh`, then `./lab/stop_lab.sh` with the environment in the lab guide. The Azure run followed that order, collected evidence before shutdown, and exited 0. [Exact runner](final/run-azure.sh.txt) · [Shell trace](final/command.trace.gz) · [Lab guide](../../lab/README.md)
 - Both PGXS tests passed after independent WAL validation, including a real extended-protocol Bind, the extension upgrade path, and independent COMMIT checks in the regression. Four repository contract tests, `bash -n`, ShellCheck 0.9.0, physical replay and `git diff --check` passed. [PGXS](final/installcheck.log) · [Contracts](final/contracts.log) · [ShellCheck](final/shellcheck.log) · [Physical replay](final/replay.log)
-- The seven final server data directories and the backup and WAL archive are retained under `/home/azureuser/txa2-codex.5C7RfC/final/clusters`. Earlier failed fixtures and their uncompressed evidence remain under `/home/azureuser/txa2-codex.5C7RfC`. The initial dirty source snapshot and its checksums are retained at `/home/adam/.pgqi-private/txanchor-v0.3-review/txa2-initial.ktEeRB`. [Archived WAL checksums](final/capture/archived-wal.sha256) · [Main lab stop](final/stop.log)
+- The final data directories, WAL archive, earlier failed fixtures and the initial source snapshot are retained outside the repository. [Archived WAL checksums](final/capture/archived-wal.sha256) · [Main lab stop](final/stop.log)
 
 ## Retained failures
 
@@ -42,5 +50,7 @@ The expected full XID comes from a non-assigning PostgreSQL query after the cont
 | Second frozen run | Both PGXS tests passed. Evidence collection then tried to copy a failure-only `regression.out` file from a passing run. The final runner retains the successful PGXS transcript and per-test outputs. [Log](failures/07-collect-success-regression.log) |
 | Provisional evidence staging | Two raw logs contained original output whitespace. Compressed them and checked their decompressed bytes against the originals. [Finding](failures/08-provisional-evidence-whitespace.log) |
 | First exported commit | Git ignored two raw PGXS results by directory name. Staged both files explicitly and verified the evidence checksums from the exported tree. [Finding](failures/09-commit-archive-inventory.log) |
+
+**Amendments (2026-12-04).** Clarified the receipt-only scope and consolidated the evidence retention statement.
 
 [Review record](reviews.md) · [Evidence checksums](SHA256SUMS)

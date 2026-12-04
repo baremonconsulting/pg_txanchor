@@ -1,6 +1,7 @@
 """Cluster, WAL and replay observations for the isolated TXA-03 lab."""
 
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -75,8 +76,22 @@ class Fixture:
         return node
 
     def start(self, node):
-        self.programs.start(node.data, node.name)
         self.running[node.name] = node
+        try:
+            self.programs.start(node.data, node.name)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            output = self.evidence.path / f"{node.name}.log"
+            log = output.read_text(errors="replace") if output.is_file() else ""
+            markers = ("No space left on device", "Disk quota exceeded",
+                       "Cannot allocate memory", "Address already in use", "Permission denied")
+            failure = dict(node=node.name, disk_free_bytes=shutil.disk_usage(node.data.parent).free,
+                           log_markers=[marker for marker in markers if marker in log])
+            print(json.dumps({"startup_failure": failure}), flush=True)
+            try:
+                self.evidence.save("startup-failure", failure)
+            except OSError:
+                pass  # The job log still has the diagnostic if the disk is full.
+            raise
 
     def stop(self, node):
         status = subprocess.run([self.programs.bin / "pg_ctl", "-D", node.data, "status"],

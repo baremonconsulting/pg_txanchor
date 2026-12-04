@@ -6,10 +6,12 @@ import json
 import random
 import shutil
 import traceback
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
+from audit_lineage import audit_seed, rows
 from capture_oracle import Evidence, FLUSH_SQL, INSERT_SQL, LOW_XID, Lab, lsn, lsn_text, need_oracle, query, require, value, xid
 from lineage import Point
 from lineage_controls import (
@@ -299,18 +301,46 @@ def run_scenario(fixture, random_seed, count, controls):
         incarnation_controls(fixture, authority, common, seed)
 
 
-def run_seed(root, seed, port, count, controls):
+def prune_completed_fixture(evidence, identity):
+    root = evidence.path
+    data = root / "fixture-data"
+    physical_root = data.resolve(strict=True)
+    stats, mismatches = audit_seed(root, identity, rows(root, "writer")[0], defaultdict(list))
+    require(not mismatches and stats["false_satisfied"] == stats["false_diverged"] == 0,
+            f"{root.name}: seed audit failed before fixture cleanup")
+    sealed = {Path(record["archive"]) / name: digest
+              for record in rows(root, "wal-copies") for name, digest in record["files"]}
+    need_oracle(sealed, f"{root.name}: sealed archive inventory is empty")
+    for path, digest in sealed.items():
+        need_oracle(path.resolve(strict=True).is_relative_to(physical_root) and
+                    hashlib.sha256(path.read_bytes()).hexdigest() == digest,
+                    f"{root.name}: final archive hash mismatch for {path.name}")
+    free = shutil.disk_usage(root).free
+    shutil.rmtree(data)
+    evidence.save("storage", dict(phase="fixture pruned", verified_archive_files=len(sealed),
+                                  available_before=free, available_after=shutil.disk_usage(root).free))
+
+
+def run_seed(root, seed, port, count, controls, prune_successful_fixtures=False):
     root.mkdir(parents=True)
     e = Evidence(root)
-    fixture = Fixture(root, e, port)
-    e.save("run", dict(seed=seed, common_minimum=count, first_port=port, controls=controls))
+    data = root
+    if prune_successful_fixtures:
+        data = root / "fixture-data"
+        data.mkdir()
+    fixture = Fixture(data, e, port)
+    identity = dict(seed=seed, common_minimum=count, first_port=port, controls=controls)
+    e.save("run", identity)
     try:
-        run_scenario(fixture, seed, count, controls)
+        try:
+            run_scenario(fixture, seed, count, controls)
+        finally:
+            fixture.close()
+        if prune_successful_fixtures:
+            prune_completed_fixture(e, identity)
     except Exception as error:
         e.save("failure", dict(error=repr(error), traceback=traceback.format_exc()))
         raise
-    finally:
-        fixture.close()
     result = dict(seed=seed, evidence=str(root), result="PASS")
     print(json.dumps(result), flush=True)
     return result
@@ -325,6 +355,8 @@ def main():
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--controls", action="store_true", help="run branch-identity controls in every seed")
+    parser.add_argument("--prune-successful-fixtures", action="store_true",
+                        help="release physical files after a successful seed audit")
     args = parser.parse_args()
     require(args.count >= 100, "G1-C2 requires at least 100 tracked exact tokens")
     require(0 < args.jobs <= args.runs and 1024 <= args.port <= 65535 - args.runs * 24,
@@ -335,7 +367,8 @@ def main():
         for i in range(args.runs):
             seed = args.seed + i
             futures.append(executor.submit(run_seed, args.root / f"s{seed}", seed,
-                                           args.port + i * 24, args.count, args.controls))
+                                           args.port + i * 24, args.count, args.controls,
+                                           args.prune_successful_fixtures))
         results = [f.result() for f in futures]
     with (args.root / "run-summary.json").open("w") as out:
         json.dump(results, out, indent=2)

@@ -2,6 +2,7 @@
 set -euo pipefail
 
 PG_TAG=${PG_TAG:-REL_19_0}
+PG_SOURCE_COMMIT=${PG_SOURCE_COMMIT:-5c839a2a08b9b87a349be97371fac6c5a2873b10}
 LAB_ROOT=${LAB_ROOT:-"$HOME/.local/pg_txanchor"}
 SRC_DIR=${SRC_DIR:-"$LAB_ROOT/src/postgresql-$PG_TAG"}
 PREFIX=${PREFIX:-"$LAB_ROOT/pg/$PG_TAG"}
@@ -14,6 +15,7 @@ if [[ ! -d "$SRC_DIR/.git" ]]; then
 fi
 git -C "$SRC_DIR" fetch --depth 1 origin "refs/tags/$PG_TAG:refs/tags/$PG_TAG"
 git -C "$SRC_DIR" checkout --detach "$PG_TAG"
+test "$(git -C "$SRC_DIR" rev-parse HEAD)" = "$PG_SOURCE_COMMIT"
 
 cd "$BUILD_DIR"
 "$SRC_DIR/configure" \

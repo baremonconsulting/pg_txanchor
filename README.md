@@ -2,9 +2,9 @@
 
 TXAnchor explores failover-aware read-your-writes validation for PostgreSQL physical replication. The initial scope is PostgreSQL 19 on Linux x86-64, direct PostgreSQL connections, one database, and one operator-designated authoritative writer lineage.
 
-## TXA-1 status
+## Validation status
 
-The repository currently contains a minimal PGXS probe and a reproducible disposable PostgreSQL 19 primary/standby lab. TXA-1 proves extension build/loading and ordinary physical replay only. It does **not** yet prove exact commit capture, timeline authority, the protected-read protocol, pooling support, or release readiness.
+TXA-1 established the PostgreSQL 19 PGXS and physical replay lab. TXA-2 adds a probe for exact commit capture of one controlled WAL-logged INSERT per armed transaction. [Lab guide](lab/README.md) · [TXA-2 evidence](evidence/TXA-2/result.md)
 
 ## Build and test
 

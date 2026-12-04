@@ -1,0 +1,20 @@
+2026-12-04 09:35:40.184 UTC [146357] LOG:  starting PostgreSQL 19.0 on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit
+2026-12-04 09:35:40.184 UTC [146357] LOG:  listening on IPv4 address "127.0.0.1", port 55653
+2026-12-04 09:35:40.193 UTC [146362] LOG:  database system was interrupted; last known up at 2026-12-04 09:35:33 UTC
+2026-12-04 09:35:42.178 UTC [146362] LOG:  starting backup recovery with redo LSN 0/02000028, checkpoint LSN 0/02000080, on timeline ID 1
+2026-12-04 09:35:42.184 UTC [146362] LOG:  restored log file "000000010000000000000002" from archive
+2026-12-04 09:35:42.213 UTC [146362] LOG:  starting point-in-time recovery to XID 669
+2026-12-04 09:35:42.251 UTC [146362] LOG:  redo starts at 0/02000028
+2026-12-04 09:35:42.257 UTC [146362] LOG:  restored log file "000000010000000000000003" from archive
+2026-12-04 09:35:42.355 UTC [146362] LOG:  completed backup recovery with redo LSN 0/02000028 and end LSN 0/02000128
+2026-12-04 09:35:42.355 UTC [146362] LOG:  consistent recovery state reached at 0/02000128
+2026-12-04 09:35:42.356 UTC [146357] LOG:  database system is ready to accept read-only connections
+2026-12-04 09:35:42.368 UTC [146362] LOG:  restored log file "000000010000000000000004" from archive
+cp: cannot stat '/home/azureuser/txa2-codex.5C7RfC/final/clusters/txa2-boundary.tqisxmvr/archive/000000010000000000000005': No such file or directory
+2026-12-04 09:35:42.452 UTC [146362] LOG:  recovery stopping after commit of transaction 669, time 2026-12-04 09:35:35.901405+00
+2026-12-04 09:35:42.452 UTC [146362] LOG:  pausing at the end of recovery
+2026-12-04 09:35:42.452 UTC [146362] HINT:  Execute pg_wal_replay_resume() to promote.
+2026-12-04 09:35:42.483 UTC [146357] LOG:  received fast shutdown request
+2026-12-04 09:35:42.487 UTC [146357] LOG:  aborting any active transactions
+2026-12-04 09:35:43.454 UTC [146360] LOG:  shutting down
+2026-12-04 09:35:43.475 UTC [146357] LOG:  database system is shut down

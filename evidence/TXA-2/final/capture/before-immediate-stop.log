@@ -1,0 +1,6 @@
+2026-12-04 09:35:47.830 UTC [146440] LOG:  starting PostgreSQL 19.0 on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit
+2026-12-04 09:35:47.830 UTC [146440] LOG:  listening on IPv4 address "127.0.0.1", port 55642
+2026-12-04 09:35:47.839 UTC [146445] LOG:  database system was shut down at 2026-12-04 09:35:46 UTC
+2026-12-04 09:35:47.850 UTC [146440] LOG:  database system is ready to accept connections
+2026-12-04 09:35:48.008 UTC [146440] LOG:  received immediate shutdown request
+2026-12-04 09:35:48.018 UTC [146440] LOG:  database system is shut down

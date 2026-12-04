@@ -1,0 +1,36 @@
+{
+  "accepted": 10030,
+  "accepted_bulk": 10016,
+  "bulk_backends": 32,
+  "commits_per_backend": [
+    313
+  ],
+  "crash_oracles": 1,
+  "excluded": 33,
+  "excluded_by_case": {
+    "T03-empty": 1,
+    "T03-read-only": 1,
+    "T03-rollback": 1,
+    "T03b": 1,
+    "T03c": 1,
+    "T04-rolled-back-write": 1,
+    "T04-surviving-write-after-subabort": 1,
+    "T05-2PC": 1,
+    "T05-capture-table-trigger": 1,
+    "T05-implicit": 1,
+    "T05-unknown-effect": 2,
+    "T05b": 1,
+    "T05c": 4,
+    "T05c-foreign-mixed": 1,
+    "T06-restart-async": 1,
+    "T06/T29": 2,
+    "T06b": 1,
+    "T28-commit-chain": 1,
+    "T28/T33": 4,
+    "T28/T33-reused-id": 4,
+    "T33-late-load": 1,
+    "T33-reinstall-pending": 1
+  },
+  "false_exact": 0,
+  "records": 10062
+}

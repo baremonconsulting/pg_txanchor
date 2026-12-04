@@ -1,0 +1,5 @@
+The first local commit's exported tree was missing the two gzip-compressed
+raw PGXS result files. Their directory name matched the repository's rules
+for ignoring generated results directories. The local commit was amended
+with both files explicitly staged. Verification uses a fresh Git archive
+so it cannot read untracked or ignored files from the live worktree.

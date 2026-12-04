@@ -8,9 +8,10 @@ on:
 jobs:
   build-test-pg19:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       PG_TAG: REL_19_0
+      PG_SOURCE_COMMIT: 5c839a2a08b9b87a349be97371fac6c5a2873b10
       PRIMARY_PORT: "55491"
       STANDBY_PORT: "55492"
     steps:
@@ -26,14 +27,17 @@ jobs:
       - name: Install PostgreSQL build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y bison flex libicu-dev libipc-run-perl libreadline-dev libssl-dev zlib1g-dev
+          sudo apt-get install -y bison flex libicu-dev libipc-run-perl libreadline-dev libssl-dev zlib1g-dev python3-psycopg2 shellcheck
 
       - name: Run repository contract tests
-        run: python3 -m unittest discover -v -s test -p 'test_*.py'
+        run: |
+          python3 -m unittest discover -v -s test -p 'test_*.py'
+          shellcheck lab/*.sh
 
       - name: Build pinned PostgreSQL 19
         run: |
           git clone --depth 1 --branch "$PG_TAG" https://github.com/postgres/postgres.git "$PG_SRC"
+          test "$(git -C "$PG_SRC" rev-parse HEAD)" = "$PG_SOURCE_COMMIT"
           mkdir -p "$PG_BUILD"
           cd "$PG_BUILD"
           "$PG_SRC/configure" \
@@ -42,8 +46,8 @@ jobs:
             --enable-cassert \
             --enable-tap-tests \
             --with-openssl
-          make -j2
-          make install
+          make -j2 world-bin
+          make install-world-bin
           "$PG_PREFIX/bin/postgres" --version
           "$PG_PREFIX/bin/pg_config" --configure
           printf 'pg_config=%s\n' "$PG_PREFIX/bin/pg_config"
@@ -53,11 +57,26 @@ jobs:
         run: |
           PG_CONFIG="$PG_PREFIX/bin/pg_config" ./lab/start_lab.sh
 
+      - name: Run TXA-2 exact capture matrix
+        run: |
+          PG_CONFIG="$PG_PREFIX/bin/pg_config" \
+            CLIENTS=32 TRANSACTIONS_PER_CLIENT=313 \
+            ./lab/verify_exact_capture.sh
+
       - name: Run PGXS regression and physical replay proof
         run: |
           PGHOST=127.0.0.1 PGPORT="$PRIMARY_PORT" \
-            make installcheck PG_CONFIG="$PG_PREFIX/bin/pg_config"
+            make installcheck PG_CONFIG="$PG_PREFIX/bin/pg_config" \
+            |& tee "$LAB_ROOT/evidence/installcheck.log"
           PG_CONFIG="$PG_PREFIX/bin/pg_config" ./lab/verify_replay.sh
+
+      - name: Upload lab evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pg-txanchor-lab-evidence
+          path: ${{ env.LAB_ROOT }}/evidence
+          if-no-files-found: error
 
       - name: Stop physical replication lab
         if: always()

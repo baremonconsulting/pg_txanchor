@@ -55,6 +55,8 @@ port = $PRIMARY_PORT
 wal_level = replica
 max_wal_senders = 5
 max_replication_slots = 5
+max_prepared_transactions = 5
+wal_keep_size = '128MB'
 hot_standby = on
 fsync = on
 synchronous_commit = on
@@ -74,10 +76,14 @@ SELECT 'CREATE DATABASE txanchor_lab'
 WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'txanchor_lab') \gexec
 SQL
 
-make -C "$REPO_ROOT" clean all PG_CONFIG="$PG_CONFIG"
+make -C "$REPO_ROOT" clean PG_CONFIG="$PG_CONFIG"
+make -C "$REPO_ROOT" all PG_CONFIG="$PG_CONFIG"
 make -C "$REPO_ROOT" install PG_CONFIG="$PG_CONFIG"
 psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$PRIMARY_PORT" -d txanchor_lab <<'SQL'
 CREATE EXTENSION IF NOT EXISTS pg_txanchor;
+SELECT 'ALTER EXTENSION pg_txanchor UPDATE TO ''0.2.0'''
+WHERE (SELECT extversion FROM pg_extension WHERE extname = 'pg_txanchor') <> '0.2.0'
+\gexec
 CREATE TABLE IF NOT EXISTS txa1_receipts (
     op_id text PRIMARY KEY,
     payload text NOT NULL,

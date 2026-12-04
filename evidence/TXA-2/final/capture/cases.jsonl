@@ -1,0 +1,14 @@
+{"case": "G1-C1", "expected": 10016, "result": "PASS", "scan_end": "0/033F2C48", "scan_start": "0/03031060", "sessions": 32, "verified": 10016, "with_savepoint": 4992}
+{"case": "T01/T02", "intervening_end": "0/033F7FA0", "intervening_writer": 146251, "result": "PASS", "writer": 146250, "writer_end": "0/033F7E60", "writer_flush": "0/033F7FA0"}
+{"case": "T03/T03c", "commit_records": 0, "excluded": 4, "no_wal_end": "0/033F7FA0", "no_xid_end": "0/033F7FA0", "no_xid_start": "0/033F7FA0", "result": "PASS"}
+{"case": "T04", "exact": 1, "excluded": 2, "result": "PASS"}
+{"case": "T03b", "commit_records": 0, "prune_records": 69, "result": "PASS"}
+{"case": "T05/T05b/T05c", "excluded": 12, "pure": [{"commit_end": "0/0358A928", "final_flush": "0/035C1CE8", "flush_before_take": "0/0358A900", "request": "txa2-20261204T093520Z.54cGUq-temp"}, {"commit_end": "0/0358A950", "final_flush": "0/035C1CE8", "flush_before_take": "0/0358A900", "request": "txa2-20261204T093520Z.54cGUq-unlogged"}], "result": "PASS"}
+{"case": "T06/T29", "exact": 1, "excluded": 2, "result": "PASS"}
+{"case": "T28/T33", "exact": 1, "excluded": 9, "result": "PASS"}
+{"case": "T33-reinstall", "new_extension": 16497, "old_extension": 16471, "old_request": "txa2-20261204T093520Z.54cGUq-old-extension", "result": "PASS", "retained_full_xid": 15725, "retained_operation": "op-txa2-20261204T093520Z.54cGUq-old-extension", "retained_relation": "retained.capture_receipts"}
+{"case": "T33-hook-chain", "exact": 2, "module": "auto_explain", "result": "PASS"}
+{"case": "T12a", "commit_end": "0/0301E000", "commit_start": "0/0301DFD8", "replay_end": "0/0301E000", "result": "PASS", "timeline": 1}
+{"case": "T12b", "commit_end": "0/04000048", "commit_start": "0/03FFFFF8", "replay_end": "0/04000048", "result": "PASS", "timeline": 1}
+{"case": "T06b", "end": "0/01BDB9B0", "excluded": 1, "flush_before_take": "0/01BDB9B0", "result": "PASS", "setting": "off"}
+{"async_receipt_survived": false, "case": "T06-restart", "exact": 1, "excluded": 1, "result": "PASS"}

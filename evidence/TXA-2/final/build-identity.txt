@@ -1,0 +1,20 @@
+2026-12-04T09:35:14Z
+Linux 7.0.0-1020-azure x86_64 GNU/Linux
+Architecture:                            x86_64
+CPU(s):                                  4
+Model name:                              AMD EPYC 9V74 80-Core Processor
+               total        used        free      shared  buff/cache   available
+Mem:           15983         953         638          61       14823       15030
+Swap:              0           0           0
+tag=REL_19_0
+commit=5c839a2a08b9b87a349be97371fac6c5a2873b10
+configure= '--prefix=/home/azureuser/pg_txanchor-txa1/.lab-build/pg/REL_19_0' '--enable-debug' '--enable-cassert' '--enable-tap-tests' '--with-openssl'
+postgres (PostgreSQL) 19.0
+PostgreSQL 19.0
+e5cb4491cfdb8f7db3b148106759ddf777890c6e7cf45e10678ee1a04d40b449  /home/azureuser/pg_txanchor-txa1/.lab-build/pg/REL_19_0/bin/postgres
+e5cb4491cfdb8f7db3b148106759ddf777890c6e7cf45e10678ee1a04d40b449  /home/azureuser/txa2-codex.5C7RfC/final/pg19/bin/postgres
+86c19c14cc485a7af5bb10d0f5c5ff1c68e12c42f3cc43809fe50bb6b0ff0820  /home/azureuser/txa2-codex.5C7RfC/final/pg19/bin/pg_config
+47564dead7761dde30089748785a3fa80ed28cbe7b43afd999d88ff2221ed5e0  /home/azureuser/txa2-codex.5C7RfC/final/pg19/bin/pg_waldump
+8035d8fe9cfbffab9b4d8419f91830396827b7b841f2141179fc82b88a6f9f6c  /home/azureuser/txa2-codex.5C7RfC/final/pg19/bin/pg_basebackup
+c239b8252291ea8778c01525b2beaf13461216ae118c98fc2b4bf5bc6553bd22  /home/azureuser/txa2-codex.5C7RfC/final/pg19/bin/psql
+910b277d32e33cf17178120d9418ad12128813514ef9c60d63a5dba13c39a9e7  /home/azureuser/txa2-codex.5C7RfC/final/pg19/lib/postgresql/pg_walinspect.so

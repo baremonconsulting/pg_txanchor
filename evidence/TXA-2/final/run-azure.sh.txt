@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$1
+run=$2
+case "$run" in
+  freeze1|freeze2|final) ;;
+  *) exit 2 ;;
+esac
+run_root=$root/$run
+cd "$run_root"
+sha256sum -c archive.sha256
+mkdir source records
+tar -xf source.tar -C source
+cp -a --reflink=auto "$HOME/pg_txanchor-txa1/.lab-build/pg/REL_19_0" "$run_root/pg19"
+export LAB_ROOT="$run_root/clusters" PRIMARY_PORT=55621 STANDBY_PORT=55622
+export PG_CONFIG="$run_root/pg19/bin/pg_config"
+export PYTHONPATH="$root/packages/root/usr/lib/python3/dist-packages"
+BIN=$("$PG_CONFIG" --bindir)
+SHELLCHECK="$root/packages/root/usr/bin/shellcheck"
+records=$run_root/records
+upstream=$HOME/pg_txanchor-txa1/.lab-build
+source_root=$upstream/src/postgresql-REL_19_0
+mkdir -p "$LAB_ROOT/evidence"
+cd source
+finalize() {
+  result=$?
+  trap - EXIT
+  if ! ./lab/stop_lab.sh > "$records/stop.log" 2>&1; then
+    result=1
+  fi
+  for node in primary standby; do
+    if "$BIN/pg_ctl" -D "$LAB_ROOT/$node" status >> "$records/stop.log" 2>&1; then
+      result=1
+    fi
+  done
+  printf 'exit_status=%s\n' "$result" > "$records/ci-exit.status"
+  exit "$result"
+}
+trap finalize EXIT
+sha256sum -c "$run_root/source.sha256" > "$records/source-verification.txt"
+{
+  date -u +'%Y-%m-%dT%H:%M:%SZ'
+  uname -srmo
+  lscpu | awk -F: '/^CPU\(s\)|^Architecture|^Model name/ {print}'
+  free -m
+  test "$(git -C "$source_root" rev-parse HEAD)" = 5c839a2a08b9b87a349be97371fac6c5a2873b10
+  test "$(git -C "$source_root" rev-parse REL_19_0^{commit})" = 5c839a2a08b9b87a349be97371fac6c5a2873b10
+  test -z "$(git -C "$source_root" status --porcelain)"
+  cat "$upstream/pg19-build-identity.txt"
+  sha256sum "$upstream/pg/REL_19_0/bin/postgres" "$BIN/postgres"
+  sha256sum "$BIN"/{pg_config,pg_waldump,pg_basebackup,psql}
+  sha256sum "$("$PG_CONFIG" --pkglibdir)/pg_walinspect.so"
+} | tee "$records/build-identity.txt"
+python3 -m unittest discover -v -s test -p 'test_*.py' |& tee "$records/contracts.log"
+for script in lab/*.sh; do bash -n "$script"; done
+printf 'bash -n passed for lab/*.sh\n' > "$records/shell-syntax.txt"
+"$SHELLCHECK" --version | tee "$records/shellcheck.log"
+"$SHELLCHECK" lab/*.sh |& tee -a "$records/shellcheck.log"
+printf 'ShellCheck passed for lab/*.sh\n' >> "$records/shellcheck.log"
+./lab/start_lab.sh |& tee "$records/start.log"
+sha256sum pg_txanchor.so "$("$PG_CONFIG" --pkglibdir)/pg_txanchor.so" | tee "$records/extension.sha256"
+./lab/verify_exact_capture.sh |& tee "$records/capture.log"
+PGHOST=127.0.0.1 PGPORT="$PRIMARY_PORT" make installcheck PG_CONFIG="$PG_CONFIG" |& tee "$records/installcheck.log"
+cp -a results "$records/"
+./lab/verify_replay.sh |& tee "$records/replay.log"
+sha256sum -c "$run_root/source.sha256" > "$records/source-verification-after.txt"
+cp "$LAB_ROOT/lab.conf" "$records/"
+printf 'Evidence collected before lab stop at %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" > "$records/evidence-collected.txt"

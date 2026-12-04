@@ -1,0 +1,11 @@
+2026-12-04T09:35:20Z
+Linux 7.0.0-1020-azure x86_64
+PostgreSQL 19.0
+ '--prefix=/home/azureuser/pg_txanchor-txa1/.lab-build/pg/REL_19_0' '--enable-debug' '--enable-cassert' '--enable-tap-tests' '--with-openssl'
+2.9.10 (dt dec pq3 ext lo64)
+LAB_ROOT=/home/azureuser/txa2-codex.5C7RfC/final/clusters
+PG_CONFIG=/home/azureuser/txa2-codex.5C7RfC/final/pg19/bin/pg_config
+PRIMARY_PORT=55621
+PYTHON=/usr/bin/python3
+CLIENTS=32
+TRANSACTIONS_PER_CLIENT=313

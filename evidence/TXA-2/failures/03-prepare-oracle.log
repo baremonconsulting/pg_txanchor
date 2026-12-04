@@ -1,0 +1,13 @@
+Traceback (most recent call last):
+  File "/home/azureuser/txa2-codex.5C7RfC/dev/lab/capture_matrix.py", line 393, in <module>
+    main()
+  File "/home/azureuser/txa2-codex.5C7RfC/dev/lab/capture_matrix.py", line 385, in main
+    excluded_writes(lab)
+  File "/home/azureuser/txa2-codex.5C7RfC/dev/lab/capture_matrix.py", line 255, in excluded_writes
+    records = lab.verify(oracle, attempts, start, end)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/azureuser/txa2-codex.5C7RfC/dev/lab/capture_oracle.py", line 221, in verify
+    self.check_step(a, rec[4] if rec else None, a.record)
+  File "/home/azureuser/txa2-codex.5C7RfC/dev/lab/capture_oracle.py", line 151, in check_step
+    raise RuntimeError(f"{attempt.case} {attempt.request}: expected {expected}, saw {actual}")
+RuntimeError: T05-2PC dev-cases.KUOiVs-two-phase: expected COMMIT_PREPARED, saw None

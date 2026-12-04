@@ -1,0 +1,5 @@
+{"dml_bytes": 47416, "input": "0/03006ED0", "record_end": "0/030128C0", "record_start": "0/03012898", "request": "txa2-20261204T093520Z.54cGUq-bnd-0000", "through_commit_bytes": 47456}
+{"dml_bytes": 352, "input": "0/0301C628", "record_end": "0/0301C7B0", "record_start": "0/0301C788", "request": "txa2-20261204T093520Z.54cGUq-bnd-0001", "through_commit_bytes": 392}
+{"dml_bytes": 352, "input": "0/0301DE78", "record_end": "0/0301E000", "record_start": "0/0301DFD8", "request": "txa2-20261204T093520Z.54cGUq-bnd-0002", "through_commit_bytes": 392}
+{"dml_bytes": 352, "input": "0/03FF4648", "record_end": "0/03FF47D0", "record_start": "0/03FF47A8", "request": "txa2-20261204T093520Z.54cGUq-bnd-0003", "through_commit_bytes": 392}
+{"dml_bytes": 352, "input": "0/03FFFE98", "record_end": "0/04000048", "record_start": "0/03FFFFF8", "request": "txa2-20261204T093520Z.54cGUq-bnd-0004", "through_commit_bytes": 392}

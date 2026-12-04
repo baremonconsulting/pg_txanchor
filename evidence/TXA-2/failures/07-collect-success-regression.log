@@ -1,0 +1,17 @@
+# using postmaster on 127.0.0.1, port 55621
+ok 1         - pg_txanchor                                17 ms
+ok 2         - pg_txanchor_capture                        56 ms
+1..2
+# All 2 tests passed.
++ cp regression.out /home/azureuser/txa2-codex.5C7RfC/freeze2/records/
+cp: cannot stat 'regression.out': No such file or directory
++ finalize
++ result=1
++ trap - EXIT
++ ./lab/stop_lab.sh
++ for node in primary standby
++ /home/azureuser/txa2-codex.5C7RfC/freeze2/pg19/bin/pg_ctl -D /home/azureuser/txa2-codex.5C7RfC/freeze2/clusters/primary status
++ for node in primary standby
++ /home/azureuser/txa2-codex.5C7RfC/freeze2/pg19/bin/pg_ctl -D /home/azureuser/txa2-codex.5C7RfC/freeze2/clusters/standby status
++ printf 'exit_status=%s\n' 1
++ exit 1

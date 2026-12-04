@@ -1,0 +1,51 @@
+The files belonging to this database system will be owned by user "azureuser".
+This user must also own the server process.
+
+The database cluster will be initialized with locale "C".
+The default text search configuration will be set to "english".
+
+Data page checksums are enabled.
+
+creating directory /home/azureuser/txa2-codex.5C7RfC/dev-clusters/primary ... ok
+creating subdirectories ... ok
+selecting dynamic shared memory implementation ... posix
+selecting default "max_connections" ... 100
+selecting default "shared_buffers" ... 128MB
+selecting default time zone ... Etc/UTC
+creating configuration files ... ok
+running bootstrap script ... ok
+performing post-bootstrap initialization ... ok
+syncing data to disk ... ok
+
+Success. You can now start the database server using:
+
+    pg_ctl -D /home/azureuser/txa2-codex.5C7RfC/dev-clusters/primary -l logfile start
+
+waiting for server to start.... done
+server started
+CREATE ROLE
+CREATE DATABASE
+make: Entering directory '/home/azureuser/txa2-codex.5C7RfC/dev'
+rm -f pg_txanchor.so   libpg_txanchor.a  libpg_txanchor.pc
+rm -f src/pg_txanchor.o src/pg_txanchor.bc
+gcc -Wall -Wmissing-prototypes -Wpointer-arith -Wdeclaration-after-statement -Werror=vla -Wmissing-format-attribute -Wold-style-declaration -Wimplicit-fallthrough=5 -Wcast-function-type -Wshadow=compatible-local -Wformat-security -fno-strict-aliasing -fwrapv -fexcess-precision=standard -Wno-format-truncation -Wno-stringop-truncation -g -O2 -Wstrict-prototypes -Wold-style-definition -fPIC -fvisibility=hidden -I. -I./ -I/home/azureuser/txa2-codex.5C7RfC/pg19/include/postgresql/server -I/home/azureuser/txa2-codex.5C7RfC/pg19/include/postgresql/internal -D_GNU_SOURCE      -c -o src/pg_txanchor.o src/pg_txanchor.c
+src/pg_txanchor.c: In function ‘txa_executor_start’:
+src/pg_txanchor.c:357:57: error: ‘PlannedStmt’ has no member named ‘resultRelations’; did you mean ‘resultRelationRelids’?
+  357 |             !stmt->hasModifyingCTE && list_length(stmt->resultRelations) == 1 &&
+      |                                                         ^~~~~~~~~~~~~~~
+      |                                                         resultRelationRelids
+In file included from src/pg_txanchor.c:22:
+src/pg_txanchor.c:358:41: error: ‘PlannedStmt’ has no member named ‘resultRelations’; did you mean ‘resultRelationRelids’?
+  358 |             rt_fetch(linitial_int(stmt->resultRelations), stmt->rtable)->relid ==
+      |                                         ^~~~~~~~~~~~~~~
+/home/azureuser/txa2-codex.5C7RfC/pg19/include/postgresql/server/parser/parsetree.h:32:50: note: in definition of macro ‘rt_fetch’
+   32 |         ((RangeTblEntry *) list_nth(rangetable, (rangetable_index)-1))
+      |                                                  ^~~~~~~~~~~~~~~~
+/home/azureuser/txa2-codex.5C7RfC/pg19/include/postgresql/server/nodes/pg_list.h:179:41: note: in expansion of macro ‘lfirst_int’
+  179 | #define linitial_int(l)                 lfirst_int(list_nth_cell(l, 0))
+      |                                         ^~~~~~~~~~
+src/pg_txanchor.c:358:22: note: in expansion of macro ‘linitial_int’
+  358 |             rt_fetch(linitial_int(stmt->resultRelations), stmt->rtable)->relid ==
+      |                      ^~~~~~~~~~~~
+make: *** [<builtin>: src/pg_txanchor.o] Error 1
+make: Leaving directory '/home/azureuser/txa2-codex.5C7RfC/dev'

@@ -1,0 +1,21 @@
+2026-12-04 09:35:20.491 UTC [146074] LOG:  starting PostgreSQL 19.0 on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit
+2026-12-04 09:35:20.491 UTC [146074] LOG:  listening on IPv4 address "127.0.0.1", port 55622
+2026-12-04 09:35:20.498 UTC [146074] LOG:  listening on Unix socket "/tmp/.s.PGSQL.55622"
+2026-12-04 09:35:20.507 UTC [146079] LOG:  database system was interrupted; last known up at 2026-12-04 09:35:17 UTC
+2026-12-04 09:35:20.590 UTC [146079] LOG:  starting backup recovery with redo LSN 0/02000028, checkpoint LSN 0/02000080, on timeline ID 1
+2026-12-04 09:35:20.590 UTC [146079] LOG:  entering standby mode
+2026-12-04 09:35:20.597 UTC [146079] LOG:  redo starts at 0/02000028
+2026-12-04 09:35:20.600 UTC [146079] LOG:  completed backup recovery with redo LSN 0/02000028 and end LSN 0/02000128
+2026-12-04 09:35:20.601 UTC [146079] LOG:  consistent recovery state reached at 0/02000128
+2026-12-04 09:35:20.601 UTC [146074] LOG:  database system is ready to accept read-only connections
+2026-12-04 09:35:20.607 UTC [146080] LOG:  started streaming WAL from primary at 0/03000000 on timeline 1
+2026-12-04 09:35:50.699 UTC [146074] LOG:  received fast shutdown request
+2026-12-04 09:35:50.704 UTC [146074] LOG:  aborting any active transactions
+2026-12-04 09:35:50.704 UTC [146080] FATAL:  terminating walreceiver process due to administrator command
+2026-12-04 09:35:50.704 UTC [146080] DETAIL:  Signal sent by PID 146074, UID 1000.
+2026-12-04 09:35:50.708 UTC [146077] LOG:  shutting down
+2026-12-04 09:35:50.708 UTC [146077] LOG:  restartpoint starting: shutdown fast
+2026-12-04 09:35:52.358 UTC [146077] LOG:  restartpoint complete: shutdown fast: wrote 2479 buffers (15.1%), wrote 9 SLRU buffers; 1 WAL file(s) added, 0 removed, 0 recycled; write=1.037 s, sync=0.525 s, total=1.650 s; sync files=693, longest=0.189 s, average=0.001 s; distance=22441 kB, estimate=22441 kB; lsn=0/035EA5B0, redo lsn=0/035EA558
+2026-12-04 09:35:52.358 UTC [146077] LOG:  recovery restart point at 0/035EA558
+2026-12-04 09:35:52.358 UTC [146077] DETAIL:  Last completed transaction was at log time 2026-12-04 09:35:50.658554+00.
+2026-12-04 09:35:52.376 UTC [146074] LOG:  database system is shut down

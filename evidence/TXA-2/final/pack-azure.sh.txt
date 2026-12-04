@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$1
+run=$root/final
+cd "$run"
+test "$(cat records/ci-exit.status)" = exit_status=0
+evidence=$(sed -n 's/^TXA-2 evidence directory //p' records/capture.log)
+test -d "$evidence"
+test "$(cat "$evidence/result.txt")" = result=PASS
+test "$(cat "$evidence/exit.status")" = exit_status=0
+pkg=$(mktemp -d "$run/evidence-package.XXXXXX")
+mkdir -p "$pkg/final/capture" "$pkg/failures"
+cp archive.sha256 "$pkg/final/input-archive.sha256"
+cp source.sha256 "$pkg/source.sha256"
+cp run-azure.sh "$pkg/final/run-azure.sh.txt"
+cp -a records/. "$pkg/final/"
+gzip -nc command.trace > "$pkg/final/command.trace.gz"
+for f in "$evidence"/*; do
+  case "${f##*/}" in
+    oracle.jsonl|attempts.jsonl|hot-prune.jsonl)
+      gzip -nc "$f" > "$pkg/final/capture/${f##*/}.gz" ;;
+    *)
+      cp "$f" "$pkg/final/capture/" ;;
+  esac
+done
+boundary_root=$(sed -n 's/^T12a and T12b validated using retained clusters in //p' records/capture.log)
+cp "$boundary_root/archive/SHA256SUMS" "$pkg/final/capture/archived-wal.sha256"
+cp "$boundary_root/base/backup_label" "$pkg/final/capture/base-backup-label.txt"
+cp clusters/evidence/{lab-identity.txt,primary.log,standby.log} "$pkg/final/"
+for f in clusters/evidence/replay-*.txt; do cp "$f" "$pkg/final/"; done
+cp "$root/initial-matrix.log" "$pkg/failures/01-initial-bulk.log"
+cp "$root/dev-start.log" "$pkg/failures/02-pg19-plan-compile.log"
+cp "$root/dev-clusters/evidence/dev-cases.KUOiVs/cases.log" "$pkg/failures/03-prepare-oracle.log"
+cp "$root/dev-clusters/evidence/txa2-20261204T091906Z.NXT8n2/boundaries.log" "$pkg/failures/04-padding.log"
+cp "$root/dev/regression.diffs" "$pkg/failures/05-regression-expectations.diff"
+cp "$root/freeze1/clusters/evidence/primary.log" "$pkg/failures/06-port-in-use.log"
+tail -17 "$root/freeze2/command.trace" > "$pkg/failures/07-collect-success-regression.log"
+cp "$root/freeze2/clusters/evidence/txa2-20261204T092928Z.EnICOf/cases.jsonl" "$pkg/failures/07-pre-review-cases.jsonl"
+cd "$pkg"
+find . -type f -print0 | sort -z | xargs -0 sha256sum > "$pkg.files.sha256"
+tar -cf "$pkg.tar" .
+sha256sum "$pkg.tar" | awk '{print $1}' > "$pkg.tar.sha256"
+printf '%s\n' "$pkg"

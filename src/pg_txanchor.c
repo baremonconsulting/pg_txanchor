@@ -1,14 +1,726 @@
 #include "postgres.h"
 
+#include "access/detoast.h"
+#include "access/genam.h"
+#include "access/table.h"
+#include "access/xact.h"
+#include "access/xlog.h"
+#include "catalog/dependency.h"
+#include "catalog/namespace.h"
+#include "catalog/pg_am_d.h"
+#include "catalog/pg_collation_d.h"
+#include "catalog/pg_opfamily_d.h"
+#include "catalog/pg_proc_d.h"
+#include "catalog/pg_type_d.h"
+#include "commands/extension.h"
+#include "executor/executor.h"
+#include "executor/spi.h"
 #include "fmgr.h"
+#include "miscadmin.h"
+#include "nodes/nodeFuncs.h"
+#include "optimizer/planner.h"
+#include "parser/parsetree.h"
+#include "tcop/utility.h"
 #include "utils/builtins.h"
+#include "utils/fmgroids.h"
+#include "utils/lsyscache.h"
+#include "utils/rel.h"
+#include "utils/relcache.h"
+#include "utils/timestamp.h"
 
 PG_MODULE_MAGIC;
 
+#define TXA_ID_MAX 64
+#define TXA_PAYLOAD_MAX 4096
+
+typedef enum TxaCall
+{
+    TXA_CALL_OTHER,
+    TXA_CALL_ARM,
+    TXA_CALL_WRITE,
+    TXA_CALL_TAKE,
+    TXA_CALL_OBSERVE_XID
+} TxaCall;
+
+typedef enum TxaReason
+{
+    TXA_REASON_NONE,
+    TXA_REASON_NO_SUPPORTED_WRITE,
+    TXA_REASON_UNSUPPORTED_EFFECT,
+    TXA_REASON_SUBXACT_ABORT,
+    TXA_REASON_TWO_PHASE,
+    TXA_REASON_ABORTED,
+    TXA_REASON_DURABILITY,
+    TXA_REASON_COMMIT_LINKAGE
+} TxaReason;
+
+typedef struct TxaRequest
+{
+    char id[TXA_ID_MAX + 1];
+    Oid user_oid;
+    Oid extension_oid;
+} TxaRequest;
+
+typedef struct TxaCapture
+{
+    bool explicit_begin;
+    bool prearm_effect_seen;
+    bool armed;
+    bool writing;
+    bool internal_insert_seen;
+    bool precommit_valid;
+    TxaRequest request;
+    TxaReason reason;
+    Oid relation_oid;
+    XLogRecPtr write_end;
+    XLogRecPtr prior_commit_end;
+    FullTransactionId full_xid;
+    TimeLineID timeline;
+} TxaCapture;
+
+typedef struct TxaResult
+{
+    bool pending;
+    TxaRequest request;
+    TxaReason reason;
+    uint64 system_identifier;
+    Oid database_oid;
+    FullTransactionId full_xid;
+    TimeLineID timeline;
+    XLogRecPtr commit_end;
+} TxaResult;
+
+/* A result lives only until the next standalone API call on this backend. */
+static bool lifecycle_ready;
+static TxaCapture capture;
+static TxaResult result;
+static TxaCall executing_call;
+static planner_hook_type previous_planner;
+static ExecutorStart_hook_type previous_executor_start;
+static ExecutorRun_hook_type previous_executor_run;
+static ProcessUtility_hook_type previous_process_utility;
+
+void _PG_init(void);
+
 PG_FUNCTION_INFO_V1(pg_txanchor_probe_version);
+PG_FUNCTION_INFO_V1(pg_txanchor_arm);
+PG_FUNCTION_INFO_V1(pg_txanchor_capture_write);
+PG_FUNCTION_INFO_V1(pg_txanchor_take_commit_token);
+
+static const char *
+txa_reason_name(TxaReason reason)
+{
+    switch (reason)
+    {
+        case TXA_REASON_NO_SUPPORTED_WRITE:
+            return "NO_SUPPORTED_WRITE";
+        case TXA_REASON_UNSUPPORTED_EFFECT:
+            return "UNSUPPORTED_EFFECT";
+        case TXA_REASON_SUBXACT_ABORT:
+            return "SUBXACT_ABORT";
+        case TXA_REASON_TWO_PHASE:
+            return "TWO_PHASE";
+        case TXA_REASON_ABORTED:
+            return "ABORTED";
+        case TXA_REASON_DURABILITY:
+            return "DURABILITY_UNPROVED";
+        case TXA_REASON_COMMIT_LINKAGE:
+            return "COMMIT_LINKAGE_UNPROVED";
+        case TXA_REASON_NONE:
+            break;
+    }
+    return "NO_TOKEN";
+}
+
+static void
+txa_invalidate(TxaReason reason)
+{
+    if (capture.armed && capture.reason == TXA_REASON_NONE)
+        capture.reason = reason;
+}
+
+static void
+txa_clear_result(void)
+{
+    memset(&result, 0, sizeof(result));
+}
+
+static void
+txa_other_statement(void)
+{
+    if (capture.armed)
+        txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
+    else
+        capture.prearm_effect_seen = true;
+    txa_clear_result();
+}
+
+static char *
+txa_request_id(Datum value)
+{
+    char *id;
+    Size size = toast_raw_datum_size(value);
+    Size len;
+
+    if (size <= VARHDRSZ || size > VARHDRSZ + TXA_ID_MAX)
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("invalid TXAnchor request or operation ID")));
+
+    len = size - VARHDRSZ;
+    id = TextDatumGetCString(value);
+    if (len != strlen(id) ||
+        strspn(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") != len)
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("invalid TXAnchor request or operation ID")));
+    return id;
+}
+
+static bool
+txa_capture_relation_is_exact(Relation relation, Oid extension_oid)
+{
+    TupleDesc descriptor = RelationGetDescr(relation);
+    List *indexes;
+    Oid index_oid;
+    Relation index_relation;
+    bool valid;
+
+    if (getExtensionOfObject(RelationRelationId,
+                             RelationGetRelid(relation)) != extension_oid ||
+        relation->rd_rel->relkind != RELKIND_RELATION ||
+        relation->rd_rel->relam != HEAP_TABLE_AM_OID ||
+        relation->rd_rel->relpersistence != RELPERSISTENCE_PERMANENT ||
+        relation->rd_rel->relhasrules || relation->rd_rel->relrowsecurity ||
+        relation->rd_rel->relforcerowsecurity || relation->rd_rel->relispartition ||
+        relation->rd_rel->relhassubclass || relation->trigdesc != NULL ||
+        relation->rd_rules != NULL || descriptor->natts != 5 ||
+        (descriptor->constr != NULL &&
+         (descriptor->constr->num_defval != 0 || descriptor->constr->num_check != 0)))
+        return false;
+
+#define TXA_ATTR_OK(n, expected_name, expected_type) \
+    (!TupleDescAttr(descriptor, (n) - 1)->attisdropped && \
+     TupleDescAttr(descriptor, (n) - 1)->attnotnull && \
+     TupleDescAttr(descriptor, (n) - 1)->attgenerated == '\0' && \
+     TupleDescAttr(descriptor, (n) - 1)->attidentity == '\0' && \
+     TupleDescAttr(descriptor, (n) - 1)->atttypid == (expected_type) && \
+     strcmp(NameStr(TupleDescAttr(descriptor, (n) - 1)->attname), \
+            (expected_name)) == 0)
+    if (!TXA_ATTR_OK(1, "request_id", TEXTOID) ||
+        !TXA_ATTR_OK(2, "op_id", TEXTOID) ||
+        !TXA_ATTR_OK(3, "payload", TEXTOID) ||
+        !TXA_ATTR_OK(4, "committed_at", TIMESTAMPTZOID) ||
+        !TXA_ATTR_OK(5, "full_xid", XID8OID))
+        return false;
+#undef TXA_ATTR_OK
+
+    indexes = RelationGetIndexList(relation);
+    if (list_length(indexes) != 1)
+    {
+        list_free(indexes);
+        return false;
+    }
+    index_oid = linitial_oid(indexes);
+    list_free(indexes);
+    index_relation = index_open(index_oid, AccessShareLock);
+    valid = index_relation->rd_rel->relam == BTREE_AM_OID &&
+            index_relation->rd_index->indisprimary &&
+            index_relation->rd_index->indisunique &&
+            index_relation->rd_index->indimmediate &&
+            index_relation->rd_index->indisvalid &&
+            index_relation->rd_index->indnkeyatts == 1 &&
+            index_relation->rd_index->indnatts == 1 &&
+            index_relation->rd_index->indkey.values[0] == 1 &&
+            index_relation->rd_opfamily[0] == TEXT_BTREE_FAM_OID &&
+            index_relation->rd_opcintype[0] == TEXTOID &&
+            index_relation->rd_indcollation[0] == DEFAULT_COLLATION_OID &&
+            RelationGetIndexExpressions(index_relation) == NIL &&
+            RelationGetIndexPredicate(index_relation) == NIL;
+    index_close(index_relation, NoLock);
+    return valid;
+}
+
+/*
+ * Accept a scalar SELECT of the installed API with literal/extern text
+ * parameters only. Use both the unplanned expression (before folding can
+ * execute expressions) and the executed plan (including cached plans).
+ */
+static TxaCall
+txa_target_call(List *targetlist)
+{
+    TargetEntry *entry;
+    FuncExpr *call;
+    ListCell *cell;
+    Oid namespace_oid;
+    Oid extension_oid;
+    char *name;
+    TxaCall kind = TXA_CALL_OTHER;
+
+    if (list_length(targetlist) != 1)
+        return TXA_CALL_OTHER;
+    entry = linitial_node(TargetEntry, targetlist);
+    if (entry->resjunk || !IsA(entry->expr, FuncExpr))
+        return TXA_CALL_OTHER;
+    call = (FuncExpr *) entry->expr;
+    if (call->funcid == F_PG_CURRENT_XACT_ID_IF_ASSIGNED)
+        return TXA_CALL_OBSERVE_XID;
+    if (call->funcretset || call->funcresulttype != TEXTOID)
+        return TXA_CALL_OTHER;
+    foreach(cell, call->args)
+    {
+        Node *arg = lfirst(cell);
+
+        if ((!IsA(arg, Const) &&
+             !(IsA(arg, Param) && ((Param *) arg)->paramkind == PARAM_EXTERN)) ||
+            exprType(arg) != TEXTOID)
+            return TXA_CALL_OTHER;
+    }
+
+    namespace_oid = get_namespace_oid("txanchor", true);
+    if (!OidIsValid(namespace_oid) || get_func_namespace(call->funcid) != namespace_oid)
+        return TXA_CALL_OTHER;
+    extension_oid = get_extension_oid("pg_txanchor", true);
+    if (!OidIsValid(extension_oid) ||
+        getExtensionOfObject(ProcedureRelationId, call->funcid) != extension_oid)
+        return TXA_CALL_OTHER;
+    name = get_func_name(call->funcid);
+    if (name != NULL)
+    {
+        if (strcmp(name, "arm") == 0)
+            kind = TXA_CALL_ARM;
+        else if (strcmp(name, "capture_write") == 0)
+            kind = TXA_CALL_WRITE;
+        else if (strcmp(name, "take_commit_token") == 0)
+            kind = TXA_CALL_TAKE;
+        pfree(name);
+    }
+    return kind;
+}
+
+static bool
+txa_call_allowed(TxaCall call)
+{
+    if (capture.armed)
+        return call == TXA_CALL_WRITE || call == TXA_CALL_OBSERVE_XID;
+    return result.pending ? call == TXA_CALL_TAKE : call == TXA_CALL_ARM;
+}
+
+static PlannedStmt *
+txa_planner(Query *query, const char *query_string, int cursor_options,
+            ParamListInfo bound_params, ExplainState *es)
+{
+    if (!capture.writing && (IsTransactionBlock() || result.pending))
+    {
+        TxaCall call = TXA_CALL_OTHER;
+
+        if (query->commandType == CMD_SELECT && query->rtable == NIL &&
+            query->jointree->fromlist == NIL && query->jointree->quals == NULL &&
+            query->cteList == NIL && query->rowMarks == NIL &&
+            query->limitOffset == NULL && query->limitCount == NULL &&
+            query->sortClause == NIL && query->distinctClause == NIL &&
+            query->groupClause == NIL && query->groupingSets == NIL &&
+            query->havingQual == NULL && !query->hasSubLinks &&
+            !query->hasAggs && !query->hasWindowFuncs && !query->hasTargetSRFs &&
+            query->setOperations == NULL)
+            call = txa_target_call(query->targetList);
+        if (!txa_call_allowed(call))
+            txa_other_statement();
+    }
+
+    if (previous_planner)
+        return previous_planner(query, query_string, cursor_options, bound_params, es);
+    return standard_planner(query, query_string, cursor_options, bound_params, es);
+}
+
+static TxaCall
+txa_plan_call(PlannedStmt *stmt)
+{
+    Plan *plan = stmt->planTree;
+
+    if (stmt->commandType != CMD_SELECT || stmt->hasModifyingCTE ||
+        !IsA(plan, Result) || plan->lefttree != NULL || plan->righttree != NULL ||
+        plan->qual != NIL || plan->initPlan != NIL || stmt->subplans != NIL ||
+        ((Result *) plan)->resconstantqual != NULL)
+        return TXA_CALL_OTHER;
+    return txa_target_call(plan->targetlist);
+}
+
+static void
+txa_executor_start(QueryDesc *desc, int eflags)
+{
+    PlannedStmt *stmt = desc->plannedstmt;
+
+    if (capture.writing)
+    {
+        if (!capture.internal_insert_seen && stmt->commandType == CMD_INSERT &&
+            !stmt->hasModifyingCTE && IsA(stmt->planTree, ModifyTable) &&
+            list_length(((ModifyTable *) stmt->planTree)->resultRelations) == 1 &&
+            rt_fetch(((ModifyTable *) stmt->planTree)->nominalRelation,
+                     stmt->rtable)->relid == capture.relation_oid)
+            capture.internal_insert_seen = true;
+        else
+            txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
+    }
+    else if ((IsTransactionBlock() || result.pending) &&
+             !txa_call_allowed(txa_plan_call(stmt)))
+        txa_other_statement();
+
+    if (previous_executor_start)
+        previous_executor_start(desc, eflags);
+    else
+        standard_ExecutorStart(desc, eflags);
+}
+
+static void
+txa_executor_run(QueryDesc *desc, ScanDirection direction, uint64 count)
+{
+    TxaCall saved_call = executing_call;
+
+    if (capture.writing || saved_call != TXA_CALL_OTHER || !ScanDirectionIsForward(direction))
+        executing_call = TXA_CALL_OTHER;
+    else if (capture.explicit_begin || result.pending)
+        executing_call = txa_plan_call(desc->plannedstmt);
+
+    PG_TRY();
+    {
+        if (previous_executor_run)
+            previous_executor_run(desc, direction, count);
+        else
+            standard_ExecutorRun(desc, direction, count);
+    }
+    PG_FINALLY();
+    {
+        executing_call = saved_call;
+    }
+    PG_END_TRY();
+}
+
+static bool
+txa_utility_allowed(Node *utility)
+{
+    if (IsA(utility, TransactionStmt))
+    {
+        TransactionStmt *txn = (TransactionStmt *) utility;
+
+        switch (txn->kind)
+        {
+            case TRANS_STMT_COMMIT:
+            case TRANS_STMT_ROLLBACK:
+                return !txn->chain;
+            case TRANS_STMT_SAVEPOINT:
+            case TRANS_STMT_RELEASE:
+            case TRANS_STMT_ROLLBACK_TO:
+            case TRANS_STMT_PREPARE:
+                return true;
+            default:
+                return false;
+        }
+    }
+    if (IsA(utility, VariableSetStmt))
+    {
+        VariableSetStmt *set = (VariableSetStmt *) utility;
+
+        return set->name != NULL && strcmp(set->name, "synchronous_commit") == 0;
+    }
+    if (IsA(utility, VariableShowStmt))
+        return strcmp(((VariableShowStmt *) utility)->name, "synchronous_commit") == 0;
+    return false;
+}
+
+static void
+txa_process_utility(PlannedStmt *stmt, const char *query_string,
+                    bool read_only_tree, ProcessUtilityContext context,
+                    ParamListInfo params, QueryEnvironment *query_env,
+                    DestReceiver *dest, QueryCompletion *qc)
+{
+    Node *node = stmt->utilityStmt;
+    bool begin = IsA(node, TransactionStmt) &&
+        (((TransactionStmt *) node)->kind == TRANS_STMT_BEGIN ||
+         ((TransactionStmt *) node)->kind == TRANS_STMT_START);
+
+    if (result.pending || capture.writing ||
+        (IsTransactionBlock() && (!begin || capture.explicit_begin) &&
+         !txa_utility_allowed(node)))
+        txa_other_statement();
+
+    if (previous_process_utility)
+        previous_process_utility(stmt, query_string, read_only_tree, context,
+                                 params, query_env, dest, qc);
+    else
+        standard_ProcessUtility(stmt, query_string, read_only_tree, context,
+                                params, query_env, dest, qc);
+
+    if (begin && context == PROCESS_UTILITY_TOPLEVEL && IsTransactionBlock() &&
+        GetCurrentTransactionNestLevel() == 1)
+        capture.explicit_begin = true;
+}
+
+static void
+txa_precommit(void)
+{
+    if (!capture.armed || capture.reason != TXA_REASON_NONE)
+        return;
+    if (XLogRecPtrIsInvalid(capture.write_end))
+    {
+        txa_invalidate(TXA_REASON_NO_SUPPORTED_WRITE);
+        return;
+    }
+    if (XactLastRecEnd != capture.write_end ||
+        (MyXactFlags & XACT_FLAGS_ACCESSEDTEMPNAMESPACE))
+    {
+        txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
+        return;
+    }
+    if (!FullTransactionIdEquals(GetTopFullTransactionIdIfAny(), capture.full_xid))
+    {
+        txa_invalidate(TXA_REASON_COMMIT_LINKAGE);
+        return;
+    }
+    if (RecoveryInProgress() || !enableFsync || wal_level < WAL_LEVEL_REPLICA ||
+        synchronous_commit <= SYNCHRONOUS_COMMIT_OFF)
+    {
+        txa_invalidate(TXA_REASON_DURABILITY);
+        return;
+    }
+
+    capture.prior_commit_end = XactLastCommitEnd;
+    capture.timeline = GetWALInsertionTimeLine();
+    capture.precommit_valid = true;
+}
+
+/* Called after RecordTransactionCommit(), while the top-level XID is valid. */
+static void
+txa_commit_result(void)
+{
+    TimeLineID flush_tli;
+    XLogRecPtr flush;
+
+    if (result.reason != TXA_REASON_NONE)
+        return;
+    if (!capture.precommit_valid ||
+        !FullTransactionIdEquals(GetTopFullTransactionIdIfAny(), capture.full_xid) ||
+        XactLastCommitEnd <= capture.write_end ||
+        XactLastCommitEnd == capture.prior_commit_end ||
+        XLogRecPtrIsValid(XactLastRecEnd))
+    {
+        result.reason = TXA_REASON_COMMIT_LINKAGE;
+        return;
+    }
+
+    flush = GetFlushRecPtr(&flush_tli);
+    if (!enableFsync || wal_level < WAL_LEVEL_REPLICA ||
+        synchronous_commit <= SYNCHRONOUS_COMMIT_OFF ||
+        flush_tli != capture.timeline || flush < XactLastCommitEnd)
+    {
+        result.reason = TXA_REASON_DURABILITY;
+        return;
+    }
+    result.system_identifier = GetSystemIdentifier();
+    result.database_oid = MyDatabaseId;
+    result.full_xid = capture.full_xid;
+    result.timeline = capture.timeline;
+    result.commit_end = XactLastCommitEnd;
+}
+
+static void
+txa_xact_callback(XactEvent event, void *arg)
+{
+    if (event == XACT_EVENT_PRE_COMMIT)
+        txa_precommit();
+    else if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT ||
+             event == XACT_EVENT_PREPARE)
+    {
+        txa_clear_result();
+        if (capture.armed)
+        {
+            result.pending = true;
+            result.request = capture.request;
+            if (event == XACT_EVENT_ABORT)
+                result.reason = TXA_REASON_ABORTED;
+            else if (event == XACT_EVENT_PREPARE)
+                result.reason = TXA_REASON_TWO_PHASE;
+            else
+            {
+                result.reason = capture.reason;
+                txa_commit_result();
+            }
+        }
+        memset(&capture, 0, sizeof(capture));
+        lifecycle_ready = true;
+    }
+}
+
+static void
+txa_subxact_callback(SubXactEvent event, SubTransactionId my_subid,
+                     SubTransactionId parent_subid, void *arg)
+{
+    if (event == SUBXACT_EVENT_ABORT_SUB)
+        txa_invalidate(TXA_REASON_SUBXACT_ABORT);
+}
+
+void
+_PG_init(void)
+{
+    /* A backend that loaded us mid-transaction must finish that transaction. */
+    lifecycle_ready = !IsTransactionState();
+
+    previous_planner = planner_hook;
+    planner_hook = txa_planner;
+    previous_executor_start = ExecutorStart_hook;
+    ExecutorStart_hook = txa_executor_start;
+    previous_executor_run = ExecutorRun_hook;
+    ExecutorRun_hook = txa_executor_run;
+    previous_process_utility = ProcessUtility_hook;
+    ProcessUtility_hook = txa_process_utility;
+    RegisterXactCallback(txa_xact_callback, NULL);
+    RegisterSubXactCallback(txa_subxact_callback, NULL);
+}
 
 Datum
 pg_txanchor_probe_version(PG_FUNCTION_ARGS)
 {
-    PG_RETURN_TEXT_P(cstring_to_text("pg_txanchor/0.1.0 pg19-probe"));
+    PG_RETURN_TEXT_P(cstring_to_text("pg_txanchor/0.2.0 pg19-exact-capture-probe"));
+}
+
+Datum
+pg_txanchor_arm(PG_FUNCTION_ARGS)
+{
+    char *id = txa_request_id(PG_GETARG_DATUM(0));
+
+    if (!lifecycle_ready)
+        PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:LATE_LOAD"));
+    if (!capture.explicit_begin || !IsTransactionBlock() ||
+        GetCurrentTransactionNestLevel() != 1)
+        PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:EXPLICIT_TOP_LEVEL_TRANSACTION_REQUIRED"));
+    if (executing_call != TXA_CALL_ARM)
+        PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:CONTROLLED_CALL_REQUIRED"));
+    if (RecoveryInProgress())
+        PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:WRITER_REQUIRED"));
+    if (capture.armed)
+        PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:ALREADY_ARMED"));
+    /* Catalog lookups can prune a page without assigning an XID. */
+    if (capture.prearm_effect_seen ||
+        FullTransactionIdIsValid(GetTopFullTransactionIdIfAny()) ||
+        (MyXactFlags & XACT_FLAGS_ACCESSEDTEMPNAMESPACE))
+        PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS"));
+
+    capture.request.extension_oid = get_extension_oid("pg_txanchor", false);
+    capture.request.user_oid = GetOuterUserId();
+    strlcpy(capture.request.id, id, sizeof(capture.request.id));
+    capture.armed = true;
+    PG_RETURN_TEXT_P(cstring_to_text("ARMED"));
+}
+
+Datum
+pg_txanchor_capture_write(PG_FUNCTION_ARGS)
+{
+    char *request_id = txa_request_id(PG_GETARG_DATUM(0));
+    Oid namespace_oid;
+    Relation relation;
+    Oid argtypes[5] = {TEXTOID, TEXTOID, TEXTOID, TIMESTAMPTZOID, XID8OID};
+    Datum values[5];
+    XLogRecPtr before;
+    int spi_result;
+
+    if (!capture.armed || strcmp(capture.request.id, request_id) != 0 ||
+        capture.request.user_oid != GetOuterUserId())
+    {
+        txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
+        PG_RETURN_TEXT_P(cstring_to_text("UNAVAILABLE:REQUEST_MISMATCH"));
+    }
+    if (capture.reason != TXA_REASON_NONE)
+        PG_RETURN_TEXT_P(cstring_to_text("UNAVAILABLE:TRANSACTION_INELIGIBLE"));
+    if (executing_call != TXA_CALL_WRITE || XLogRecPtrIsValid(capture.write_end))
+    {
+        txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
+        PG_RETURN_TEXT_P(cstring_to_text("UNAVAILABLE:CONTROLLED_CALL_REQUIRED"));
+    }
+
+    (void) txa_request_id(PG_GETARG_DATUM(1));
+    if (toast_raw_datum_size(PG_GETARG_DATUM(2)) > VARHDRSZ + TXA_PAYLOAD_MAX)
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("invalid TXAnchor payload size")));
+
+    namespace_oid = get_namespace_oid("txanchor", false);
+    capture.relation_oid = get_relname_relid("capture_receipts", namespace_oid);
+    if (!OidIsValid(capture.relation_oid))
+        ereport(ERROR,
+                (errcode(ERRCODE_UNDEFINED_TABLE),
+                 errmsg("TXAnchor capture table is missing")));
+
+    relation = table_open(capture.relation_oid, RowExclusiveLock);
+    if (get_extension_oid("pg_txanchor", true) != capture.request.extension_oid ||
+        !txa_capture_relation_is_exact(relation, capture.request.extension_oid))
+    {
+        table_close(relation, NoLock);
+        txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
+        PG_RETURN_TEXT_P(cstring_to_text("UNAVAILABLE:CAPTURE_TABLE_INELIGIBLE"));
+    }
+    table_close(relation, NoLock);
+
+    capture.full_xid = GetTopFullTransactionId();
+    values[0] = PG_GETARG_DATUM(0);
+    values[1] = PG_GETARG_DATUM(1);
+    values[2] = PG_GETARG_DATUM(2);
+    values[3] = TimestampTzGetDatum(GetCurrentTimestamp());
+    values[4] = UInt64GetDatum(U64FromFullTransactionId(capture.full_xid));
+    before = XactLastRecEnd;
+
+    capture.writing = true;
+    PG_TRY();
+    {
+        if (SPI_connect() != SPI_OK_CONNECT)
+            elog(ERROR, "SPI_connect failed");
+        spi_result = SPI_execute_with_args(
+            "INSERT INTO txanchor.capture_receipts(request_id, op_id, payload, committed_at, full_xid) "
+            "VALUES ($1, $2, $3, $4, $5)",
+            5, argtypes, values, NULL, false, 0);
+        if (spi_result != SPI_OK_INSERT || SPI_processed != 1)
+            elog(ERROR, "TXAnchor controlled write did not insert one row");
+        if (SPI_finish() != SPI_OK_FINISH)
+            elog(ERROR, "SPI_finish failed");
+    }
+    PG_FINALLY();
+    {
+        capture.writing = false;
+    }
+    PG_END_TRY();
+
+    if (!capture.internal_insert_seen || capture.reason != TXA_REASON_NONE ||
+        XactLastRecEnd <= before)
+    {
+        txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
+        PG_RETURN_TEXT_P(cstring_to_text("UNAVAILABLE:TRANSACTION_INELIGIBLE"));
+    }
+    capture.write_end = XactLastRecEnd;
+    PG_RETURN_TEXT_P(cstring_to_text("CAPTURED"));
+}
+
+Datum
+pg_txanchor_take_commit_token(PG_FUNCTION_ARGS)
+{
+    char *id = txa_request_id(PG_GETARG_DATUM(0));
+    TxaResult taken = result;
+    char *token;
+
+    txa_clear_result();
+    if (!taken.pending)
+        PG_RETURN_TEXT_P(cstring_to_text("UNAVAILABLE:NO_TOKEN"));
+    if (executing_call != TXA_CALL_TAKE || IsTransactionBlock())
+        PG_RETURN_TEXT_P(cstring_to_text("UNAVAILABLE:CONTROLLED_CALL_REQUIRED"));
+    if (strcmp(taken.request.id, id) != 0 || taken.request.user_oid != GetOuterUserId() ||
+        taken.request.extension_oid != get_extension_oid("pg_txanchor", true))
+        PG_RETURN_TEXT_P(cstring_to_text("UNAVAILABLE:REQUEST_MISMATCH"));
+    if (taken.reason != TXA_REASON_NONE)
+        token = psprintf("UNAVAILABLE:%s", txa_reason_name(taken.reason));
+    else
+        token = psprintf("TXA1:v1:exact:" UINT64_FORMAT ":%u:%u:" UINT64_FORMAT
+                         ":%X/%X:%s",
+                         taken.system_identifier, taken.database_oid, taken.timeline,
+                         U64FromFullTransactionId(taken.full_xid),
+                         LSN_FORMAT_ARGS(taken.commit_end), taken.request.id);
+
+    PG_RETURN_TEXT_P(cstring_to_text(token));
 }

@@ -1,0 +1,6 @@
+echo "# +++ regress install-check in  +++" && /home/azureuser/pg_txanchor-txa1/.lab-build/pg/REL_19_0/lib/postgresql/pgxs/src/makefiles/../../src/test/regress/pg_regress --inputdir=./ --bindir='/home/azureuser/pg_txanchor-txa1/.lab-build/pg/REL_19_0/bin'    --inputdir=test --dbname=contrib_regression pg_txanchor
+# +++ regress install-check in  +++
+# using postmaster on 127.0.0.1, port 55491
+ok 1         - pg_txanchor                                14 ms
+1..1
+# All 1 tests passed.

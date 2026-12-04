@@ -1,0 +1,16 @@
+CREATE EXTENSION pg_txanchor;
+SELECT txanchor.probe_version();
+        probe_version         
+------------------------------
+ pg_txanchor/0.1.0 pg19-probe
+(1 row)
+
+SELECT extversion, extrelocatable
+FROM pg_extension
+WHERE extname = 'pg_txanchor';
+ extversion | extrelocatable 
+------------+----------------
+ 0.1.0      | f
+(1 row)
+
+DROP EXTENSION pg_txanchor;

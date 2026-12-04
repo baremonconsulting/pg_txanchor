@@ -1,0 +1,64 @@
+name: pg_txanchor CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-test-pg19:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PG_TAG: REL_19_0
+      PG_SRC: ${{ runner.temp }}/postgresql-19
+      PG_BUILD: ${{ runner.temp }}/postgresql-19-build
+      PG_PREFIX: ${{ runner.temp }}/postgresql-19-prefix
+      LAB_ROOT: ${{ runner.temp }}/pg-txanchor-lab
+      PRIMARY_PORT: "55491"
+      STANDBY_PORT: "55492"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PostgreSQL build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bison flex libicu-dev libipc-run-perl libreadline-dev libssl-dev zlib1g-dev
+
+      - name: Run repository contract tests
+        run: python3 -m unittest -v test/test_txa1_contract.py
+
+      - name: Build pinned PostgreSQL 19
+        run: |
+          git clone --depth 1 --branch "$PG_TAG" https://github.com/postgres/postgres.git "$PG_SRC"
+          mkdir -p "$PG_BUILD"
+          cd "$PG_BUILD"
+          "$PG_SRC/configure" \
+            --prefix="$PG_PREFIX" \
+            --enable-debug \
+            --enable-cassert \
+            --enable-tap-tests \
+            --with-openssl
+          make -j2
+          make install
+          "$PG_PREFIX/bin/postgres" --version
+          "$PG_PREFIX/bin/pg_config" --configure
+          printf 'pg_config=%s\n' "$PG_PREFIX/bin/pg_config"
+          git -C "$PG_SRC" rev-parse HEAD
+
+      - name: Start physical replication lab
+        run: |
+          PG_CONFIG="$PG_PREFIX/bin/pg_config" ./lab/start_lab.sh
+
+      - name: Run PGXS regression and physical replay proof
+        run: |
+          PGHOST=127.0.0.1 PGPORT="$PRIMARY_PORT" \
+            make installcheck PG_CONFIG="$PG_PREFIX/bin/pg_config"
+          PG_CONFIG="$PG_PREFIX/bin/pg_config" ./lab/verify_replay.sh
+
+      - name: Stop physical replication lab
+        if: always()
+        run: |
+          if [[ -x "$PG_PREFIX/bin/pg_ctl" ]]; then
+            PG_CONFIG="$PG_PREFIX/bin/pg_config" ./lab/stop_lab.sh
+          fi

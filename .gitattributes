@@ -1,0 +1,2 @@
+# pg_regress golden outputs preserve psql column padding.
+test/expected/*.out whitespace=-blank-at-eol

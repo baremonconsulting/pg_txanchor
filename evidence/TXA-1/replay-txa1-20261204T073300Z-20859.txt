@@ -1,0 +1,7 @@
+result=PASS
+operation_id=txa1-20261204T073300Z-20859
+target_flush_lsn=0/03D27820
+standby_replay_lsn=0/03D27820
+standby_row=txa1-20261204T073300Z-20859|physical-replay-proof
+primary|7715348218945806568|false
+standby|7715348218945806568|true

@@ -1,0 +1,34 @@
+# TXAnchor architecture
+
+Use a small C extension built with PGXS and a Python reference client. Keep the lab, TAP or integration tests and the bounded model alongside the source. Record the PostgreSQL 19 release tag, source revision, build options and configuration in the test notes. Verify internal interfaces against that build. [PostgreSQL 19 PGXS](https://www.postgresql.org/docs/19/extend-pgxs.html)
+
+## Commit capture
+
+Arm a specific top-level transaction before supported writes. Use backend-local, preallocated request state. Invalidate it on abort, reset, mismatch, a new request or an unsupported outcome. Retrieve an anchor once, after COMMIT on the same physical connection.
+
+The capture probe inspects the PostgreSQL transaction and WAL interfaces and tests callback order and linkage. The candidate observes commit metadata in `XACT_EVENT_COMMIT`, after commit-time actions. Test an advanced `XactLastCommitEnd` with a valid top-level XID, verified FullTransactionId, `fsync` enabled, `wal_level >= replica`, the actual WAL insertion timeline and `GetFlushRecPtr(&flush_tli)` covering the record on the same lineage. The callback must avoid network I/O, unpredictable allocation and errors. Confirm the actual COMMIT record independently and refuse an anchor if identity, eligibility or durability is unknown. Empty transactions and a no-XID WAL path can leave stale or misleading end pointers.
+
+Account for every surviving effect of the requested operation, including triggers, rules, partitions, functions, savepoints and commit-time actions. Establish a proven allowlist and a way to recognise the operation boundary. Mixed WAL-logged and temp, unlogged, foreign or otherwise unproved effects make that request ineligible. If the probe cannot prove the boundary or identify the exact record, narrow or stop exact mode. Include transaction-local `synchronous_commit` changes, extension load/reset and backend reuse in the probe. [Validation plan](validation.md)
+
+## Tokens, history and replay
+
+- Use a compact, typed, versioned representation with a hard size limit checked before unbounded allocation. Carry deployment, system and database identity, branch and record identity, and exact or watermark kind. Verify provenance and bind it to the existing trust boundary. Begin with trusted service clients and require authenticated provenance before accepting tokens across an untrusted boundary. Token possession does not grant SQL access.
+- Bound the timeline parser and cache. Read controlled names such as `pg_wal/%08X.history` and check ordered timeline IDs, non-decreasing switchpoints and ancestry to the root. Use a complete descendant history for the ancestor switchpoints it records. Timeline 1 has no history file. Return an unknown outcome when evidence for the required intervals or branch identity is missing, conflicting or malformed. Avoid the upstream `readTimeLineHistory()` path, which can treat a missing file as no parents or raise FATAL on malformed contents. Read files without a replication credential in the validator. In v1 the operator's designation of the authoritative writer and the PostgreSQL timeline history provide branch identity. There is no external epoch or fencing service. The client rechecks eligibility immediately before releasing a result, and concurrent topology changes that cannot be observed reliably are outside v1. [PostgreSQL 19 timeline history source](https://github.com/postgres/postgres/blob/REL_19_0/src/backend/access/transam/timeline.c#L72-L110)
+- Use `GetXLogReplayRecPtr(&tli)` for completed coverage. For the post-read eligibility check, use `GetCurrentReplayRecPtr(&tli)` to bound replay through the end of the latest started record. Each call returns its LSN and timeline together. PostgreSQL publishes the started pair before redo and the completed pair after redo. Commit visibility can advance between them. The lab can observe both pairs in `pg_stat_recovery` with sufficient privileges. Keep the writer path separate. [PostgreSQL 19 replay source](https://github.com/postgres/postgres/blob/REL_19_0/src/backend/access/transam/xlogrecovery.c#L1951-L1996) · [PostgreSQL 19 recovery statistics](https://www.postgresql.org/docs/19/monitoring-stats.html#MONITORING-PG-STAT-RECOVERY-VIEW)
+
+## Interface and reference client
+
+| Proposed interface | Purpose |
+|---|---|
+| `pg_txanchor.arm(request_id)` | Set up backend-local state for one supported top-level transaction. |
+| `pg_txanchor.take_commit_token(request_id)` | Take a matching anchor once, or return an explicit unavailable result. |
+| `pg_txanchor.validate(token)` | Return coverage evidence or a typed reason from the pure history and replay check. |
+| `pg_txanchor.history()` and `pg_txanchor.capabilities()` | Provide bounded diagnostic and capability information. |
+
+The reference client opens and authenticates its own connections to operator-provisioned direct node endpoints. Check the selected node identity against the provisioned endpoint. Refuse a known pool route or an endpoint without a valid direct declaration. Keep the physical connection bound on the write side through token retrieval and on the read side through result release. A stable backend is possible in both direct connections and session pooling. Use it as continuity evidence within the declared direct path. [PgBouncer pooling modes](https://www.pgbouncer.org/features.html) · [Consistency contract](consistency-contract.md)
+
+For a read that needs to wait, use autocommit for the preliminary checks and the top-level `WAIT`, or end the client-owned preliminary transaction and issue the wait outside a transaction block on the same backend. A driver that starts transactions implicitly must account for this boundary. Choose a positive timeout that remains non-zero after rounding and inspect the returned status. Handle cancellation and errors as failures of that attempt. Recheck role, completed replay, history and operator-declared authority before taking the protected snapshot. Keep the result private until the post-read check confirms that replay through the latest started record still belongs to the authoritative prefix. [PostgreSQL 19 WAIT](https://www.postgresql.org/docs/19/sql-wait.html) · [Consistency contract](consistency-contract.md)
+
+## Database privileges
+
+Start with a non-trusted, non-relocatable extension in schema `pg_txanchor`. Revoke PUBLIC execution on restricted functions. Grant the supported client interface to a designated NOLOGIN role and full diagnostics to a separate administrator role. Keep authority settings privileged, use qualified references and keep the application role independent of `pg_read_all_stats`. If a function needs SECURITY DEFINER, record why, set `search_path` to trusted schemas and keep privileges narrow. Keep sensitive payloads out of tokens and diagnostics. [Technical acceptance cases](validation.md#technical-test-matrix)

@@ -1,0 +1,19 @@
+# Python test cache
+__pycache__/
+*.py[cod]
+
+# PGXS build and regression output
+*.bc
+*.o
+*.so
+regression.diffs
+regression.out
+results/
+tmp_check/
+tmp_check_iso/
+log/
+output_iso/
+
+# Disposable PostgreSQL build and lab roots
+.lab-build/
+.lab-runtime*/

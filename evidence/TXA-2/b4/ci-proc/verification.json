@@ -1,0 +1,47 @@
+{
+  "exact_commits": {
+    "application": 10016,
+    "receipt": 10016
+  },
+  "independent_application_operations": 30048,
+  "input_archive_sha256": "4319637fa5512579f86a4ecc6e728d590f05d63cb21dbcaa1094d696f891d6e5",
+  "installed_extension_sha256": "4fd5a02aa398f6b268896ec83112fe24e5512ae199aa6a1958f19a7d501612ec",
+  "pgxs_regressions_passed": 3,
+  "physical_replay": "PASS",
+  "postgresql_source": "5c839a2a08b9b87a349be97371fac6c5a2873b10",
+  "previous_ci": {
+    "failure": {
+      "case": "T35",
+      "errno": "ESRCH",
+      "read": "/proc/<pid>/status",
+      "seed": 41041
+    },
+    "head": "ac7f74c784261f2f55e133f3213bd6f4dc18ba74",
+    "lineage_seeds_passed": 19,
+    "lineage_seeds_planned": 20,
+    "passed": [
+      "TXA-2 exact capture matrix",
+      "PGXS regression and physical replay proof"
+    ],
+    "run": "https://github.com/baremonconsulting/pg_txanchor/actions/runs/47385428138"
+  },
+  "repository_tests_passed": 11,
+  "result": "PASS",
+  "retained_azure_run": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/full.SZQ9vK",
+  "retained_capture_directory": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/full.SZQ9vK/lab/evidence/txa2-20261204T172911Z.ioFj6x",
+  "retained_log_sha256": {
+    "build-identity.txt": "4ff86394bfbaebaa3038554b0b8543ffadb79aa8e8dae48214b8f381aa864f6c",
+    "capture.log": "0834665e210217e673e564231c3a9308a0cfbf40cebc44d6a991df10930cbbb8",
+    "contracts.log": "0976666fc88d82f473eed63ca9b31cd7561c9f30f945b6860df91e3fc506f07a",
+    "installcheck.log": "2534451dbad70e7c990ed34350a5dc8f7e5b707ca995614f7a27c6173f7b6828",
+    "replay.log": "df4217a86d2fd90a13cf6f3d9cee4195a3398e4148c8650fd3dc4521409f2228"
+  },
+  "shellcheck": "PASS",
+  "source_manifest_sha256": "8d4252144411d110c6e398a648c98e17bc5499f5840d5145518f215c5f42bf4a",
+  "startup_selection": {
+    "baseline_reproduced": "ProcessLookupError: [Errno 3] No such process",
+    "control_tests_passed": 5,
+    "debugger_started": false,
+    "retained_baseline_log_sha256": "d5d38c16141b155399d5568817e60565b936186442135a55d681fdb5be571cd9"
+  }
+}

@@ -1,2 +1,3 @@
 test: pg_txanchor
 test: pg_txanchor_capture
+test: pg_txanchor_dml

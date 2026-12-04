@@ -81,8 +81,8 @@ make -C "$REPO_ROOT" all PG_CONFIG="$PG_CONFIG"
 make -C "$REPO_ROOT" install PG_CONFIG="$PG_CONFIG"
 psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$PRIMARY_PORT" -d txanchor_lab <<'SQL'
 CREATE EXTENSION IF NOT EXISTS pg_txanchor;
-SELECT 'ALTER EXTENSION pg_txanchor UPDATE TO ''0.2.0'''
-WHERE (SELECT extversion FROM pg_extension WHERE extname = 'pg_txanchor') <> '0.2.0'
+SELECT 'ALTER EXTENSION pg_txanchor UPDATE TO ''0.3.0'''
+WHERE (SELECT extversion FROM pg_extension WHERE extname = 'pg_txanchor') <> '0.3.0'
 \gexec
 CREATE TABLE IF NOT EXISTS txa1_receipts (
     op_id text PRIMARY KEY,

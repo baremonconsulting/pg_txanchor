@@ -36,6 +36,16 @@ def query(conn, sql, *params):
         return cursor.fetchall() if cursor.description else cursor.rowcount
 
 
+def settle_catalogs(conn):
+    # Fixture DDL leaves dead catalogue tuples. Prevent incidental catalogue
+    # pruning from changing the deliberately isolated write intervals.
+    query(conn, """
+        VACUUM (DISABLE_PAGE_SKIPPING) pg_catalog.pg_depend, pg_catalog.pg_proc,
+            pg_catalog.pg_extension, pg_catalog.pg_class, pg_catalog.pg_attribute,
+            pg_catalog.pg_constraint, pg_catalog.pg_trigger, pg_catalog.pg_inherits
+    """)
+
+
 def value(conn, sql, *params):
     [(result,)] = query(conn, sql, *params)
     return result
@@ -120,7 +130,7 @@ class Lab:
              extension, prepared) = settings
             require(Path(actual_dir).resolve() == self.data_dir and actual_port == self.port,
                     f"wrong lab server: {settings}")
-            require(not recovery and version_number == 190000 and extension == "0.2.0" and
+            require(not recovery and version_number == 190000 and extension == "0.3.0" and
                     actual_fsync == ("on" if fsync else "off") and wal_level == "replica",
                     f"unexpected lab settings: {settings}")
             query(control, "CREATE EXTENSION IF NOT EXISTS pg_walinspect WITH SCHEMA public")
@@ -142,7 +152,7 @@ class Lab:
     @staticmethod
     def warm(conn):
         result = value(conn, "SELECT txanchor.probe_version()")
-        require(result == "pg_txanchor/0.2.0 pg19-exact-capture-probe", result)
+        require(result == "pg_txanchor/0.3.0 pg19-exact-capture-probe", result)
 
     def attempt(self, conn, case, suffix, want=EXACT, receipt=True, record="COMMIT"):
         request = f"{self.run_id}-{suffix}"
@@ -199,7 +209,8 @@ class Lab:
             raise RuntimeError(f"BLOCKED: pg_walinspect failed for {start} through {end}") from error
 
     def verify(self, control, attempts, start, end, extra_no_xid_records=None):
-        wal = self.records(control, start, end)
+        need_oracle(lsn(end) >= lsn(start), f"flush before WAL interval: {start} through {end}")
+        wal = self.records(control, start, end) if lsn(end) > lsn(start) else []
         xact = {}
         for record in wal:
             if record[3] == "Transaction":

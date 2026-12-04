@@ -1,14 +1,96 @@
 # TXA-2 exact commit capture · Human Review
 
+## B4 application DML result
+
+**G1-C1 passed for the D5 application DML cohort on PostgreSQL 19.0 with
+pg_txanchor 0.3.0.** The Azure run matched all 10,016 armed application
+commits from 32 concurrent direct sessions to independent WAL records.
+Each transaction ran INSERT, UPDATE and DELETE and released two savepoints.
+The run also matched all 10,016 commits in the receipt-only workload.
+[Verification summary](b4/verification.json) · [Case results](b4/cases.jsonl)
+
+| Case | Observed result |
+| --- | --- |
+| Application writes | The independent oracle matched 30,048 heap changes to operation IDs and tuple positions. It checked the writer identity, timeline, top-level XID and COMMIT end for every anchor and verified one-shot retrieval. The streaming standby held all 20,032 expected surviving rows. |
+| TOAST and foreign keys | Out-of-line INSERT, UPDATE and DELETE matched WAL for the target heap's own TOAST relation. Eight independent controls matched exact anchors for immediate, nondeferrable `NO ACTION` and `RESTRICT`. Deferred checks and `CASCADE`, `SET NULL` and `SET DEFAULT` returned zero exact anchors. |
+| Excluded effects | The 35 scope refusals and four transaction controls returned zero exact anchors. Each had an adjacent supported positive. PostgreSQL rejected direct TOAST DML with SQLSTATE `42809` and the independent oracle observed the ABORT. |
+| Paired WAL | The armed and unarmed runs of the same INSERT, UPDATE and DELETE produced five records and 539 bytes each. The independent decoder matched record types, record lengths, full-page images and relation roles. Capture added zero records and zero bytes in the pair. |
+| T12a and T12b | The application COMMITs ended at `0/03004000` and `0/05000048`. The first ended on an 8 KiB page boundary and the second started at `0/04FFFFF8` and crossed a 16 MiB segment boundary. The anchor, WAL decoder and paused inclusive recovery agreed in each case. |
+| Durability | With `fsync=off` the application COMMIT was present in WAL and capture refused it. After immediate shutdown and restart, the synchronous application row was present and the asynchronous row was absent. The asynchronous transaction had returned zero exact anchors. |
+| Regression and upgrade | All three PGXS regressions and 11 repository tests passed. ShellCheck and the physical replay test passed. The regression verified the 0.2.0 to 0.3.0 upgrade, bound inputs, cached execution and refusal after a cached target acquired a rewrite rule. |
+
+The supported route uses a simple-query `BEGIN`, an explicitly armed
+direct writer connection and provable statements on ordinary permanent
+heaps. Parameter declarations, including unused declared parameters, and
+the named target must remain eligible through execution. Capture refuses
+an arm when it observes prior or unproved WAL. The receipt API remains
+available as a separate test operation. [Protocol](../../lab/README.md#exact-capture-protocol)
+
+The application oracle independently binds each logged operation ID and
+new or old tuple position to its relation and heap WAL. For DELETE, the
+pre-existing logged row supplies the operation ID and the committed replay
+proves its absence. The oracle compares the WAL COMMIT end to the captured
+anchor and the flush sampled by another backend before token retrieval.
+[Application effect records](b4/application-oracle.jsonl.gz) · [Attempts](b4/attempts.jsonl.gz) · [Independent WAL and identities](b4/oracle.jsonl.gz) · [Paired records](b4/paired-wal.jsonl) · [Boundary replay](b4/boundary-replay.jsonl) · [Restart data](b4/restart.jsonl)
+
+The run used the pinned `REL_19_0` source revision
+`5c839a2a08b9b87a349be97371fac6c5a2873b10` with assertions and debug
+symbols. The source manifest and installed extension hashes matched after
+the run. Reproduce with the commands in the lab guide. The raw WAL, run
+logs and earlier failed fixtures remain in the Azure lab directories.
+[Build identity](b4/build-identity.txt) · [Source manifest](b4/source.sha256) · [Installed extension](b4/extension.sha256) · [Lab guide](../../lab/README.md) · [Retained failures](b4/retained-failures.json)
+
+**Amendments (2026-12-04).** Added the B4 application scope, paired WAL
+measurement and complete candidate evidence. The original receipt-only
+verification follows.
+
+### CI catalogue preparation follow-up
+
+GitHub Actions passed the TXA-2 exact capture matrix and PGXS regressions
+on `dfaaf44`. The TXA-3 step stopped at the first common write of seed
+41031 with `UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS` after fixture setup.
+Both lineage database setup paths now settle their catalogues after
+extension installation and before measuring capture. [GitHub Actions run](https://github.com/baremonconsulting/pg_txanchor/actions/runs/47382723434)
+
+The focused Azure run matched all 101 common and 12 lost anchors and
+passed the independent system and database incarnation controls. The
+complete G1-C1 rerun matched 10,016 application and 10,016 receipt
+commits. All three PGXS regressions and physical replay passed.
+[Verification summary](b4/ci-fixture/verification.json) · [Lineage fixture preflight](b4/ci-fixture/lineage-preflight.log) · [G1-C1 cases](b4/ci-fixture/cases.jsonl) · [Source manifest](b4/ci-fixture/source.sha256)
+
+**Amendments (2026-12-04).** Recorded the lineage fixture correction and
+the repeat verification.
+
+### CI startup process selection follow-up
+
+GitHub Actions passed the TXA-2 matrix and the PGXS and physical replay
+checks on `ac7f74c`. The TXA-3 matrix passed 19 of 20 seeds, including
+41031. Seed 41041 stopped in T35 when a child exited after enumeration and
+reading its `/proc` status raised `ProcessLookupError` (`ESRCH`). The
+fixture now skips that stale entry and requires exactly one child with the
+expected parent, startup process title and PostgreSQL executable before
+launching the debugger. [GitHub Actions run](https://github.com/baremonconsulting/pg_txanchor/actions/runs/47385428138)
+
+A focused Azure test reproduced `ESRCH` on the prior source, then passed
+all five controls with the fix. The complete G1-C1 rerun matched 10,016
+application and 10,016 receipt commits. All three PGXS regressions and
+physical replay passed. The full TXA-3 debugger matrix runs in GitHub
+Actions. [Verification summary](b4/ci-proc/verification.json) · [Startup selection test](b4/ci-proc/startup-selection.py) · [Test log](b4/ci-proc/startup-selection.log) · [G1-C1 cases](b4/ci-proc/cases.jsonl) · [Source manifest](b4/ci-proc/source.sha256)
+
+**Amendments (2026-12-04).** Recorded the startup process selection fix and
+the repeat verification.
+
+## Archived receipt-only result on 0.2.0
+
 **G1-C1 passed for the receipt-only cohort on PostgreSQL 19.0.** The Azure run matched all 10,016 armed transactions to individual decoded COMMIT records across 32 concurrent physical sessions. Every session completed 313 eligible transactions, and 4,992 transactions used a released savepoint. Across the bulk run and focused fixtures, 10,030 exact tokens matched the independent records, including the boundary alignment controls. The 33 excluded attempts returned zero exact tokens. [Machine audit](final/token-audit.json) · [Case results](final/capture/cases.jsonl)
 
-## Scope of this result
+## Scope of the original receipt-only run
 
 - This result proves capture via `XactLastCommitEnd` and its checks for one controlled INSERT into `txanchor.capture_receipts` per armed transaction.
 - Application DML is outside this proof. `txanchor.arm` refuses a transaction with prior effects. After arming, the probe accepts its API calls, transaction and savepoint commands, `synchronous_commit` settings, and the XID read documented in the lab guide. Other statements invalidate capture with `UNSUPPORTED_EFFECT`. [Exact capture protocol](../../lab/README.md#exact-capture-protocol)
 - The v1 scope of supported WAL-logged DML requires a proven application DML allowlist and recognition of the operation boundary.
 - The receipt-only cohort is the smallest proved scope. Its receipt INSERT generates additional WAL, leaving the "no extra WAL in core mode" target unproved.
-- Owner decision D5 pending.
+- D5 was pending when the receipt-only result was recorded.
 
 The supported write is one controlled INSERT into the protected, permanent heap receipt table. The client explicitly arms the top-level transaction on a direct connection and consumes the matching result once in the first standalone statement after COMMIT. Savepoints may be created and released. A rollback to a savepoint disqualifies the request even when the controlled row survives. The active PostgreSQL configuration requires `fsync=on`, `wal_level` at least `replica`, and synchronous local commit. The operator owns the extension objects and keeps their definitions and durability settings stable while clients use capture. [Protocol](../../lab/README.md)
 

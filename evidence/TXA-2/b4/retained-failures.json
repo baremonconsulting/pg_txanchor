@@ -1,0 +1,32 @@
+[
+  {
+    "log": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/candidate.Mfbd4Z/app-run.tX2RpZ/evidence/app.kC9JyU/application.log",
+    "sha256": "2ea95731861401ec81a5933db478d571ffb4acdc64e86d6a4a7477c8c2f86a2d",
+    "finding": "Native ABORT WAL still needed an independent flush barrier before inspection."
+  },
+  {
+    "log": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/candidate.Mfbd4Z/app-run.kwSnFd/evidence/app.kTHYF5/application.log",
+    "sha256": "a229789402f934b6cce74000968356ce6306c9a35ba6e2d8303dfc6874d4c084",
+    "finding": "Cold catalogue activity caused refusal before the first application arm."
+  },
+  {
+    "log": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/candidate.Mfbd4Z/app-run.ytmWAX/evidence/app.MErA1E/application.log",
+    "sha256": "55fcc3fb958b14648bc8fc3f22f4c39ff77f44ffc49a2450067279e2256c5dae",
+    "finding": "The direct TOAST fixture verified the native error and the actual post-ROLLBACK lifecycle outcome."
+  },
+  {
+    "log": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/candidate.Mfbd4Z/app-run.e5zL9s/evidence/app.1U7gjf/application.log",
+    "sha256": "59de6d1bab9be3bf1a9022e5400bb14ee36d0fcf01c8b577597a35e4a7a14c31",
+    "finding": "NO ACTION needed to recognise a parent-side search for a replacement key."
+  },
+  {
+    "log": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/full.w78gfq/logs/capture.log",
+    "sha256": "378ce38fa7c2ae67dd830c4bab7e86798948d8be53bff849ceab1964d3c8467f",
+    "finding": "Initial combined run refused an arm after catalogue activity from lab provisioning."
+  },
+  {
+    "log": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/full.JsDOif/logs/capture.log",
+    "sha256": "c8155b6520e4982c805a5db6411da9c3c2e8adef43255c7507c8e51078bb517c",
+    "finding": "The application restart oracle incorrectly read the receipt table after restart."
+  }
+]

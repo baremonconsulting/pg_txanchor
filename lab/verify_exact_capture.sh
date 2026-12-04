@@ -29,6 +29,7 @@ trap capture_exit EXIT
 } | tee "$TXA2_RUN_DIR/run-identity.txt"
 
 "$PYTHON" "$LAB_DIR/capture_matrix.py" |& tee "$TXA2_RUN_DIR/matrix.log"
+"$PYTHON" "$LAB_DIR/capture_dml.py" |& tee "$TXA2_RUN_DIR/application.log"
 "$LAB_DIR/verify_wal_boundaries.sh" |& tee "$TXA2_RUN_DIR/boundaries.log"
 "$LAB_DIR/verify_durability_rejection.sh" |& tee "$TXA2_RUN_DIR/durability.log"
 printf 'result=PASS\n' | tee "$TXA2_RUN_DIR/result.txt"

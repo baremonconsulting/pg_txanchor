@@ -1,0 +1,33 @@
+{
+  "exact_commits": {
+    "application": 10016,
+    "receipt": 10016
+  },
+  "input_archive_sha256": "d0f7382534f66a8d01b65d2520427a7f281c29b50ea8840addaec1cfad369fe6",
+  "installed_extension_sha256": "e32186765ffbb31d9aa73c7b67ec4366f2ecc157ca8414d19452fbeeea7f0d61",
+  "lineage_fixture_preflight": {
+    "common": 101,
+    "incarnation_controls": "PASS",
+    "initial_seed": 41031,
+    "lost": 12
+  },
+  "previous_ci": {
+    "failure": "TXA-3 seed 41031 first common arm refused with ARM_MUST_PRECEDE_EFFECTS",
+    "head": "dfaaf4446b8cd5947261c2f88c68965a5c6c0a04",
+    "passed": [
+      "TXA-2 exact capture matrix",
+      "PGXS regression and physical replay proof"
+    ],
+    "run": "https://github.com/baremonconsulting/pg_txanchor/actions/runs/47382723434"
+  },
+  "result": "PASS",
+  "retained_azure_run": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/full.EcQ2ci",
+  "retained_capture_directory": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/full.EcQ2ci/lab/evidence/txa2-20261204T171240Z.dqo5JM",
+  "retained_lineage_fixture": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/lineage-fixture.z2eiiO",
+  "retained_log_sha256": {
+    "capture.log": "bf3a2e397bda46f35c4aeee9f153e460f8672544789891fd2eb8436e54c849d5",
+    "installcheck.log": "18763f5d424b97bee51c3cf6ae4a1a49c4a1031c3f62a6add8f5ef0083c72ca7",
+    "replay.log": "c899447ee539b34d372d30ad9ee12b041490b72ecf7d59dc9b24186c4cda7c31"
+  },
+  "source_manifest_sha256": "71e7cc4b1aeb975863ba13f33aed2d40c412d395abaab6c01e4501cd9679c6e7"
+}

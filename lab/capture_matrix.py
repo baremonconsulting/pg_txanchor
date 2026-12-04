@@ -9,7 +9,7 @@ from psycopg2 import sql
 
 from capture_oracle import (
     EXACT, FLUSH_SQL, INSERT_SQL, LOW_XID, NO_TOKEN, Evidence, Lab, connect, lsn,
-    main_lab, need_oracle, query, require, value, xid,
+    main_lab, need_oracle, query, require, settle_catalogs, value, xid,
 )
 
 
@@ -413,6 +413,7 @@ def reinstall(lab):
     sublab = Lab(lab.evidence, lab.data_dir, lab.port, name)
     with sublab.connect() as writer, sublab.connect() as oracle:
         sublab.warm(writer)
+        settle_catalogs(oracle)
         start = value(oracle, INSERT_SQL)
         old = sublab.attempt(writer, "T33-reinstall-pending", "old-extension", NO_TOKEN)
         sublab.begin(writer, old)
@@ -432,6 +433,7 @@ def reinstall(lab):
         after_oid = value(oracle, "SELECT oid FROM pg_extension WHERE extname='pg_txanchor'")
         require(before_oid != after_oid, "extension OID did not change")
         old.receipt = None
+        settle_catalogs(oracle)
         new = sublab.positive(writer, oracle, "T33-reinstalled-positive", "new-extension")
         sublab.verify(oracle, [old, new], start, value(oracle, FLUSH_SQL))
         lab.evidence.status("T33-reinstall", old_extension=before_oid, new_extension=after_oid,
@@ -462,6 +464,8 @@ def hook_chaining(lab):
 
 def main():
     lab = main_lab(Evidence(os.environ["TXA2_RUN_DIR"]))
+    with lab.connect() as control:
+        settle_catalogs(control)
     if sys.argv[1:] != ["cases"]:
         bulk(lab, int(os.environ.get("CLIENTS", "32")),
              int(os.environ.get("TRANSACTIONS_PER_CLIENT", "313")))

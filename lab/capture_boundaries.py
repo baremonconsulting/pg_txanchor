@@ -15,7 +15,7 @@ from pathlib import Path
 import psycopg2
 
 from capture_oracle import (
-    INSERT_SQL, LOW_XID, Evidence, Lab, connect, lsn, lsn_text, need_oracle, query, require, value,
+    INSERT_SQL, LOW_XID, Evidence, Lab, connect, lsn, lsn_text, need_oracle, query, require, settle_catalogs, value, xid,
 )
 
 
@@ -123,10 +123,22 @@ def pad_to(writer, observer, geometry, target, min_pad):
         here = observed
 
 
-def sample(lab, writer, observer, geometry, counter):
+def sample(lab, writer, observer, geometry, counter, application):
     pre_lsn = value(observer, INSERT_SQL)
-    a = lab.positive(writer, observer, "boundary-candidate", f"bnd-{next(counter):04d}",
-                     payload="x" * 100)
+    if application:
+        a = lab.attempt(writer, "boundary-application-candidate", f"app-bnd-{next(counter):04d}",
+                        receipt=False)
+        lab.begin(writer, a)
+        require(query(writer, "INSERT INTO application_boundary VALUES (%s,%s,%s)",
+                      a.request, a.operation, "x" * 100) == 1, "boundary application INSERT failed")
+        a.top = xid(writer)
+        query(writer, "COMMIT")
+        lab.take(writer, observer, a)
+        require(value(observer, "SELECT op FROM application_boundary WHERE request_id=%s",
+                      a.request) == a.operation, "boundary application operation missing")
+    else:
+        a = lab.positive(writer, observer, "boundary-candidate", f"bnd-{next(counter):04d}",
+                         payload="x" * 100)
     wal = lab.verify(observer, [a], pre_lsn, a.flush)
     commit, = (r for r in wal if r[4] == "COMMIT" and r[2] == (a.top & LOW_XID))
     start, end = map(lsn, commit[:2])
@@ -138,7 +150,7 @@ def sample(lab, writer, observer, geometry, counter):
     return a, before, commit
 
 
-def aligned_commit(lab, writer, observer, geometry, counter, minimum, calibration, case):
+def aligned_commit(lab, writer, observer, geometry, counter, minimum, calibration, case, application):
     stride = geometry.page_size if case == "T12a" else geometry.segment_size
     for _ in range(10):
         _, old_before, old_record = calibration
@@ -156,10 +168,10 @@ def aligned_commit(lab, writer, observer, geometry, counter, minimum, calibratio
                 break
             goal += stride
         pad_to(writer, observer, geometry, target, minimum)
-        calibration = sample(lab, writer, observer, geometry, counter)
+        calibration = sample(lab, writer, observer, geometry, counter, application)
         attempt, _, record = calibration
         start, end = map(lsn, record[:2])
-        lab.evidence.save("alignment-targets", dict(case=case, target=lsn_text(goal),
+        lab.evidence.save("alignment-targets", dict(case=case, application=application, target=lsn_text(goal),
                                request=attempt.request, start=record[0], end=record[1]))
         if (case == "T12a" and end == goal and start < goal or
                 case == "T12b" and start < goal < end):
@@ -180,7 +192,7 @@ def copy_wal(primary, archive, timeline, last_segment):
                 sums.write(f"{hashlib.file_digest(stream, 'sha256').hexdigest()}  {file.name}\n")
 
 
-def prove_recovery(programs, lab, root, base, archive, port, case, attempt, commit):
+def prove_recovery(programs, lab, root, base, archive, port, case, attempt, commit, application):
     data = root / case
     argv = ["cp", "-a", "--reflink=auto", str(base), str(data)]
     lab.evidence.save("commands", dict(argv=argv))
@@ -214,22 +226,26 @@ def prove_recovery(programs, lab, root, base, archive, port, case, attempt, comm
                         SELECT pg_is_in_recovery() AND pg_get_wal_replay_pause_state() = 'paused'
                         """)
                     if paused:
-                        row, = query(standby, """
+                        witness = (
+                            "SELECT op FROM application_boundary WHERE request_id=%s" if application else
+                            "SELECT full_xid::text FROM txanchor.capture_receipts WHERE request_id=%s"
+                        )
+                        row, = query(standby, f"""
                             SELECT last_replayed_end_lsn, last_replayed_tli,
                                    (pg_control_system()).system_identifier,
-                                   (SELECT full_xid FROM txanchor.capture_receipts WHERE request_id=%s),
-                                   current_setting('data_directory')
+                                   ({witness}), current_setting('data_directory')
                             FROM pg_stat_recovery
                             """, attempt.request)
-                        end, timeline, system, receipt_xid, actual_data_dir = row
+                        end, timeline, system, replayed_write, actual_data_dir = row
                         lab.evidence.save("boundary-replay", dict(
                             case=case, token=attempt.token, xid=attempt.top, expected_end=commit[1],
                             replayed_end=end, replayed_tli=timeline, system=system,
-                            receipt_xid=receipt_xid, data_dir=actual_data_dir))
+                            witness=replayed_write, application=application, data_dir=actual_data_dir))
                         require(lsn(end) == lsn(commit[1]) and timeline == lab.timeline and
-                                system == lab.system and int(receipt_xid) == attempt.top and
+                                system == lab.system and
+                                replayed_write == (attempt.operation if application else str(attempt.top)) and
                                 Path(actual_data_dir).resolve() == data.resolve(),
-                                f"{case}: targeted replay did not match WAL end and receipt: {row}")
+                                f"{case}: targeted replay did not match WAL end and logged data: {row}")
                         lab.evidence.status(case, commit_start=commit[0], commit_end=commit[1],
                                             replay_end=end, timeline=timeline)
                         return
@@ -240,7 +256,7 @@ def prove_recovery(programs, lab, root, base, archive, port, case, attempt, comm
     raise RuntimeError(f"BLOCKED: {case} recovery pause at the inclusive target was unobserved")
 
 
-def main():
+def main(application=False):
     evidence = Evidence(os.environ["TXA2_RUN_DIR"])
     programs = Programs(evidence)
     port = int(os.environ["PRIMARY_PORT"]) + 30
@@ -255,8 +271,14 @@ def main():
             query(admin, "CREATE DATABASE txanchor_boundary")
         with connect(port, "txanchor_boundary") as admin:
             query(admin, "CREATE EXTENSION pg_txanchor")
+            if application:
+                query(admin, """
+                    CREATE TABLE application_boundary(request_id text PRIMARY KEY, op text, payload text)
+                """)
             login = value(admin, "SELECT current_user")
         lab = Lab(evidence, data, port, "txanchor_boundary")
+        with lab.connect() as control:
+            settle_catalogs(control)
         programs.run("basebackup.log", "pg_basebackup", "-h", "127.0.0.1", "-p", port,
                      "-U", login, "-D", base, "-X", "stream", "-c", "fast")
         geometry = Geometry(lab)
@@ -266,18 +288,21 @@ def main():
             first = lsn(value(observer, INSERT_SQL))
             minimum = geometry.usable(emit_padding(writer, 0)) - geometry.usable(first)
             require(minimum > 0 and minimum % geometry.ALIGNMENT == 0, "invalid padding calibration")
-            calibration = sample(lab, writer, observer, geometry, counter)
+            calibration = sample(lab, writer, observer, geometry, counter, application)
             page = aligned_commit(lab, writer, observer, geometry, counter, minimum,
-                                  calibration, "T12a")
+                                  calibration, "T12a", application)
             segment = aligned_commit(lab, writer, observer, geometry, counter, minimum,
-                                     calibration, "T12b")
+                                     calibration, "T12b", application)
             last_segment = value(observer, "SELECT pg_walfile_name(%s)", segment[1][1])
             value(observer, "SELECT pg_switch_wal()")
         copy_wal(data, archive, lab.timeline, last_segment)
     for port_offset, case, target in ((1, "T12a", page), (2, "T12b", segment)):
-        prove_recovery(programs, lab, root, base, archive, port + port_offset, case, *target)
+        label = f"{case}-application" if application else case
+        prove_recovery(programs, lab, root, base, archive, port + port_offset, label, *target,
+                       application=application)
     print(f"T12a and T12b validated using retained clusters in {root}")
 
 
 if __name__ == "__main__":
     main()
+    main(application=True)

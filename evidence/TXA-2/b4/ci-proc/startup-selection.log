@@ -1,0 +1,10 @@
+test_disappearing_startup_does_not_count_as_verified (__main__.StartupSelectionTests.test_disappearing_startup_does_not_count_as_verified) ... ok
+test_executable_identity_is_required (__main__.StartupSelectionTests.test_executable_identity_is_required) ... ok
+test_selects_unique_verified_startup_despite_disappearing_children (__main__.StartupSelectionTests.test_selects_unique_verified_startup_despite_disappearing_children) ... ok
+test_two_matching_startups_remain_ambiguous (__main__.StartupSelectionTests.test_two_matching_startups_remain_ambiguous) ... ok
+test_unrelated_io_failure_remains_fatal (__main__.StartupSelectionTests.test_unrelated_io_failure_remains_fatal) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.015s
+
+OK

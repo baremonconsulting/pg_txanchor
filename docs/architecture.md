@@ -20,10 +20,10 @@ Account for every surviving effect of the requested operation, including trigger
 
 | Proposed interface | Purpose |
 |---|---|
-| `pg_txanchor.arm(request_id)` | Set up backend-local state for one supported top-level transaction. |
-| `pg_txanchor.take_commit_token(request_id)` | Take a matching anchor once, or return an explicit unavailable result. |
-| `pg_txanchor.validate(token)` | Return coverage evidence or a typed reason from the pure history and replay check. |
-| `pg_txanchor.history()` and `pg_txanchor.capabilities()` | Provide bounded diagnostic and capability information. |
+| `txanchor.arm(request_id)` | Set up backend-local state for one supported top-level transaction. |
+| `txanchor.take_commit_token(request_id)` | Take a matching anchor once, or return an explicit unavailable result. |
+| `txanchor.validate(token)` | Return coverage evidence or a typed reason from the pure history and replay check. |
+| `txanchor.history()` and `txanchor.capabilities()` | Provide bounded diagnostic and capability information. |
 
 The reference client opens and authenticates its own connections to operator-provisioned direct node endpoints. Check the selected node identity against the provisioned endpoint. Refuse a known pool route or an endpoint without a valid direct declaration. Keep the physical connection bound on the write side through token retrieval and on the read side through result release. A stable backend is possible in both direct connections and session pooling. Use it as continuity evidence within the declared direct path. [PgBouncer pooling modes](https://www.pgbouncer.org/features.html) · [Consistency contract](consistency-contract.md)
 
@@ -31,4 +31,4 @@ For a read that needs to wait, use autocommit for the preliminary checks and the
 
 ## Database privileges
 
-Start with a non-trusted, non-relocatable extension in schema `pg_txanchor`. Revoke PUBLIC execution on restricted functions. Grant the supported client interface to a designated NOLOGIN role and full diagnostics to a separate administrator role. Keep authority settings privileged, use qualified references and keep the application role independent of `pg_read_all_stats`. If a function needs SECURITY DEFINER, record why, set `search_path` to trusted schemas and keep privileges narrow. Keep sensitive payloads out of tokens and diagnostics. [Technical acceptance cases](validation.md#technical-test-matrix)
+Start with the non-trusted, non-relocatable `pg_txanchor` extension in schema `txanchor`. Revoke PUBLIC execution on restricted functions. Grant the supported client interface to a designated NOLOGIN role and full diagnostics to a separate administrator role. PostgreSQL reserves the `pg_` prefix for schema and role names, so provision the designated roles under another prefix. Keep authority settings privileged, use qualified references and keep the application role independent of `pg_read_all_stats`. If a function needs SECURITY DEFINER, record why, set `search_path` to trusted schemas and keep privileges narrow. Keep sensitive payloads out of tokens and diagnostics. [Technical acceptance cases](validation.md#technical-test-matrix)

@@ -4,21 +4,20 @@ TXAnchor explores failover-aware read-your-writes validation for PostgreSQL phys
 
 ## Validation status
 
-TXA-1 established the PostgreSQL 19 PGXS and physical replay lab. TXA-2 adds a probe for exact commit capture of one controlled WAL-logged INSERT per armed transaction. [Lab guide](lab/README.md) · [TXA-2 evidence](evidence/TXA-2/result.md)
+TXA-1 established the PostgreSQL 19 PGXS and physical replay lab. TXA-2 proves exact commit capture for the receipt-only cohort, with one controlled INSERT into the extension's receipt table per armed transaction. Application DML remains outside the demonstrated capture scope. [TXA-2 evidence](evidence/TXA-2/result.md)
+
+TXA-3 proves lineage and authority rules at the model level. Exclusion of clones and snapshot-restored nodes relies on the operator's endpoint designation. [TXA-3 evidence](evidence/TXA-3/result.md) · [Lineage lab guide](lab/TXA-3.md)
 
 ## Build and test
 
 ```bash
-./lab/build_pg19.sh
-PG_CONFIG="$HOME/.local/pg_txanchor/pg/REL_19_0/bin/pg_config" \
-  LAB_ROOT="$HOME/.local/pg_txanchor/lab" \
-  ./lab/start_lab.sh
-PG_CONFIG="$HOME/.local/pg_txanchor/pg/REL_19_0/bin/pg_config" \
-  LAB_ROOT="$HOME/.local/pg_txanchor/lab" \
-  ./lab/verify_replay.sh
-PG_CONFIG="$HOME/.local/pg_txanchor/pg/REL_19_0/bin/pg_config" \
-  LAB_ROOT="$HOME/.local/pg_txanchor/lab" \
-  ./lab/stop_lab.sh
+export TXA_BUILD_ROOT="$(mktemp -d /var/tmp/pg_txanchor-build.XXXXXX)"
+LAB_ROOT="$TXA_BUILD_ROOT" ./lab/build_pg19.sh
+export PG_CONFIG="$TXA_BUILD_ROOT/pg/REL_19_0/bin/pg_config"
+export LAB_ROOT="$(mktemp -d /var/tmp/pg_txanchor-lab.XXXXXX)"
+./lab/start_lab.sh
+./lab/verify_replay.sh
+./lab/stop_lab.sh
 ```
 
 See [the lab guide](lab/README.md) and [TXA-1 evidence](evidence/TXA-1/result.md).

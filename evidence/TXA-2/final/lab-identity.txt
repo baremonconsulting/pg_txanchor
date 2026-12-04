@@ -1,0 +1,8 @@
+2026-12-04T09:35:20Z
+postgres (PostgreSQL) 19.0
+ '--prefix=/home/azureuser/pg_txanchor-txa1/.lab-build/pg/REL_19_0' '--enable-debug' '--enable-cassert' '--enable-tap-tests' '--with-openssl'
+pg_config=/home/azureuser/txa2-codex.5C7RfC/final/pg19/bin/pg_config
+primary_port=55621
+standby_port=55622
+7715380101009979961|f
+7715380101009979961|t

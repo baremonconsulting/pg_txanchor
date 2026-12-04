@@ -1,0 +1,84 @@
+import collections
+import json
+import pathlib
+import sys
+
+assert __debug__
+root = pathlib.Path(sys.argv[1])
+
+
+def rows(name):
+    with (root / f"{name}.jsonl").open() as stream:
+        return [json.loads(line) for line in stream]
+
+
+def lsn(text):
+    high, low = text.split("/")
+    return int(high, 16) * 2**32 + int(low, 16)
+
+
+def key(row):
+    return row["case"], row["request"]
+
+
+attempts = rows("attempts")
+oracle = {key(row): row for row in rows("oracle")}
+writers = {(row["system"], row["database_oid"], row["timeline"]): row for row in rows("writer")}
+assert len({key(row) for row in attempts}) == len(attempts)
+assert len(oracle) == len(rows("oracle"))
+restarts = {row["stage"]: row for row in rows("restart")}
+accepted = set()
+exact_ends = set()
+bulk_pids = collections.Counter()
+excluded = collections.Counter()
+special = 0
+
+for a in attempts:
+    assert a["second"] == "UNAVAILABLE:NO_TOKEN", a
+    row = oracle.get(key(a))
+    if row is not None:
+        assert row["token"] == a["token"] and row["expected"] == a["want"], a
+    else:
+        special += 1
+        assert a["case"] == "T06-restart-async", a
+        start = restarts["before"]
+        assert start["async_request"] == a["request"] and int(start["async_xid"]) == a["top"]
+        assert start["async_outcome"] == a["token"] == a["want"]
+    if a["want"] != "EXACT":
+        excluded[a["case"]] += 1
+        assert a["token"] == a["want"] and not a["token"].startswith("TXA1:"), a
+        continue
+    kind, version, exact, system, database, tli, full, end, request = a["token"].split(":")
+    identity = (int(system), int(database), int(tli))
+    assert (kind, version, exact) == ("TXA1", "v1", "exact")
+    assert identity == (row["system"], row["database_oid"], row["timeline"]) and identity in writers
+    assert writers[identity]["fsync"] == "on"
+    assert (int(full), request) == (a["top"], a["request"])
+    assert row["observed_receipt"] == [a["operation"], a["top"]]
+    record = row["commit"]
+    assert record[3:5] == ["Transaction", "COMMIT"]
+    assert record[2] == a["top"] % 2**32 and row["top"] == a["top"]
+    assert lsn(row["scan_start"]) <= lsn(record[0]) < lsn(end) == lsn(record[1])
+    assert lsn(end) <= lsn(a["flush"]) == lsn(row["flush_before_take"]) <= lsn(row["scan_end"])
+    record_id = (int(system), int(tli), lsn(end))
+    assert record_id not in exact_ends
+    exact_ends.add(record_id)
+    accepted.add(a["token"])
+    if a["case"] == "G1-C1":
+        bulk_pids[a["pid"]] += 1
+
+assert special == 1
+assert len(accepted) == len(exact_ends)
+assert len(bulk_pids) >= 32 and sum(bulk_pids.values()) >= 10000
+assert len(attempts) == len(accepted) + sum(excluded.values())
+observed_boundaries = rows("boundary-replay")
+assert {row["case"] for row in observed_boundaries} == {"T12a", "T12b"}
+for row in observed_boundaries:
+    token = row["token"]
+    assert token in accepted and int(row["receipt_xid"]) == row["xid"]
+    assert lsn(token.split(":")[7]) == lsn(row["expected_end"]) == lsn(row["replayed_end"])
+print(json.dumps(dict(records=len(oracle), accepted=len(accepted),
+                      excluded=sum(excluded.values()), excluded_by_case=excluded,
+                      accepted_bulk=sum(bulk_pids.values()), bulk_backends=len(bulk_pids),
+                      commits_per_backend=sorted(set(bulk_pids.values())),
+                      false_exact=0, crash_oracles=special), indent=2, sort_keys=True))

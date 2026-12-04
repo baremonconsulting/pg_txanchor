@@ -1,0 +1,13 @@
+Traceback (most recent call last):
+  File "/home/azureuser/txa2-codex.5C7RfC/dev/lab/capture_boundaries.py", line 264, in <module>
+    main()
+  File "/home/azureuser/txa2-codex.5C7RfC/dev/lab/capture_boundaries.py", line 251, in main
+    page = aligned_commit(lab, writer, observer, geometry, counter, minimum,
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/azureuser/txa2-codex.5C7RfC/dev/lab/capture_boundaries.py", line 142, in aligned_commit
+    pad_to(writer, observer, geometry, target, minimum)
+  File "/home/azureuser/txa2-codex.5C7RfC/dev/lab/capture_boundaries.py", line 106, in pad_to
+    require(observed == here + chunk, f"WAL padding mismatch: {here=} {chunk=} {observed=}")
+  File "/home/azureuser/txa2-codex.5C7RfC/dev/lab/capture_oracle.py", line 26, in require
+    raise RuntimeError(detail)
+RuntimeError: WAL padding mismatch: here=50295864 chunk=4168 observed=50300040

@@ -1,0 +1,4 @@
+Provisional git diff --cached --check reported trailing whitespace in the raw
+compiler start log and an extra blank line at EOF in the raw initdb log.
+Both logs were gzip-compressed without rewriting them. Their decompressed
+bytes were compared to the checksummed Azure originals with cmp.

@@ -1,0 +1,9 @@
+test_existing_unidentified_lab_is_refused_before_sql (test_txa1_contract.Txa1RepositoryContractTests.test_existing_unidentified_lab_is_refused_before_sql) ... ok
+test_pg19_lab_and_pgxs_probe_contract (test_txa1_contract.Txa1RepositoryContractTests.test_pg19_lab_and_pgxs_probe_contract) ... ok
+test_shell_scripts_are_syntactically_valid (test_txa1_contract.Txa1RepositoryContractTests.test_shell_scripts_are_syntactically_valid) ... ok
+test_exact_capture_surface_and_evidence_exist (test_txa2_contract.Txa2RepositoryContractTests.test_exact_capture_surface_and_evidence_exist) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.016s
+
+OK

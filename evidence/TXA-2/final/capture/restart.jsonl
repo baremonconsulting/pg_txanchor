@@ -1,0 +1,2 @@
+{"async_expected": "UNAVAILABLE:DURABILITY_UNPROVED", "async_flush": "0/01BDB9D0", "async_outcome": "UNAVAILABLE:DURABILITY_UNPROVED", "async_request": "txa2-20261204T093520Z.54cGUq-async-before-stop", "async_xid": "666", "end_of_insert": "0/01BDBB88", "postmaster_start": "2026-12-04 09:35:47.834122+00:00", "stage": "before"}
+{"async_request": "txa2-20261204T093520Z.54cGUq-async-before-stop", "async_xid": null, "durable_request": "txa2-20261204T093520Z.54cGUq-durable-before-stop", "durable_xid": "665", "postmaster_start": "2026-12-04 09:35:48.154621+00:00", "stage": "after"}

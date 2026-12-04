@@ -1,10 +1,17 @@
 MODULE_big = pg_txanchor
 OBJS = src/pg_txanchor.o
 EXTENSION = pg_txanchor
-DATA = sql/pg_txanchor--0.1.0.sql
-REGRESS = pg_txanchor
-REGRESS_OPTS = --inputdir=test
+DATA = sql/pg_txanchor--0.1.0.sql \
+	sql/pg_txanchor--0.2.0.sql \
+	sql/pg_txanchor--0.1.0--0.2.0.sql
+REGRESS =
+REGRESS_OPTS = --inputdir=test --schedule=test/serial_schedule
 
 PG_CONFIG ?= pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
+
+# Use an explicit schedule because both tests create and drop pg_txanchor.
+# Invoke the PGXS runner with the schedule as its only list of tests.
+installcheck: submake
+	$(pg_regress_installcheck) $(REGRESS_OPTS)

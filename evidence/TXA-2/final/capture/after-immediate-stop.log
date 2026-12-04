@@ -1,0 +1,17 @@
+2026-12-04 09:35:48.150 UTC [146458] LOG:  starting PostgreSQL 19.0 on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit
+2026-12-04 09:35:48.150 UTC [146458] LOG:  listening on IPv4 address "127.0.0.1", port 55642
+2026-12-04 09:35:48.159 UTC [146463] LOG:  database system was interrupted; last known up at 2026-12-04 09:35:47 UTC
+2026-12-04 09:35:48.576 UTC [146463] LOG:  database system was not properly shut down; automatic recovery in progress
+2026-12-04 09:35:48.581 UTC [146463] LOG:  redo starts at 0/0176ED08
+2026-12-04 09:35:48.610 UTC [146463] LOG:  invalid record length at 0/01BDB9D0: expected at least 24, got 0
+2026-12-04 09:35:48.610 UTC [146463] LOG:  redo done at 0/01BDB9A8 system usage: CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.02 s
+2026-12-04 09:35:48.617 UTC [146461] LOG:  checkpoint starting: end-of-recovery fast wait
+2026-12-04 09:35:49.226 UTC [146461] LOG:  checkpoint complete: end-of-recovery fast wait: wrote 965 buffers (5.9%), wrote 3 SLRU buffers; 0 WAL file(s) added, 0 removed, 0 recycled; write=0.523 s, sync=0.073 s, total=0.613 s; sync files=307, longest=0.050 s, average=0.001 s; distance=4531 kB, estimate=4531 kB; lsn=0/01BDB9D0, redo lsn=0/01BDB9D0
+2026-12-04 09:35:49.245 UTC [146458] LOG:  database system is ready to accept connections
+2026-12-04 09:35:49.413 UTC [146458] LOG:  received fast shutdown request
+2026-12-04 09:35:49.547 UTC [146458] LOG:  aborting any active transactions
+2026-12-04 09:35:49.549 UTC [146458] LOG:  background worker "logical replication launcher" (PID 146466) exited with exit code 1
+2026-12-04 09:35:49.549 UTC [146461] LOG:  shutting down
+2026-12-04 09:35:49.553 UTC [146461] LOG:  checkpoint starting: shutdown fast
+2026-12-04 09:35:49.691 UTC [146461] LOG:  checkpoint complete: shutdown fast: wrote 9 buffers (0.1%), wrote 0 SLRU buffers; 0 WAL file(s) added, 0 removed, 0 recycled; write=0.045 s, sync=0.005 s, total=0.142 s; sync files=8, longest=0.005 s, average=0.001 s; distance=33 kB, estimate=4081 kB; lsn=0/01BE4078, redo lsn=0/01BE4078
+2026-12-04 09:35:49.709 UTC [146458] LOG:  database system is shut down

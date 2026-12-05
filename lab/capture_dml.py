@@ -17,6 +17,7 @@ from capture_oracle import (
     EXACT, FLUSH_SQL, INSERT_SQL, LOW_XID, NO_TOKEN, Evidence, connect, lsn, main_lab,
     need_oracle, query, require, settle_catalogs, value, xid,
 )
+from lineage import parse_exact_token
 
 
 @dataclass(frozen=True)
@@ -500,7 +501,8 @@ def verify_wal_cost(lab, writer, observer):
         end = value(observer, FLUSH_SQL)
         token = value(writer, "SELECT txanchor.take_commit_token(%s)", request) if armed else None
         if armed:
-            require(token.startswith("TXA1:v1:exact:") and token.split(":")[6] == str(full_xid),
+            anchor = parse_exact_token(token)
+            require(anchor.xid == full_xid and anchor.request == request,
                     f"armed WAL control did not return its exact anchor: {token}")
             require(value(writer, "SELECT txanchor.take_commit_token(%s)", request) == NO_TOKEN,
                     "armed WAL control leaked a second token")

@@ -7,7 +7,7 @@ from dataclasses import replace
 
 from capture_boundaries import configure
 from capture_oracle import Lab, lsn_text, need_oracle, query, require, settle_catalogs, value
-from lineage import COVERED, coverage, history_bytes, release
+from lineage import COVERED, ancestry_digest, coverage, history_bytes, release
 from lineage_lab import add_anchors, advance, observational_read, recovery_options
 
 
@@ -62,14 +62,14 @@ def rejoin_control(fixture, stale, writer, authority, common):
         # Keep the startup log and observe the same storage offline on its
         # original timeline if PostgreSQL rejects the rejoin at startup.
         configure(isolated.data, **recovery_options(),
-                  recovery_target_timeline=str(common[-1].origin.tli))
+                  recovery_target_timeline=str(common[-1].timeline))
         isolated = replace(isolated, name="rejoin-offline")
         fixture.start(isolated)
-    sample = fixture.await_replay(isolated, common[-1].end + 1, common[-1].origin.tli)
+    sample = fixture.await_replay(isolated, common[-1].end + 1, common[-1].timeline)
     need_oracle(sample.completed.end > common[-1].end, "T23 lost its divergent replay witness")
     before, _, _ = observational_read(fixture, "T23", isolated, authority, common,
                                        "UNSUPPORTED", unsupported=True)
-    need_oracle(before.completed.tli == common[-1].origin.tli and before.completed.end > common[-1].end,
+    need_oracle(before.completed.tli == common[-1].timeline and before.completed.end > common[-1].end,
                 "T23 read did not see the divergent replay position")
     observational_read(fixture, "T23-undesignated", isolated, authority, common, "AUTHORITY_UNKNOWN")
     designated = replace(authority, endpoints=authority.endpoints | {isolated.port})
@@ -100,10 +100,11 @@ def reused_timeline(fixture, replica, old_authority, clone_authority, anchors):
 
 
 def reused_anchor(fixture, reader, authority, foreign):
-    timeline = foreign.origin.tli
+    timeline = foreign.timeline
     approved = authority.history.branch(timeline)
     need_oracle(timeline == authority.history.tli == 2 and approved is not None and
-                approved[2] != foreign.origin.forks, "T17b-anchor did not reuse a conflicting timeline")
+                ancestry_digest(approved[2]) != foreign.ancestry,
+                "T17b-anchor token has no conflicting ancestry on the reused timeline")
     need_oracle(approved[0] <= foreign.start < foreign.end <= approved[1],
                 "T17b-anchor record interval is outside the authoritative branch")
     fixture.await_replay(reader, foreign.end, timeline)
@@ -117,7 +118,7 @@ def reused_anchor(fixture, reader, authority, foreign):
     require(comparison["numeric"] and comparison["strict_tli"] and
             comparison["token_fields_only"] == "SATISFIED", "T17b-anchor baselines did not accept")
     fixture.evidence.save("history-conflict", dict(case="T17b-anchor", authority=approved[2],
-                          clone=foreign.origin.forks, request=foreign.request))
+                          clone_digest=foreign.ancestry, request=foreign.request))
 
 
 def limitation_witnesses(fixture, label, authority, before, after, anchors, rows):

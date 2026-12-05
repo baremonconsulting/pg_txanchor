@@ -34,11 +34,13 @@
 #include "utils/timestamp.h"
 
 #include "txa_dml.h"
+#include "txa_history.h"
 
 PG_MODULE_MAGIC;
 
 #define TXA_ID_MAX 64
 #define TXA_PAYLOAD_MAX 4096
+#define TXA_TOKEN_V2_MAX 232
 
 typedef enum TxaCall
 {
@@ -58,7 +60,8 @@ typedef enum TxaReason
     TXA_REASON_TWO_PHASE,
     TXA_REASON_ABORTED,
     TXA_REASON_DURABILITY,
-    TXA_REASON_COMMIT_LINKAGE
+    TXA_REASON_COMMIT_LINKAGE,
+    TXA_REASON_HISTORY
 } TxaReason;
 
 typedef struct TxaRequest
@@ -75,6 +78,7 @@ typedef struct TxaCapture
     bool prearm_effect_seen;
     bool armed;
     bool application_dml;
+    bool token_v2;
     bool writing;
     bool receipt_written;
     bool dml_ran;
@@ -92,18 +96,24 @@ typedef struct TxaCapture
     XLogRecPtr prior_commit_end;
     FullTransactionId full_xid;
     TimeLineID timeline;
+    XLogRecPtr branch_start;
+    char ancestry[TXA_ANCESTRY_HEX_LEN + 1];
 } TxaCapture;
 
 typedef struct TxaResult
 {
     bool pending;
+    bool token_v2;
     TxaRequest request;
     TxaReason reason;
     uint64 system_identifier;
     Oid database_oid;
     FullTransactionId full_xid;
     TimeLineID timeline;
+    XLogRecPtr commit_start;
     XLogRecPtr commit_end;
+    TimestampTz commit_time;
+    char ancestry[TXA_ANCESTRY_HEX_LEN + 1];
 } TxaResult;
 
 /* A result lives only until the next standalone API call on this backend. */
@@ -126,6 +136,7 @@ void _PG_init(void);
 PG_FUNCTION_INFO_V1(pg_txanchor_probe_version);
 PG_FUNCTION_INFO_V1(pg_txanchor_arm);
 PG_FUNCTION_INFO_V1(pg_txanchor_arm_dml);
+PG_FUNCTION_INFO_V1(pg_txanchor_arm_v2);
 PG_FUNCTION_INFO_V1(pg_txanchor_capture_write);
 PG_FUNCTION_INFO_V1(pg_txanchor_take_commit_token);
 
@@ -148,6 +159,8 @@ txa_reason_name(TxaReason reason)
             return "DURABILITY_UNPROVED";
         case TXA_REASON_COMMIT_LINKAGE:
             return "COMMIT_LINKAGE_UNPROVED";
+        case TXA_REASON_HISTORY:
+            return "HISTORY_UNKNOWN";
         case TXA_REASON_NONE:
             break;
     }
@@ -700,6 +713,7 @@ txa_process_utility(PlannedStmt *stmt, const char *query_string,
 static void
 txa_precommit(void)
 {
+    TimeLineID timeline;
     if (!capture.armed || capture.reason != TXA_REASON_NONE)
         return;
     if (XLogRecPtrIsInvalid(capture.write_end))
@@ -726,7 +740,13 @@ txa_precommit(void)
     }
 
     capture.prior_commit_end = XactLastCommitEnd;
-    capture.timeline = GetWALInsertionTimeLine();
+    timeline = GetWALInsertionTimeLine();
+    if (capture.token_v2 && timeline != capture.timeline)
+    {
+        txa_invalidate(TXA_REASON_HISTORY);
+        return;
+    }
+    capture.timeline = timeline;
     capture.precommit_valid = true;
 }
 
@@ -756,6 +776,27 @@ txa_commit_result(void)
     {
         result.reason = TXA_REASON_DURABILITY;
         return;
+    }
+    if (capture.token_v2)
+    {
+        /*
+         * The pinned server has inserted the top-level COMMIT, saved its
+         * end and cleared XactLastRecEnd before invoking this callback.
+         * The WAL-bearing commit initialized its stop timestamp already.
+         */
+        XLogRecPtr start = ProcLastRecPtr;
+        TimestampTz time = GetCurrentTransactionStopTimestamp();
+
+        if (start < capture.write_end || start < capture.branch_start ||
+            start >= XactLastCommitEnd || !IS_VALID_TIMESTAMP(time))
+        {
+            result.reason = TXA_REASON_COMMIT_LINKAGE;
+            return;
+        }
+        result.token_v2 = true;
+        result.commit_start = start;
+        result.commit_time = time;
+        memcpy(result.ancestry, capture.ancestry, sizeof(result.ancestry));
     }
     result.system_identifier = GetSystemIdentifier();
     result.database_oid = MyDatabaseId;
@@ -829,11 +870,11 @@ _PG_init(void)
 Datum
 pg_txanchor_probe_version(PG_FUNCTION_ARGS)
 {
-    PG_RETURN_TEXT_P(cstring_to_text("pg_txanchor/0.3.0 pg19-exact-capture-probe"));
+    PG_RETURN_TEXT_P(cstring_to_text("pg_txanchor/0.4.0 pg19-exact-capture-probe"));
 }
 
 static Datum
-txa_arm(FunctionCallInfo fcinfo, bool application_dml)
+txa_arm(FunctionCallInfo fcinfo, bool application_dml, bool token_v2)
 {
     char *id = txa_request_id(PG_GETARG_DATUM(0));
 
@@ -860,10 +901,17 @@ txa_arm(FunctionCallInfo fcinfo, bool application_dml)
     capture.request.extension_oid = get_extension_oid("pg_txanchor", false);
     if (application_dml && XLogRecPtrIsValid(XactLastRecEnd))
         PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS"));
+    if (token_v2)
+    {
+        capture.timeline = GetWALInsertionTimeLine();
+        if (!txa_history_digest(capture.timeline, capture.ancestry, &capture.branch_start))
+            PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:HISTORY_UNKNOWN"));
+    }
     capture.request.user_oid = GetOuterUserId();
     strlcpy(capture.request.id, id, sizeof(capture.request.id));
     capture.observed_end = XactLastRecEnd;
     capture.application_dml = application_dml;
+    capture.token_v2 = token_v2;
     capture.armed = true;
     PG_RETURN_TEXT_P(cstring_to_text("ARMED"));
 }
@@ -871,13 +919,19 @@ txa_arm(FunctionCallInfo fcinfo, bool application_dml)
 Datum
 pg_txanchor_arm(PG_FUNCTION_ARGS)
 {
-    return txa_arm(fcinfo, false);
+    return txa_arm(fcinfo, false, false);
 }
 
 Datum
 pg_txanchor_arm_dml(PG_FUNCTION_ARGS)
 {
-    return txa_arm(fcinfo, true);
+    return txa_arm(fcinfo, true, false);
+}
+
+Datum
+pg_txanchor_arm_v2(PG_FUNCTION_ARGS)
+{
+    return txa_arm(fcinfo, true, true);
 }
 
 Datum
@@ -987,6 +1041,22 @@ pg_txanchor_take_commit_token(PG_FUNCTION_ARGS)
         PG_RETURN_TEXT_P(cstring_to_text("UNAVAILABLE:REQUEST_MISMATCH"));
     if (taken.reason != TXA_REASON_NONE)
         token = psprintf("UNAVAILABLE:%s", txa_reason_name(taken.reason));
+    else if (taken.token_v2)
+    {
+        char encoded[TXA_TOKEN_V2_MAX + 1];
+        int size;
+
+        size = snprintf(encoded, sizeof(encoded),
+                        "TXA1:v2:exact:" UINT64_FORMAT ":%u:%u:" UINT64_FORMAT
+                        ":%X/%X:%X/%X:" INT64_FORMAT ":%s:%s",
+                        taken.system_identifier, taken.database_oid, taken.timeline,
+                        U64FromFullTransactionId(taken.full_xid),
+                        LSN_FORMAT_ARGS(taken.commit_start), LSN_FORMAT_ARGS(taken.commit_end),
+                        taken.commit_time, taken.ancestry, taken.request.id);
+        if (size < 0 || size >= sizeof(encoded))
+            PG_RETURN_TEXT_P(cstring_to_text("UNAVAILABLE:COMMIT_LINKAGE_UNPROVED"));
+        PG_RETURN_TEXT_P(cstring_to_text_with_len(encoded, size));
+    }
     else
         token = psprintf("TXA1:v1:exact:" UINT64_FORMAT ":%u:%u:" UINT64_FORMAT
                          ":%X/%X:%s",

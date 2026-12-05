@@ -1,5 +1,51 @@
 # TXA-2 exact commit capture · Human Review
 
+## B5 token v2 candidate
+
+**The Azure matrix verified 20,102 v2 tokens against PostgreSQL 19.0 WAL
+and writer history.** This includes 10,016 application commits and 10,016
+receipt commits across 32 concurrent direct sessions in each cohort. Every
+exact anchor matched the independently decoded COMMIT start and end, the
+microsecond commit time and the writer ancestry digest. The bulk application
+test matched the same 30,048 DML operations to heap WAL and verified all
+20,032 surviving rows on the streaming standby. [Verification summary](b5/verification.json) · [Capture attempts](b5/attempts.jsonl.gz) · [Independent WAL and history records](b5/oracle.jsonl.gz)
+
+The 0.4.0 upgrade enables `TXA1:v2:exact` with a 232-byte limit. The
+model rejects v1 inputs with `INVALID_TOKEN`. At arm, the probe prepares
+the digest from at most 64 KiB of timeline history. PostgreSQL records
+`ProcLastRecPtr`, `XactLastCommitEnd` and the commit timestamp before the
+commit callback reads them. The callback copies these values and the saved
+digest. [Wire format](../../lab/README.md#exact-token-v2) · [Pinned WAL insertion source](https://github.com/postgres/postgres/blob/5c839a2a08b9b87a349be97371fac6c5a2873b10/src/backend/access/transam/xlog.c#L1115-L1117) · [Pinned commit ordering](https://github.com/postgres/postgres/blob/5c839a2a08b9b87a349be97371fac6c5a2873b10/src/backend/access/transam/xact.c#L2420-L2464)
+
+The focused Azure promotion proof matched 113 anchors on timeline 1,
+three on timeline 2 and three on timeline 3. T17b-anchor presented a v2
+token from a different branch with the same timeline number to a caught-up,
+eligible standby. The token digest produced `HISTORY_UNKNOWN` and the
+protected snapshot contained no matching receipt. Nine invalid writer
+history inputs returned `UNSUPPORTED:HISTORY_UNKNOWN` at arm and
+`UNAVAILABLE:NO_TOKEN` at take. A positive with the restored history
+matched the independent WAL and digest again. [Promotion oracle](b5/promotion-oracle.jsonl.gz) · [T17b-anchor observation](b5/t17b-anchor.jsonl) · [Conflicting digest](b5/history-conflict.jsonl) · [History controls](b5/history-preflight.log)
+
+All three PGXS regressions, 13 repository tests, ShellCheck, physical replay,
+the paused boundary cases and the durability controls passed. The paired
+armed and unarmed trials each produced five WAL records and 539 bytes.
+The full TXA-3 debugger matrix runs in GitHub Actions for the PR.
+[Case results](b5/cases.jsonl) · [Tested source manifest](b5/source.sha256)
+
+To reproduce the focused promotion and malformed writer history controls,
+install the extension against the pinned build from the lab guide. Set
+`PG_CONFIG` to that installation and choose an unused block of 24 loopback
+ports outside the ephemeral range.
+
+```bash
+proof=$(mktemp -d /var/tmp/pg_txanchor/txa-2-v2-promotion.XXXXXX)
+PYTHONPATH="$PWD/lab" python3 -B evidence/TXA-2/b5/history-preflight.py "$proof" 21420
+```
+
+**Amendments (2026-12-05).** Added the v2 matrix and the focused promotion
+and history results. The Azure lab retains the raw WAL, logs and earlier
+failed attempts under the recorded run directories.
+
 ## B4 application DML result
 
 **G1-C1 passed for the D5 application DML cohort on PostgreSQL 19.0 with

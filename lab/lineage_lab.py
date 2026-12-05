@@ -20,8 +20,8 @@ from capture_oracle import (
     settle_catalogs, value,
 )
 from lineage import (
-    COVERED, Anchor, Authority, HistoryError, Observation, Point, baselines, coverage, eligibility,
-    history_bytes, parse_history, release, token_fields_only,
+    COVERED, Authority, HistoryError, Observation, Point, baselines, coverage, coverage_token,
+    eligibility, history_bytes, parse_exact_token, parse_history, release, token_fields_only,
 )
 
 
@@ -146,7 +146,7 @@ class Fixture:
         node = self.copy_node(base, name, **recovery_options(archive),
                               recovery_target_xid=str(anchor.xid & LOW_XID),
                               recovery_target_inclusive="on", recovery_target_action="promote",
-                              recovery_target_timeline=str(anchor.origin.tli))
+                              recovery_target_timeline=str(anchor.timeline))
         (node.data / "recovery.signal").touch()
         self.evidence.save("nodes", dict(role="targeted promotion", target=name, port=node.port,
                           archive=str(archive), target_xid=anchor.xid & LOW_XID,
@@ -256,11 +256,8 @@ def observe(node, connection, history_dir=None, unsupported=False):
 
 
 def decode(lab, observer, attempts, start, end):
-    rows = lab.verify(observer, attempts, start, end)
-    matches = {r[2]: r for r in rows if r[3:5] == ("Transaction", "COMMIT")}
-    origin = read_history(lab.data_dir / "pg_wal", lab.timeline)
-    return [Anchor(lab.system, lab.db_oid, origin, lsn(matches[a.top & LOW_XID][0]),
-                   lsn(matches[a.top & LOW_XID][1]), a.request, a.top, a.token) for a in attempts]
+    lab.verify(observer, attempts, start, end)
+    return [parse_exact_token(attempt.token) for attempt in attempts]
 
 
 def add_anchors(lab, seed, label, count):
@@ -290,7 +287,8 @@ def observational_read(fixture, label, node, authority, anchors, expected, *, ga
     """Measure protected rows and the release decision in the controlled lab."""
     with node.connection() as conn:
         before = observe(node, conn, history_dir, unsupported)
-        initial = [coverage(authority, before, anchor) for anchor in anchors]
+        initial = [coverage(authority, before, anchor) if anchor.watermark else
+                   coverage_token(authority, before, anchor.token) for anchor in anchors]
         if gate:
             gate()
         query(conn, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -328,7 +326,7 @@ def observational_read(fixture, label, node, authority, anchors, expected, *, ga
         if compare_v1:
             comparison["token_fields_only"] = token_fields_only(authority, before, after, anchor)
         item = dict(request=anchor.request, actual=actual, expected=want,
-                    origin=anchor.origin.tli, xid=anchor.xid, start=anchor.start,
+                    origin=anchor.timeline, xid=anchor.xid, start=anchor.start,
                     end=anchor.end, receipt=receipt, baseline=comparison)
         outcomes.append(item)
         if actual != want or (actual == "SATISFIED" and not recorded):

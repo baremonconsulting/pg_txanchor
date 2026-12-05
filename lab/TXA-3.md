@@ -1,6 +1,6 @@
 # TXA-03 lineage and authority proof
 
-This lab checks exact-token lineage at model level on PostgreSQL 19.0. The Python model uses both replay positions from privileged `pg_stat_recovery` observations and checks the protected snapshot against TXA-2 receipts. The harness supplies the operator's endpoint designation, the anchor's originating branch history, and the COMMIT start LSN from the independent WAL oracle.
+This lab checks exact-token lineage at model level on PostgreSQL 19.0. The Python model uses both replay positions from privileged `pg_stat_recovery` observations and checks the protected snapshot against TXA-2 receipts. Exact anchors come from v2 tokens. The harness supplies the operator's endpoint designation and authority history. An independent oracle checks each token against WAL and the writer's history, including tokens minted on timelines 2 and 3. [Token format](README.md#exact-token-v2)
 
 ## Run
 
@@ -28,7 +28,7 @@ The T35 debugger stops startup after redo of the first out-of-prefix COMMIT and 
 ## Branch identity controls
 
 - T16–T16d exercise the bounded Python parser against a fixture directory. The PostgreSQL backend uses its normal history files.
-- T17b presents an untrusted target on a reused timeline number. T17b-anchor reverses the direction and presents an anchor from the conflicting branch to an eligible standby. The token-only comparison adopts the authority's ancestry and uses the encoded end LSN. The independent oracle supplies the actual origin and interval.
+- T17b presents an untrusted target on a reused timeline number. T17b-anchor reverses the direction and presents a v2 token from the conflicting branch to an eligible, caught-up standby. The validator returns `HISTORY_UNKNOWN` from the conflicting digest. The v1 baseline adopts the authority's ancestry and uses only the encoded end LSN.
 - T23 records three readings on the divergent node. The operator marks the first unsupported. The other readings measure the effect of placing the endpoint outside or inside the declared set. If PostgreSQL refuses the attempted rejoin, the same storage is observed offline on its original timeline and the startup witness is retained.
 - T17c and T34b retain the original operator-based refusals. The lab records separate limitation witnesses by admitting those endpoints and reevaluating the original observations against the actual receipts.
 

@@ -15,9 +15,9 @@
 
 **TXA-4**
 
-1. The release decision takes the pre-snapshot coverage verdict as an explicit input. A caller that skips the initial coverage check must not obtain `SATISFIED`. Today `release()` in `lab/lineage.py` evaluates coverage only on the final observation and the harness enforces the initial check.
+1. The release decision requires an explicit covering verdict from the observation before the snapshot. `release()` verifies that verdict and checks both replay positions at release. [TXA-4 evidence](../evidence/TXA-4/result.md)
 2. Specify and prove where the operator's authority declaration (authoritative history and eligible endpoints) is stored, who may change it and how a change during a read is detected (T18, T25b, T32, T36).
-3. Define the production endpoint identity check. The lab identifies an endpoint by TCP port and `data_directory`.
+3. Define the production endpoint identity check. The direct reference client authenticates a provisioned node-specific TLS identity and keeps the physical connection bound through result release.
 4. Token transport uses the format decided in D6.
 
 **TXA-6**

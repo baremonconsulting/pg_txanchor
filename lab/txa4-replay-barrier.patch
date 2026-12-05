@@ -1,0 +1,20 @@
+diff --git a/src/backend/access/transam/xlogrecovery.c b/src/backend/access/transam/xlogrecovery.c
+--- a/src/backend/access/transam/xlogrecovery.c
++++ b/src/backend/access/transam/xlogrecovery.c
+@@ -61,6 +61,7 @@
+ #include "utils/datetime.h"
+ #include "utils/fmgrprotos.h"
+ #include "utils/guc_hooks.h"
++#include "utils/injection_point.h"
+ #include "utils/pgstat_internal.h"
+ #include "utils/pg_lsn.h"
+ #include "utils/ps_status.h"
+@@ -1985,6 +1986,8 @@
+ 	/* Pop the error context stack */
+ 	error_context_stack = errcallback.previous;
+ 
++	INJECTION_POINT("txa4-before-replay-completion", NULL);
++
+ 	/*
+ 	 * Update lastReplayedEndRecPtr after this record has been successfully
+ 	 * replayed.

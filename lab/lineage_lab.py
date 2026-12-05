@@ -135,7 +135,10 @@ class Fixture:
         return node
 
     def standby(self, base, name, archive=None, upstream=None, start=True):
-        node = self.copy_node(base, name, **recovery_options(archive, upstream))
+        # A base backup taken after a targeted promotion inherits its recovery settings.
+        node = self.copy_node(base, name, **recovery_options(archive, upstream),
+                              recovery_target_xid="", recovery_target_timeline="latest",
+                              recovery_target_action="pause")
         (node.data / "standby.signal").touch()
         self.evidence.save("nodes", dict(role="standby", target=name, port=node.port,
                           archive=str(archive) if archive else None,
@@ -318,7 +321,7 @@ def observational_read(fixture, label, node, authority, anchors, expected, *, ga
         query(conn, "COMMIT")
     outcomes = []
     for anchor, pre in zip(anchors, initial, strict=True):
-        actual = release(authority, before, after, anchor) if pre == COVERED else pre
+        actual = release(authority, before, after, anchor, pre_snapshot=pre)
         want = expected(anchor) if callable(expected) else expected
         receipt = rows.get(anchor.request)
         recorded = receipt == (f"op-{anchor.request}", anchor.xid)

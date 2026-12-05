@@ -1,0 +1,20 @@
+test_text_evidence_matches_frozen_home_path_exemptions (test_evidence_paths.EvidencePathTests.test_text_evidence_matches_frozen_home_path_exemptions) ... ok
+test_existing_unidentified_lab_is_refused_before_sql (test_txa1_contract.Txa1RepositoryContractTests.test_existing_unidentified_lab_is_refused_before_sql) ... ok
+test_pg19_lab_and_pgxs_probe_contract (test_txa1_contract.Txa1RepositoryContractTests.test_pg19_lab_and_pgxs_probe_contract) ... ok
+test_shell_scripts_are_syntactically_valid (test_txa1_contract.Txa1RepositoryContractTests.test_shell_scripts_are_syntactically_valid) ... ok
+test_exact_capture_surface_and_evidence_exist (test_txa2_contract.Txa2RepositoryContractTests.test_exact_capture_surface_and_evidence_exist) ... ok
+test_conservative_watermark_outside_prefix (test_txa3_lineage.LineageProbeTests.test_conservative_watermark_outside_prefix) ... ok
+test_exact_anchor_from_another_branch_with_the_same_timeline (test_txa3_lineage.LineageProbeTests.test_exact_anchor_from_another_branch_with_the_same_timeline) ... ok
+test_exact_record_must_fit_the_entire_inherited_interval (test_txa3_lineage.LineageProbeTests.test_exact_record_must_fit_the_entire_inherited_interval) ... ok
+test_exact_token_is_bounded_and_legacy_tokens_have_a_typed_refusal (test_txa3_lineage.LineageProbeTests.test_exact_token_is_bounded_and_legacy_tokens_have_a_typed_refusal) ... ok
+test_history_rejects_missing_root_unordered_and_oversize (test_txa3_lineage.LineageProbeTests.test_history_rejects_missing_root_unordered_and_oversize) ... ok
+test_later_replay_cannot_replace_pre_snapshot_coverage (test_txa3_lineage.LineageProbeTests.test_later_replay_cannot_replace_pre_snapshot_coverage) ... ok
+test_old_standby_started_past_fork_before_completed (test_txa3_lineage.LineageProbeTests.test_old_standby_started_past_fork_before_completed) ... ok
+test_release_refuses_when_pre_snapshot_coverage_was_skipped (test_txa3_lineage.LineageProbeTests.test_release_refuses_when_pre_snapshot_coverage_was_skipped) ... ok
+test_unknown_route_and_conflicting_ancestry (test_txa3_lineage.LineageProbeTests.test_unknown_route_and_conflicting_ancestry) ... ok
+test_wal_commit_time_keeps_epoch_offset_and_microsecond_precision (test_txa3_lineage.LineageProbeTests.test_wal_commit_time_keeps_epoch_offset_and_microsecond_precision) ... ok
+
+----------------------------------------------------------------------
+Ran 15 tests in 0.043s
+
+OK

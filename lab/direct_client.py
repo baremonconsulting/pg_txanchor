@@ -1,0 +1,320 @@
+"""TXA-04 reference protocol for authenticated direct PostgreSQL sessions."""
+
+import os
+import re
+from contextlib import contextmanager, closing
+from dataclasses import dataclass
+from pathlib import Path
+
+import psycopg2
+from psycopg2.extensions import TRANSACTION_STATUS_IDLE
+
+from direct_authority import Refusal
+from lineage import (
+    COVERED, HistoryError, Observation, Point, TokenError, ancestry_digest,
+    coverage, history_bytes, parse_exact_token, parse_history, parse_lsn, release,
+)
+
+REQUEST = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+READ_SNAPSHOT = {
+    "read committed": "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY",
+    "repeatable read": "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+}
+MAX_WAIT_MS = 60000
+
+IDENTITY_FIELDS = """
+    (pg_catalog.pg_control_system()).system_identifier,
+    (SELECT oid FROM pg_catalog.pg_database WHERE datname=pg_catalog.current_database()),
+    pg_catalog.pg_backend_pid(),
+    (SELECT backend_start FROM pg_catalog.pg_stat_activity WHERE pid=pg_catalog.pg_backend_pid()),
+    pg_catalog.pg_is_in_recovery()
+"""
+IDENTITY_SQL = "SELECT " + IDENTITY_FIELDS
+REPLAY_SQL = "SELECT " + IDENTITY_FIELDS + """,
+    last_replayed_end_lsn, last_replayed_tli, replay_end_lsn, replay_end_tli,
+    (SELECT received_tli FROM pg_catalog.pg_stat_wal_receiver)
+    FROM pg_catalog.pg_stat_recovery
+"""
+RECEIPTS_SQL = """
+    SELECT pg_catalog.pg_current_snapshot()::text, pg_catalog.statement_timestamp(),
+           coalesce(pg_catalog.json_agg(pg_catalog.json_build_array(request_id, op_id, full_xid::text)
+                                         ORDER BY request_id), '[]'::json)
+    FROM txanchor.capture_receipts
+    WHERE request_id = ANY(%s)
+"""
+WAIT_SQL = "WAIT FOR LSN %s WITH (MODE 'standby_replay', TIMEOUT %s, NO_THROW)"
+
+
+@dataclass(frozen=True)
+class CaptureResult:
+    outcome: str
+    token: str | None = None
+
+
+@dataclass(frozen=True)
+class ReadResult:
+    outcome: str
+    receipt: tuple | None = None
+
+
+def _send(connection, sql, *params):
+    with connection.cursor() as cursor:
+        cursor.execute(sql, params or None)
+        return cursor.fetchone() if cursor.description else None
+
+
+def _socket_identity(connection):
+    info = os.fstat(connection.fileno())
+    return info.st_dev, info.st_ino
+
+
+def _point(end, tli):
+    return Point(parse_lsn(end) if end else 0, tli or 0)
+
+
+class DirectClient:
+    """Open only explicitly provisioned routes under the operator declaration."""
+
+    def __init__(self, authority_file, *, user, passfile):
+        self.authority_file = authority_file
+        self.user = user
+        self.passfile = Path(passfile).absolute()
+
+    def _connect(self, endpoint, declaration):
+        return psycopg2.connect(
+            host=endpoint.host, hostaddr=endpoint.address, port=endpoint.port,
+            dbname=declaration.database, user=self.user, passfile=str(self.passfile),
+            sslmode="verify-full", sslrootcert=str(endpoint.ca), gssencmode="disable",
+            channel_binding="require", target_session_attrs="any", connect_timeout=5,
+            application_name="txa4-direct", options="-c search_path=pg_catalog -c statement_timeout=60s",
+        )
+
+    def _new_session(self, connection, endpoint, declaration, writer):
+        return DirectSession(self.authority_file, connection, endpoint, declaration, writer)
+
+    @contextmanager
+    def open(self, label=None, *, writer=False):
+        declaration = self.authority_file.load()
+        endpoint = declaration.endpoint(declaration.writer if writer and label is None else label,
+                                        writer=writer)
+        try:
+            connection = self._connect(endpoint, declaration)
+        except psycopg2.Error as error:
+            raise Refusal("AUTHORITY_UNKNOWN") from error
+        with closing(connection):
+            session = self._new_session(connection, endpoint, declaration, writer)
+            yield session
+
+
+class DirectSession:
+    def __init__(self, authority_file, connection, endpoint, declaration, writer):
+        self._authority_file = authority_file
+        self._connection = self._original = connection
+        self._endpoint = endpoint
+        self._database = declaration.database
+        self._writer = writer
+        connection.autocommit = True
+        if not connection.info.ssl_in_use:
+            raise Refusal("AUTHORITY_UNKNOWN")
+        self._socket = _socket_identity(connection)
+        system, database, pid, started, recovery = _send(connection, IDENTITY_SQL)
+        if (system, database) != (declaration.authority.system, declaration.authority.database):
+            raise Refusal("CLUSTER_MISMATCH")
+        if pid != connection.get_backend_pid() or started is None or recovery == writer:
+            raise Refusal("TOPOLOGY_CHANGED")
+        self._identity = (system, database, pid, started, recovery)
+
+    def _phase(self, name, **details):
+        """A synchronous observation point for the disposable lab driver."""
+
+    def _bound(self):
+        conn = self._connection
+        if (conn is not self._original or conn.closed or not conn.info.ssl_in_use or
+                _socket_identity(conn) != self._socket or conn.get_backend_pid() != self._identity[2]):
+            raise Refusal("TOPOLOGY_CHANGED")
+        return conn
+
+    def _idle(self):
+        conn = self._bound()
+        if not conn.autocommit or conn.info.transaction_status != TRANSACTION_STATUS_IDLE:
+            raise Refusal("UNSUPPORTED")
+
+    def _require_identity(self, row):
+        if row != self._identity:
+            raise Refusal("TOPOLOGY_CHANGED")
+
+    def _policy(self):
+        declaration = self._authority_file.load()
+        endpoint = declaration.endpoint(self._endpoint.label, writer=self._writer)
+        if (endpoint != self._endpoint or declaration.database != self._database or
+                (declaration.authority.system, declaration.authority.database) != self._identity[:2]):
+            raise Refusal("TOPOLOGY_CHANGED")
+        return declaration
+
+    def _same_policy(self, initial):
+        if self._authority_file.load().revision != initial.revision:
+            raise Refusal("TOPOLOGY_CHANGED")
+
+    def _replay(self):
+        row = _send(self._bound(), REPLAY_SQL)
+        if row is None:
+            # The view is empty after promotion or without recovery statistics privileges.
+            self._require_identity(_send(self._bound(), IDENTITY_SQL))
+            raise Refusal("HISTORY_UNKNOWN")
+        self._require_identity(row[:5])
+        return _point(row[5], row[6]), _point(row[7], row[8]), row[9]
+
+    def _observe(self, stage):
+        for _ in range(2):
+            completed, started, _ = self._replay()
+            timeline = max(completed.tli, started.tli)
+            self._phase("before_history", stage=stage, completed=completed, started=started)
+            try:
+                raw = history_bytes(self._endpoint.history_directory, timeline)
+                history = parse_history(timeline, raw)
+            except HistoryError:
+                history = None
+            completed, started, receiver = self._replay()
+            if max(completed.tli, started.tli) == timeline:
+                system, database, pid, _, recovery = self._identity
+                result = Observation(self._endpoint.label, system, database, history, completed,
+                                     started, receiver, recovery, pid)
+                self._phase("replay", stage=stage, observation=result)
+                return result
+        raise Refusal("TOPOLOGY_CHANGED")
+
+    def _wait(self, end, timeout):
+        self._idle()
+        begin = f"{end >> 32:X}/{end & 0xFFFFFFFF:X}"
+        status, = _send(self._bound(), WAIT_SQL, begin, f"{timeout}ms")
+        self._phase("wait_finished", status=status)
+        if status != "success":
+            raise Refusal({"timeout": "TIMEOUT", "not in recovery": "TOPOLOGY_CHANGED"}
+                          .get(status, "HISTORY_UNKNOWN"))
+
+    def _snapshot_requests(self, request):
+        return [request]
+
+    def _snapshot(self, request, isolation):
+        self._idle()
+        _send(self._bound(), READ_SNAPSHOT[isolation])
+        self._phase("transaction_open", isolation=isolation)
+        snapshot, stamp, receipts = _send(self._bound(), RECEIPTS_SQL, self._snapshot_requests(request))
+        rows = {req: (req, operation, int(xid)) for req, operation, xid in receipts}
+        self._phase("snapshot", isolation=isolation, snapshot=snapshot, stamp=stamp, receipts=rows)
+        _send(self._bound(), "COMMIT")
+        self._idle()
+        return rows.get(request)
+
+    def protected_read(self, request, token, *, isolation="read committed", wait_ms=None):
+        """Validate, take a fresh snapshot, and withhold the row until the final check."""
+        if self._writer or isolation not in READ_SNAPSHOT:
+            return ReadResult("UNSUPPORTED")
+        if wait_ms is not None and (type(wait_ms) is not int or not 1 <= wait_ms <= MAX_WAIT_MS):
+            return ReadResult("UNSUPPORTED")
+        try:
+            anchor = parse_exact_token(token)
+        except TokenError:
+            return ReadResult("INVALID_TOKEN")
+        if anchor.request != request:
+            return ReadResult("INVALID_TOKEN")
+
+        transaction_started = False
+        try:
+            self._idle()
+            initial_policy = self._policy()
+            authority = initial_policy.authority
+            before = self._observe("initial")
+            pre_snapshot = coverage(authority, before, anchor)
+            self._phase("preliminary", verdict=pre_snapshot, observation=before)
+            if pre_snapshot == "BEHIND" and wait_ms is not None:
+                self._same_policy(initial_policy)
+                self._wait(anchor.end, wait_ms)
+                self._same_policy(initial_policy)
+                before = self._observe("after_wait")
+                pre_snapshot = coverage(authority, before, anchor)
+            if pre_snapshot != COVERED:
+                return ReadResult(pre_snapshot)
+
+            self._phase("pre_snapshot", observation=before)
+            self._same_policy(initial_policy)
+            transaction_started = True
+            held = self._snapshot(request, isolation)
+            transaction_started = False
+            self._phase("before_release")
+            after = self._observe("release")
+            self._bound()
+            self._same_policy(initial_policy)
+            verdict = release(authority, before, after, anchor, pre_snapshot=pre_snapshot)
+            if verdict != "SATISFIED":
+                return ReadResult(verdict)
+            if held is None or held[2] != anchor.xid:
+                return ReadResult("HISTORY_UNKNOWN")
+            return ReadResult("SATISFIED", held)
+        except Refusal as error:
+            if transaction_started:
+                self._original.close()
+            return ReadResult(error.outcome)
+        except (psycopg2.Error, OSError) as error:
+            self._original.close()
+            code = getattr(error, "pgcode", None)
+            if code == "57014":
+                return ReadResult("CANCELLED")
+            if code is None or code.startswith("08") or code in {"57P01", "57P02", "40001"}:
+                return ReadResult("TOPOLOGY_CHANGED")
+            return ReadResult("HISTORY_UNKNOWN")
+
+    def capture(self, request, operation, payload="txa4-receipt"):
+        """Take one exact token for an explicitly armed write on the owned session."""
+        if not self._writer:
+            return CaptureResult("UNSUPPORTED")
+        if not isinstance(request, str) or not REQUEST.fullmatch(request):
+            return CaptureResult("INVALID_TOKEN")
+        commit_sent = committed = write_started = False
+        try:
+            self._idle()
+            policy = self._policy()
+            self._require_identity(_send(self._bound(), IDENTITY_SQL))
+            _send(self._bound(), "SELECT txanchor.probe_version()")
+            _send(self._bound(), "BEGIN")
+            write_started = True
+            armed, = _send(self._bound(), "SELECT txanchor.arm(%s)", request)
+            if armed != "ARMED":
+                raise Refusal(armed)
+            captured, = _send(self._bound(), "SELECT txanchor.capture_write(%s, %s, %s)",
+                              request, operation, payload)
+            if captured != "CAPTURED":
+                raise Refusal(captured)
+            xid, = _send(self._bound(), "SELECT pg_catalog.pg_current_xact_id_if_assigned()")
+            self._same_policy(policy)
+            commit_sent = True
+            _send(self._bound(), "COMMIT")
+            committed = True
+            self._idle()
+            self._phase("before_take", request=request, xid=int(xid))
+            self._same_policy(policy)
+            # The capture API consumes its result in the first statement after COMMIT.
+            token, = _send(self._bound(), "SELECT txanchor.take_commit_token(%s)", request)
+            if token.startswith("UNAVAILABLE:"):
+                self._phase("take_refused", request=request, outcome=token)
+                raise Refusal(token)
+            self._require_identity(_send(self._bound(), IDENTITY_SQL))
+            anchor = parse_exact_token(token)
+            authority = policy.authority
+            if ((anchor.request, anchor.xid) != (request, int(xid)) or
+                    (anchor.system, anchor.database) != (authority.system, authority.database) or
+                    anchor.timeline != authority.history.tli or
+                    anchor.ancestry != ancestry_digest(authority.history.forks)):
+                raise Refusal("INVALID_TOKEN")
+            self._same_policy(policy)
+            self._phase("captured", request=request, token=token, xid=anchor.xid)
+            return CaptureResult("EXACT", token)
+        except (Refusal, TokenError, psycopg2.Error, OSError) as error:
+            if write_started:
+                self._original.close()
+            if committed:
+                return CaptureResult("COMMITTED_NO_TOKEN")
+            if commit_sent:
+                return CaptureResult("COMMIT_UNKNOWN")
+            return CaptureResult(error.outcome if isinstance(error, Refusal) else "WRITE_FAILED")
+

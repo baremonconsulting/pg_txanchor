@@ -1,0 +1,121 @@
+{
+  "builds": {
+    "promotions": {
+      "extension_sha256": "b90440036c3cee5bd9cfad209ef390db26188b542a1f0b645704e1af46489295",
+      "mode": "stock",
+      "postgres_sha256": "451e2d33ec1af576b6189293e33ef234e358cb416085e5c5317cd2e69dbe7cd2",
+      "version": "postgres (PostgreSQL) 19.0"
+    },
+    "replay-barrier": {
+      "extension_sha256": "73b6b733eeb62c44aceb40d28cccc301bd3dbc8f75d47c18e011a584316aed38",
+      "mode": "replay-barrier",
+      "postgres_sha256": "53dc09187019cf04d385bf77d9269eb41b8c1103f207d201f165b4ccc11e63ae",
+      "version": "postgres (PostgreSQL) 19.0"
+    },
+    "stock": {
+      "extension_sha256": "b90440036c3cee5bd9cfad209ef390db26188b542a1f0b645704e1af46489295",
+      "mode": "stock",
+      "postgres_sha256": "451e2d33ec1af576b6189293e33ef234e358cb416085e5c5317cd2e69dbe7cd2",
+      "version": "postgres (PostgreSQL) 19.0"
+    }
+  },
+  "case_counts": {
+    "promotions": {
+      "T22-before-history": 1,
+      "T22-snapshot": 1,
+      "T22-wait-finished": 1,
+      "T22-waiting": 1,
+      "T22a": 0
+    },
+    "replay-barrier": {
+      "T18-authority-changed": 1,
+      "T35-completed-outside": 1,
+      "T35-in-flight": 1,
+      "T35-inherited-on-authority": 1,
+      "T35-inside": 1,
+      "T35-lost-on-authority": 1,
+      "authority-child-token": 1
+    },
+    "stock": {
+      "G1-C5": 1000,
+      "T09-bounded-timeout": 1,
+      "T09-cancelled-wait": 1,
+      "T09-disconnect": 1,
+      "T19": 1,
+      "T19b": 0,
+      "T20": 0,
+      "T20b": 0,
+      "T20b-fresh-snapshot": 1,
+      "T21": 0,
+      "T21a": 0,
+      "T24-cross-request": 1,
+      "T25b": 0,
+      "T28-interleave": 0,
+      "T28-mismatch": 0,
+      "T30-held-transaction": 0,
+      "T30-standalone-wait": 1,
+      "T30-unsafe-timeouts": 0,
+      "T31-after-wait-fresh-retry": 1,
+      "T31-cancel-after-wait": 1,
+      "T31-retry": 1,
+      "T32-authority-replaced": 1,
+      "T32-replay-reobserved": 1,
+      "T36-after-numeric-control": 1,
+      "T36-fresh-retry": 1,
+      "T36-numeric-snapshot": 0,
+      "T36-replace-before_history": 1,
+      "T36-replace-before_release": 1,
+      "T36-replace-pre_snapshot": 1,
+      "T36-replace-snapshot": 1,
+      "T36-replace-transaction_open": 1,
+      "direct-RC": 1,
+      "direct-RR": 1,
+      "direct-wrong-node-certificate": 0
+    }
+  },
+  "distinct_asserted_cases": 46,
+  "false_diverged": 0,
+  "false_satisfied": 0,
+  "lookalike_sessions_refused": 5,
+  "read_outcomes": {
+    "CANCELLED": 2,
+    "DIVERGED": 1,
+    "INVALID_TOKEN": 1,
+    "SATISFIED": 1012,
+    "TIMEOUT": 1,
+    "TOPOLOGY_CHANGED": 15
+  },
+  "replay_barrier": {
+    "baselines": {
+      "local_ancestry": true,
+      "numeric": true,
+      "strict_tli": true
+    },
+    "candidate": "TOPOLOGY_CHANGED",
+    "completed": 11536296,
+    "completed_only": "SATISFIED",
+    "completed_tli": 1,
+    "fork": 11536296,
+    "marker_end": 11536336,
+    "marker_receipt": [
+      "replay-barrier-marker",
+      "op-replay-barrier-marker",
+      675
+    ],
+    "mode": "injection-point",
+    "point": "txa4-before-replay-completion",
+    "started": 11536336,
+    "started_tli": 1
+  },
+  "result": "PASS",
+  "source_manifest_sha256": "43e12807ca804ef952f841db1cc4286c64d05ed04013fac63f212e2b42a28a25",
+  "transport": {
+    "cross_request_disclosures": 0,
+    "cycles": 1000,
+    "isolation": {
+      "read committed": 500,
+      "repeatable read": 500
+    },
+    "writer_sessions": 4
+  }
+}

@@ -322,15 +322,16 @@ def prune_completed_fixture(evidence, identity):
                                   available_before=free, available_after=shutil.disk_usage(root).free))
 
 
-def run_seed(root, seed, port, count, controls, prune_successful_fixtures=False):
+def run_seed(root, seed, port, count, controls, prune_successful_fixtures=False, verify_records=False):
     root.mkdir(parents=True)
     e = Evidence(root)
     data = root
     if prune_successful_fixtures:
         data = root / "fixture-data"
         data.mkdir()
-    fixture = Fixture(data, e, port)
-    identity = dict(seed=seed, common_minimum=count, first_port=port, controls=controls)
+    fixture = Fixture(data, e, port, verify_records=verify_records)
+    identity = dict(seed=seed, common_minimum=count, first_port=port, controls=controls,
+                    verify_records=verify_records)
     e.save("run", identity)
     try:
         try:
@@ -376,6 +377,7 @@ def main():
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--controls", action="store_true", help="run branch-identity controls in every seed")
+    parser.add_argument("--verify-records", action="store_true", help="check the retained target WAL for B6")
     parser.add_argument("--prune-successful-fixtures", action="store_true",
                         help="release physical files after a successful seed audit")
     args = parser.parse_args()
@@ -389,7 +391,7 @@ def main():
             seed = args.seed + i
             futures.append(executor.submit(run_seed, args.root / f"s{seed}", seed,
                                            args.port + i * PORTS_PER_SEED, args.count, args.controls,
-                                           args.prune_successful_fixtures))
+                                           args.prune_successful_fixtures, args.verify_records))
         results = [f.result() for f in futures]
     with (args.root / "run-summary.json").open("w") as out:
         json.dump(results, out, indent=2)

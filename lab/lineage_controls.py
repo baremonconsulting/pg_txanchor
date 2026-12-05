@@ -200,6 +200,9 @@ def incarnation_controls(fixture, old_authority, common, seed):
     shared, = add_anchors(lab, seed, "snapshot-shared", 1)
     fixture.stop(writer)
     restored = fixture.copy_node(writer.data, "snapshot-restored")
+    # Start the standby from the restored image so it can retain the WAL
+    # for the shared transaction and replay the replacement from that image.
+    replica = fixture.standby(restored.data, "snapshot-standby", upstream=restored, start=False)
     fixture.start(writer)
     original, = add_anchors(lab, seed, "snapshot-lost", 1)
     authority = fixture.authority(writer, [])
@@ -211,8 +214,7 @@ def incarnation_controls(fixture, old_authority, common, seed):
     advance(restored, original.end)
     snapshot_lab = Lab(fixture.evidence, restored.data, restored.port, restored.db)
     child, = add_anchors(snapshot_lab, seed, "snapshot-replacement", 1)
-    replica = fixture.standby(fixture.backup(restored, "snapshot-base"),
-                              "snapshot-standby", upstream=restored)
+    fixture.start(replica)
     fixture.await_replay(replica, child.end, authority.history.tli)
     anchors = [original, shared]
     initial, final, rows = observational_read(fixture, "T34b", replica, authority, anchors,

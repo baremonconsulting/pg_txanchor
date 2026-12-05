@@ -8,7 +8,7 @@
 | D4 | A release requires Jan's explicit manual GO after TXA-9 and a review of the evidence. Green CI never releases. |
 | D5 | `A` allows INSERT, UPDATE and DELETE on ordinary permanent heap tables free of user triggers, rules and partitioning. With `D5-FK=prove`, foreign-key cases qualify after a separate successful proof. |
 | D6 | Use `D6-ancestry=digest`, `D6-start=yes`, `D6-time=yes` and `D6-when=before-TXA-4`. Token v2 carries the ancestry digest, COMMIT start LSN and commit time. |
-| D7 | Open – owner decision pending |
+| D7 | `b` runs a time-bounded laboratory spike for optional target WAL verification using v2 tokens. The MVP scope for clones and snapshot restore follows D2. |
 | P1 | The copyright notice is `Copyright (c) 2026, Baremon s.r.o.`. |
 
 ## Carried-over acceptance items

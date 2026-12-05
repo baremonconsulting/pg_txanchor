@@ -23,6 +23,7 @@ from lineage import (
     COVERED, Authority, HistoryError, Observation, Point, baselines, coverage, coverage_token,
     eligibility, history_bytes, parse_exact_token, parse_history, release, token_fields_only,
 )
+from record_verification import observe_records
 
 
 DB = "postgres"
@@ -52,13 +53,14 @@ class Node:
 
 
 class Fixture:
-    def __init__(self, path, evidence, port):
+    def __init__(self, path, evidence, port, *, verify_records=False):
         self.path = path
         self.evidence = evidence
         self.programs = Programs(evidence)
         self.port = port
         self.port_limit = port + PORTS_PER_SEED
         self.running = {}
+        self.verify_records = verify_records
 
     def allocate_port(self):
         require(self.port < self.port_limit, "seed exhausted its loopback port block")
@@ -342,6 +344,8 @@ def observational_read(fixture, label, node, authority, anchors, expected, *, ga
                           replay_oracle=asdict(independent) if independent else None))
     if log_case:
         fixture.evidence.status(label, count=len(anchors), target=node.name)
+    if fixture.verify_records:
+        observe_records(fixture.evidence, label, node, anchors, outcomes)
     return before, after, outcomes
 
 

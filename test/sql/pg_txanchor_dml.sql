@@ -10,7 +10,19 @@ SELECT txanchor.take_commit_token('legacy-sql-version');
 
 ALTER EXTENSION pg_txanchor UPDATE TO '0.3.0';
 SELECT extversion FROM pg_extension WHERE extname = 'pg_txanchor';
-VACUUM pg_catalog.pg_depend, pg_catalog.pg_proc, pg_catalog.pg_extension;
+VACUUM (DISABLE_PAGE_SKIPPING) pg_catalog.pg_depend, pg_catalog.pg_proc, pg_catalog.pg_extension;
+
+BEGIN;
+SELECT txanchor.arm('legacy-v1');
+INSERT INTO txa_app VALUES (-1, 'v1');
+COMMIT;
+SELECT txanchor.take_commit_token('legacy-v1') AS v1_token \gset
+SELECT split_part(:'v1_token', ':', 2) = 'v1' AS legacy_v1;
+DELETE FROM txa_app WHERE id = -1;
+
+ALTER EXTENSION pg_txanchor UPDATE TO '0.4.0';
+SELECT extversion FROM pg_extension WHERE extname = 'pg_txanchor';
+VACUUM (DISABLE_PAGE_SKIPPING) pg_catalog.pg_depend, pg_catalog.pg_proc, pg_catalog.pg_extension;
 
 SELECT pg_current_wal_insert_lsn() AS app_start \gset
 BEGIN;
@@ -26,7 +38,13 @@ SELECT txanchor.take_commit_token('app-mixed') AS app_token \gset
 SELECT split_part(:'app_token', ':', 4) = (pg_control_system()).system_identifier::text
            AS system_matches,
        split_part(:'app_token', ':', 7) = :'app_xid' AS xid_matches,
-       end_lsn = split_part(:'app_token', ':', 8)::pg_lsn AS lsn_matches
+       start_lsn = split_part(:'app_token', ':', 8)::pg_lsn AS start_matches,
+       end_lsn = split_part(:'app_token', ':', 9)::pg_lsn AS end_matches,
+       extract(epoch FROM (split_part(description, ';', 1)::timestamptz -
+                           timestamptz '2000-01-01 00:00:00+00')) * 1000000 =
+           split_part(:'app_token', ':', 10)::bigint AS commit_time_matches,
+       split_part(:'app_token', ':', 11) = 'e3b0c44298fc1c149afbf4c8996fb924' AS root_matches,
+       split_part(:'app_token', ':', 2) = 'v2' AND octet_length(:'app_token') <= 232 AS bounded_v2
 FROM pg_get_wal_records_info(:'app_start', pg_current_wal_flush_lsn())
 WHERE resource_manager = 'Transaction' AND record_type = 'COMMIT'
   AND xid = mod(:'app_xid'::numeric, 4294967296)::text::xid;

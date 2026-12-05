@@ -1,19 +1,34 @@
-"""Pure lineage and replay checks for the TXA-03 lab probe."""
+"""Pure token, lineage and replay checks for the TXA-03 lab probe."""
 
 import os
 import re
 import stat
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from hashlib import sha256
 from pathlib import Path
 
 HISTORY_LIMIT = 65536
 MAX_TLI = 2**32 - 1
 MAX_LSN = 2**64 - 1
+TOKEN_LIMIT = 232
+MIN_PG_TIMESTAMP = -211813488000000000
+END_PG_TIMESTAMP = 9223371331200000000
+PG_EPOCH = datetime(2000, 1, 1, tzinfo=timezone.utc)
 HISTORY_ENTRY = re.compile(rb"([1-9][0-9]{0,9})[ \t]+([A-Fa-f0-9]{1,8}/[A-Fa-f0-9]{1,8})(?:[ \t]+.*)?")
+TOKEN = re.compile(
+    r"TXA1:v2:exact:([0-9]{1,20}):([0-9]{1,10}):([0-9]{1,10}):([0-9]{1,20}):"
+    r"([0-9A-F]{1,8}/[0-9A-F]{1,8}):([0-9A-F]{1,8}/[0-9A-F]{1,8}):"
+    r"(-?[0-9]{1,19}):([0-9a-f]{32}):([a-zA-Z0-9_.-]{1,64})"
+)
 COVERED = "COVERED"
 
 
 class HistoryError(ValueError):
+    pass
+
+
+class TokenError(ValueError):
     pass
 
 
@@ -85,17 +100,55 @@ def history_bytes(directory, tli):
         raise HistoryError(f"unable to read {path.name}") from error
 
 
+def ancestry_digest(forks):
+    canonical = ";".join(f"{parent}:{switchpoint:016X}" for parent, switchpoint in forks)
+    return sha256(canonical.encode("ascii")).hexdigest()[:32]
+
+
+def parse_lsn(text):
+    high, low = text.split("/")
+    return (int(high, 16) << 32) | int(low, 16)
+
+
+def wal_commit_time_us(description):
+    """Convert the timestamp printed by the WAL decoder to PostgreSQL epoch microseconds."""
+    text = re.sub(r"([+-][0-9]{2})$", r"\1:00", description.partition(";")[0])
+    layout = "%Y-%m-%d %H:%M:%S.%f%z" if "." in text else "%Y-%m-%d %H:%M:%S%z"
+    stamp = datetime.strptime(text, layout)
+    delta = stamp - PG_EPOCH
+    return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
 @dataclass(frozen=True)
 class Anchor:
     system: int
     database: int
-    origin: History
+    timeline: int
     start: int
     end: int
+    commit_time_us: int
+    ancestry: str
     request: str
     xid: int
     token: str
     watermark: bool = False
+
+
+def parse_exact_token(token):
+    if not isinstance(token, str) or len(token) > TOKEN_LIMIT:
+        raise TokenError("INVALID_TOKEN")
+    match = TOKEN.fullmatch(token)
+    if match is None:
+        raise TokenError("INVALID_TOKEN")
+
+    system, database, timeline, xid, start, end, time, digest, request = match.groups()
+    system, database, timeline, xid, time = map(int, (system, database, timeline, xid, time))
+    start, end = parse_lsn(start), parse_lsn(end)
+    if (not 0 < system <= MAX_LSN or not 1 <= database <= MAX_TLI or
+            not 1 <= timeline <= MAX_TLI or not 3 <= xid <= MAX_LSN or xid % 2**32 < 3 or
+            not 0 < start < end or not MIN_PG_TIMESTAMP <= time < END_PG_TIMESTAMP):
+        raise TokenError("INVALID_TOKEN")
+    return Anchor(system, database, timeline, start, end, time, digest, request, xid, token)
 
 
 @dataclass(frozen=True)
@@ -150,23 +203,29 @@ def coverage(authority, observation, anchor):
     if (anchor.system, anchor.database) != (authority.system, authority.database):
         return "CLUSTER_MISMATCH"
 
-    tli = anchor.origin.tli
-    source = anchor.origin.branch(tli)
-    approved = authority.history.branch(tli)
-    if approved is None or source[2] != approved[2]:
+    approved = authority.history.branch(anchor.timeline)
+    if approved is None or anchor.ancestry != ancestry_digest(approved[2]):
         return "HISTORY_UNKNOWN"
     if anchor.watermark:
-        if not source[0] <= anchor.end <= source[1]:
+        if not approved[0] <= anchor.end <= MAX_LSN:
             return "INVALID_TOKEN"
         if anchor.end > approved[1]:
             return "NOT_COVERED"
-    elif not source[0] <= anchor.start < anchor.end <= source[1]:
+    elif not approved[0] <= anchor.start < anchor.end <= MAX_LSN:
         return "INVALID_TOKEN"
-    elif not approved[0] <= anchor.start < anchor.end <= approved[1]:
+    elif anchor.end > approved[1]:
         # The verified origin is an ancestor with a known, excluding fork.
         return "DIVERGED"
 
     return COVERED if observation.completed.end >= anchor.end else "BEHIND"
+
+
+def coverage_token(authority, observation, token):
+    try:
+        anchor = parse_exact_token(token)
+    except TokenError:
+        return "INVALID_TOKEN"
+    return coverage(authority, observation, anchor)
 
 
 def release(authority, initial, final, anchor):
@@ -181,21 +240,21 @@ def release(authority, initial, final, anchor):
 
 def baselines(observation, anchor):
     numeric = observation.completed.end >= anchor.end
-    local = observation.history.branch(anchor.origin.tli) if observation.history else None
+    local = observation.history.branch(anchor.timeline) if observation.history else None
     lineage = (local is not None and
                local[0] <= anchor.start < anchor.end <= local[1] and numeric)
-    return dict(numeric=numeric, strict_tli=numeric and observation.completed.tli == anchor.origin.tli,
+    return dict(numeric=numeric, strict_tli=numeric and observation.completed.tli == anchor.timeline,
                 local_ancestry=lineage)
 
 
 def token_fields_only(authority, initial, final, anchor):
     """Model the ambiguity of v1 using only its encoded timeline and record end."""
-    timeline = anchor.origin.tli
+    timeline = anchor.timeline
     branch = authority.history.branch(timeline)
     if branch is None:
         return "HISTORY_UNKNOWN"
     # Use an end-only comparison. The token supplies neither the real start
     # LSN nor evidence that its ancestry matches the authority's.
-    assumed = replace(anchor, origin=History(timeline, branch[2]), start=anchor.end - 1)
+    assumed = replace(anchor, ancestry=ancestry_digest(branch[2]), start=anchor.end - 1)
     verdict = coverage(authority, initial, assumed)
     return release(authority, initial, final, assumed) if verdict == COVERED else verdict

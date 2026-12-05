@@ -7,7 +7,7 @@
 | D3 | v1 supports direct PostgreSQL connections only. Session and transaction pooling can be added only after a separate end-to-end proof. |
 | D4 | A release requires Jan's explicit manual GO after TXA-9 and a review of the evidence. Green CI never releases. |
 | D5 | `A` allows INSERT, UPDATE and DELETE on ordinary permanent heap tables free of user triggers, rules and partitioning. With `D5-FK=prove`, foreign-key cases qualify after a separate successful proof. |
-| D6 | Open – owner decision pending |
+| D6 | Use `D6-ancestry=digest`, `D6-start=yes`, `D6-time=yes` and `D6-when=before-TXA-4`. Token v2 carries the ancestry digest, COMMIT start LSN and commit time. |
 | D7 | Open – owner decision pending |
 | P1 | The copyright notice is `Copyright (c) 2026, Baremon s.r.o.`. |
 
@@ -22,7 +22,7 @@
 
 **TXA-6**
 
-5. Token v2 per D6. `TXA1:v1` is not final.
+5. Use the token v2 format proved in B5. Reject the unsupported v1 format with a typed outcome.
 6. Validation without `pg_read_all_stats` through the extension's C path (T25a). Decide how both replay pairs are sampled and prove it with T35; see B10.
 7. A bounded history parser inside the backend. Malformed input must not raise FATAL. Re-run T16–T16d against the C implementation.
 8. `SECURITY DEFINER`: record the rationale in `docs/` (today it is one sentence in `lab/README.md`) and set `search_path = pg_catalog, pg_temp`. Grant the client API to a NOLOGIN role and diagnostics to a separate administrator role. Role names must not start with `pg_`.

@@ -4,8 +4,9 @@ import unittest
 from dataclasses import replace
 
 from lab.lineage import (
-    HISTORY_LIMIT, Anchor, Authority, History, HistoryError, Observation, Point,
-    baselines, coverage, parse_history, release, token_fields_only,
+    HISTORY_LIMIT, TOKEN_LIMIT, Authority, History, HistoryError, Observation, Point, TokenError,
+    ancestry_digest, baselines, coverage, coverage_token, parse_exact_token, parse_history,
+    release, token_fields_only, wal_commit_time_us,
 )
 
 
@@ -15,7 +16,8 @@ class LineageProbeTests(unittest.TestCase):
                                    frozenset({5432}))
         self.target = Observation(5432, 123, 5, self.authority.history,
                                   Point(0x250, 3), Point(0x250, 3), 3, True, 72)
-        self.anchor = Anchor(123, 5, History(1), 0xD0, 0x100, "req", 42, "fixture")
+        self.token = "TXA1:v2:exact:123:5:1:42:0/D0:0/100:15:e3b0c44298fc1c149afbf4c8996fb924:req"
+        self.anchor = parse_exact_token(self.token)
 
     def test_exact_record_must_fit_the_entire_inherited_interval(self):
         self.assertEqual("COVERED", coverage(self.authority, self.target, self.anchor))
@@ -45,14 +47,29 @@ class LineageProbeTests(unittest.TestCase):
         authority = replace(self.authority, history=History(2, ((1, 0x100),)))
         eligible = replace(self.target, history=authority.history, receiver_tli=2,
                            completed=Point(0x190, 2), started=Point(0x190, 2))
-        forked = replace(self.anchor, origin=History(2, ((1, 0x108),)), start=0x160, end=0x180)
+        digest = ancestry_digest(((1, 0x108),))
+        forked = parse_exact_token(f"TXA1:v2:exact:123:5:2:42:0/160:0/180:15:{digest}:req")
         behind = replace(eligible, completed=Point(0x170, 2), started=Point(0x170, 2))
 
-        self.assertEqual("HISTORY_UNKNOWN", coverage(authority, eligible, forked))
+        self.assertEqual("HISTORY_UNKNOWN", coverage_token(authority, eligible, forked.token))
         self.assertTrue(baselines(eligible, forked)["numeric"])
         self.assertTrue(baselines(eligible, forked)["strict_tli"])
         self.assertEqual("BEHIND", token_fields_only(authority, behind, behind, forked))
         self.assertEqual("SATISFIED", token_fields_only(authority, eligible, eligible, forked))
+
+    def test_exact_token_is_bounded_and_legacy_tokens_have_a_typed_refusal(self):
+        self.assertEqual("COVERED", coverage_token(self.authority, self.target, self.token))
+        legacy = "TXA1:v1:exact:123:5:1:42:0/100:req"
+        self.assertEqual("INVALID_TOKEN", coverage_token(self.authority, self.target, legacy))
+        for token in (self.token + "x" * TOKEN_LIMIT, self.token.replace(":0/D0:", ":0/100:"),
+                      self.token.replace(":5:1:", ":4294967296:1:"), self.token.replace(":42:", ":2:")):
+            with self.subTest(token=token), self.assertRaisesRegex(TokenError, "^INVALID_TOKEN$"):
+                parse_exact_token(token)
+
+    def test_wal_commit_time_keeps_epoch_offset_and_microsecond_precision(self):
+        self.assertEqual(15, wal_commit_time_us("2000-01-01 01:00:00.000015+01; subxacts: 42"))
+        self.assertEqual(123400, wal_commit_time_us("2000-01-01 00:00:00.1234+00"))
+        self.assertEqual(-1, wal_commit_time_us("1999-12-31 23:59:59.999999+00"))
 
     def test_history_rejects_missing_root_unordered_and_oversize(self):
         for raw in (b"2\t0/100\n", b"2\t0/100\n1\t0/200\n",

@@ -4,7 +4,7 @@ CREATE EXTENSION pg_walinspect;
 SELECT txanchor.probe_version();
                probe_version                
 --------------------------------------------
- pg_txanchor/0.3.0 pg19-exact-capture-probe
+ pg_txanchor/0.4.0 pg19-exact-capture-probe
 (1 row)
 
 SELECT pg_current_wal_insert_lsn() AS t01_start \gset

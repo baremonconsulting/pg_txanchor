@@ -10,6 +10,11 @@ from pathlib import Path
 
 import psycopg2
 
+from lineage import (
+    HistoryError, TokenError, ancestry_digest, history_bytes, parse_exact_token, parse_history,
+    parse_lsn as lsn, wal_commit_time_us,
+)
+
 
 EXACT = "EXACT"
 NO_TOKEN = "UNAVAILABLE:NO_TOKEN"
@@ -17,8 +22,6 @@ XID_SQL = "SELECT pg_catalog.pg_current_xact_id_if_assigned()"
 FLUSH_SQL = "SELECT pg_catalog.pg_current_wal_flush_lsn()"
 INSERT_SQL = "SELECT pg_catalog.pg_current_wal_insert_lsn()"
 LOW_XID = (1 << 32) - 1
-TOKEN = re.compile(r"TXA1:v1:exact:([0-9]+):([0-9]+):([0-9]+):([0-9]+):"
-                   r"([0-9A-F]+/[0-9A-F]+):([a-zA-Z0-9_.-]+)")
 
 
 def require(condition, detail):
@@ -54,11 +57,6 @@ def value(conn, sql, *params):
 def xid(conn):
     top = value(conn, XID_SQL)
     return int(top) if top is not None else None
-
-
-def lsn(text):
-    high, low = text.split("/")
-    return (int(high, 16) << 32) | int(low, 16)
 
 
 def lsn_text(number):
@@ -130,7 +128,7 @@ class Lab:
              extension, prepared) = settings
             require(Path(actual_dir).resolve() == self.data_dir and actual_port == self.port,
                     f"wrong lab server: {settings}")
-            require(not recovery and version_number == 190000 and extension == "0.3.0" and
+            require(not recovery and version_number == 190000 and extension == "0.4.0" and
                     actual_fsync == ("on" if fsync else "off") and wal_level == "replica",
                     f"unexpected lab settings: {settings}")
             query(control, "CREATE EXTENSION IF NOT EXISTS pg_walinspect WITH SCHEMA public")
@@ -152,7 +150,7 @@ class Lab:
     @staticmethod
     def warm(conn):
         result = value(conn, "SELECT txanchor.probe_version()")
-        require(result == "pg_txanchor/0.3.0 pg19-exact-capture-probe", result)
+        require(result == "pg_txanchor/0.4.0 pg19-exact-capture-probe", result)
 
     def attempt(self, conn, case, suffix, want=EXACT, receipt=True, record="COMMIT"):
         request = f"{self.run_id}-{suffix}"
@@ -229,6 +227,14 @@ class Lab:
                 FROM txanchor.capture_receipts WHERE request_id = ANY(%s)
                 """, list({a.request for a in attempts if a.receipt is not None}))
         }
+        history = None
+        if any(a.want == EXACT for a in attempts):
+            try:
+                raw = history_bytes(self.data_dir / "pg_wal", self.timeline)
+                history = parse_history(self.timeline, raw)
+            except HistoryError as error:
+                raise RuntimeError(f"BLOCKED: writer history for timeline {self.timeline}") from error
+        digest = ancestry_digest(history.forks) if history is not None else None
         seen_ends = set()
         for a in attempts:
             records = xact.get(a.top & LOW_XID, []) if a.top is not None else []
@@ -240,6 +246,16 @@ class Lab:
                             top=a.top, commit=rec, transaction_records=records,
                             observed_receipt=receipt, scan_start=start, scan_end=end,
                             flush_before_take=a.flush, token=a.token, expected=a.want)
+            if a.want == EXACT:
+                need_oracle(rec is not None and rec[4] == "COMMIT" and a.top is not None and
+                            isinstance(rec[6], str),
+                            f"{a.case} {a.request} is missing the top-level COMMIT")
+                try:
+                    commit_time = wal_commit_time_us(rec[6])
+                except ValueError as error:
+                    raise RuntimeError(f"BLOCKED: unreadable WAL COMMIT time for {a.request}") from error
+                observed.update(writer_history=history.forks, ancestry_digest=digest,
+                                commit_time_us=commit_time)
             self.evidence.save("oracle", observed)
             self.check_step(a, a.second, NO_TOKEN)
             if a.want != EXACT:
@@ -256,14 +272,16 @@ class Lab:
                 self.check_step(a, receipt, None)
             if a.want != EXACT:
                 continue
-            match = TOKEN.fullmatch(a.token or "")
-            need_oracle(rec is not None and rec[4] == "COMMIT" and a.top is not None,
-                        f"{a.case} {a.request} is missing the top-level COMMIT")
-            require(match is not None, f"{a.case}: expected an exact token ({a})")
-            sysid, db, tli, full, token_end, request = match.groups()
-            self.check_step(a, (int(sysid), int(db), int(tli), int(full), request),
+            try:
+                anchor = parse_exact_token(a.token)
+            except TokenError as error:
+                raise RuntimeError(f"BLOCKED: {a.case} {a.request} expected a v2 anchor") from error
+            self.check_step(a, (anchor.system, anchor.database, anchor.timeline, anchor.xid, anchor.request),
                             (self.system, self.db_oid, self.timeline, a.top, a.request))
-            self.check_step(a, lsn(token_end), lsn(rec[1]))
+            actual = (anchor.start, anchor.end, anchor.commit_time_us, anchor.ancestry)
+            independent = (lsn(rec[0]), lsn(rec[1]), commit_time, digest)
+            need_oracle(actual == independent,
+                        f"{a.case} {a.request} v2 fields {actual} differ from WAL and history {independent}")
             require(lsn(a.flush) >= lsn(rec[1]), f"{a.case}: COMMIT not independently flushed: {a}")
             require(lsn(rec[1]) not in seen_ends, f"{a.case}: duplicate COMMIT end {rec[1]}")
             seen_ends.add(lsn(rec[1]))

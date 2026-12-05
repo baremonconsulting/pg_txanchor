@@ -1,0 +1,103 @@
+{
+  "canonical_token_size_limit": 232,
+  "extension_version": "0.4.0",
+  "extra_wal_pair_bytes": 0,
+  "extra_wal_pair_records": 0,
+  "full_matrix_oracle_exact_count": 20102,
+  "full_matrix_tokens": {
+    "application": 10016,
+    "receipt": 10016
+  },
+  "input_archive_sha256": "162670fa0f1fc36d811ace9288ab6ec32bc7498d493a1ebee15ae63401b1d59d",
+  "installed_extension_sha256": "cbf6ae9f93c5da68d0c06bbf9414014b84a25d7d1c752fb677e1a3037400f29a",
+  "invalid_writer_history_refusals": 9,
+  "observed_token_sizes_bytes": {
+    "max": 170,
+    "min": 151
+  },
+  "pgxs_regressions_passed": 3,
+  "physical_replay": "PASS",
+  "postgresql_source": "5c839a2a08b9b87a349be97371fac6c5a2873b10",
+  "promoted_timeline_tokens": {
+    "1": 113,
+    "2": 3,
+    "3": 3
+  },
+  "promotion_source_relation": "Same C, SQL and Python inputs as the final matrix",
+  "repository_tests_passed": 13,
+  "result": "PASS",
+  "retained_azure_run": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/b5-proof.Jkqn3h",
+  "retained_capture_directory": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/b5-proof.Jkqn3h/lab/evidence/txa2-20261205T075001Z.UbfVE2",
+  "retained_failures": [
+    {
+      "path": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/b5-proof.fO76Kb",
+      "reason": "The stored expectations predated the v2 output",
+      "stage": "PGXS"
+    },
+    {
+      "path": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/b5-history.Dbdy92",
+      "reason": "The initial harness lacked its output directory",
+      "stage": "Promotion preflight setup"
+    }
+  ],
+  "retained_log_sha256": {
+    "build-identity.txt": "96467ecf83295a53e3c6f9bec78facfd5dfe761b9602f3cae75abe9b2d637799",
+    "capture.log": "57879bca871eab92846386951138ff08958c267b4830ba87e87dbe657f46e9fe",
+    "contracts.log": "c82d10ea83ff62b7e0de598ba11814605cac8371ac1f0d5b1b59ce2c5ebad165",
+    "installcheck.log": "e5a95a63c0e29f2ace6a2c1824ee4652a49b625b65d2f6346b0e872c9897b6f5",
+    "replay.log": "b41b95eee5d0131f55f3f54b072c54e6701e92228c4ffcf00df54546c0cc5538",
+    "shellcheck.log": "602f8419784cf3389f21393cd71439f685b232fbee961acd411c90b7b460c355"
+  },
+  "retained_promotion_report": {
+    "history_refusals": {
+      "embedded-nul": {
+        "arm": "UNSUPPORTED:HISTORY_UNKNOWN",
+        "take": "UNAVAILABLE:NO_TOKEN"
+      },
+      "fifo": {
+        "arm": "UNSUPPORTED:HISTORY_UNKNOWN",
+        "take": "UNAVAILABLE:NO_TOKEN"
+      },
+      "malformed": {
+        "arm": "UNSUPPORTED:HISTORY_UNKNOWN",
+        "take": "UNAVAILABLE:NO_TOKEN"
+      },
+      "missing": {
+        "arm": "UNSUPPORTED:HISTORY_UNKNOWN",
+        "take": "UNAVAILABLE:NO_TOKEN"
+      },
+      "missing-root": {
+        "arm": "UNSUPPORTED:HISTORY_UNKNOWN",
+        "take": "UNAVAILABLE:NO_TOKEN"
+      },
+      "oversize": {
+        "arm": "UNSUPPORTED:HISTORY_UNKNOWN",
+        "take": "UNAVAILABLE:NO_TOKEN"
+      },
+      "symlink": {
+        "arm": "UNSUPPORTED:HISTORY_UNKNOWN",
+        "take": "UNAVAILABLE:NO_TOKEN"
+      },
+      "unordered": {
+        "arm": "UNSUPPORTED:HISTORY_UNKNOWN",
+        "take": "UNAVAILABLE:NO_TOKEN"
+      },
+      "zero-switchpoint": {
+        "arm": "UNSUPPORTED:HISTORY_UNKNOWN",
+        "take": "UNAVAILABLE:NO_TOKEN"
+      }
+    },
+    "restored_history_positive": true,
+    "result": "PASS",
+    "t17b_anchor": "HISTORY_UNKNOWN",
+    "timeline_1_exact": 113,
+    "timeline_2_exact": 3,
+    "timeline_3_exact": 3
+  },
+  "retained_promotion_run": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/b5-history.I5yCmu",
+  "same_timeline_foreign_anchor": "HISTORY_UNKNOWN",
+  "sessions_per_cohort": 32,
+  "shellcheck": "PASS",
+  "source_manifest_sha256": "ab31ff3623245252fda85a580a26b17dcf3a63918ba666d947fc7000aaef3654",
+  "total_case_results": 59
+}

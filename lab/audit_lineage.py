@@ -7,6 +7,8 @@ from collections import Counter, defaultdict
 from hashlib import sha256
 from pathlib import Path
 
+from lineage import ancestry_digest, parse_exact_token, wal_commit_time_us
+
 
 CORE = ("T10", "T11", "T12", "T13", "T14", "T15", "T27", "T35")
 BRANCH = {"T16", "T16a-descendant-only", "T16a-unproved", "T16b", "T16c", "T16d",
@@ -93,19 +95,26 @@ def audit_seed(path, summary, writer, measurements):
           all(case["result"] == "PASS" for case in cases.values()),
           f"{path.name}: missing or unexpected scenario results")
 
+    token_timelines = Counter()
     for key, row in wal.items():
-        anchor, record = captures[key], row["commit"]
-        prefix, version, kind, system, database, timeline, xid, end, request = anchor["token"].split(":")
-        check((prefix, version, kind, request) == ("TXA1", "v1", "exact", key) and
-              anchor["arm"] == "ARMED" and anchor["write"] == "CAPTURED" and
-              anchor["second"] == "UNAVAILABLE:NO_TOKEN" and
-              record[3:5] == ["Transaction", "COMMIT"] and int(xid) == anchor["top"] == row["top"] and
-              record[2] == anchor["top"] % 2**32 and row["observed_receipt"] ==
-              [anchor["operation"], anchor["top"]] and
-              lsn(record[0]) < lsn(end) == lsn(record[1]) <= lsn(row["flush_before_take"]) and
-              (int(system), int(database), int(timeline)) ==
+        attempt, record = captures[key], row["commit"]
+        anchor = parse_exact_token(attempt["token"])
+        history = ancestry_digest(row["writer_history"])
+        time = wal_commit_time_us(record[6])
+        check(anchor.request == key and attempt["token"] == row["token"] and
+              attempt["arm"] == "ARMED" and attempt["write"] == "CAPTURED" and
+              attempt["second"] == "UNAVAILABLE:NO_TOKEN" and
+              record[3:5] == ["Transaction", "COMMIT"] and anchor.xid == attempt["top"] == row["top"] and
+              record[2] == attempt["top"] % 2**32 and row["observed_receipt"] ==
+              [attempt["operation"], attempt["top"]] and
+              anchor.start == lsn(record[0]) < anchor.end == lsn(record[1]) <= lsn(row["flush_before_take"]) and
+              anchor.commit_time_us == row["commit_time_us"] == time and
+              anchor.ancestry == row["ancestry_digest"] == history and
+              (anchor.system, anchor.database, anchor.timeline) ==
               (row["system"], row["database_oid"], row["timeline"]),
               f"{path.name}: unmatched original token {key}")
+        token_timelines[anchor.timeline] += 1
+    check({1, 2, 3} <= token_timelines.keys(), f"{path.name}: missing timeline 1, 2 or 3 token proof")
 
     stats = Counter()
     numeric_missing = Counter()
@@ -185,6 +194,8 @@ def audit_seed(path, summary, writer, measurements):
     if summary["controls"]:
         stats["known_limitation_witnesses"] = check_branch_controls(path, views, wal, cut)
     stats["source_anchors"] = len(captures)
+    stats["source_anchors_timeline_2"] = token_timelines[2]
+    stats["source_anchors_timeline_3"] = token_timelines[3]
     return stats, mismatches
 
 
@@ -192,19 +203,22 @@ def check_foreign_anchor(views, wal, conflict):
     view = views["T17b-anchor"]
     witness, = view["observations"]
     origin = wal[witness["request"]]
+    token = parse_exact_token(origin["token"])
     start, end = map(lsn, origin["commit"][:2])
     authority = view["authority"]["history"]
     check(conflict["request"] == witness["request"] and
           authority["tli"] == origin["timeline"] == 2 and
           conflict["authority"] == authority["forks"] and
-          conflict["clone"] == views["T10"]["authority"]["history"]["forks"] and
-          conflict["clone"] != conflict["authority"] and
+          origin["writer_history"] == views["T10"]["authority"]["history"]["forks"] and
+          token.ancestry == conflict["clone_digest"] == ancestry_digest(origin["writer_history"]) and
+          token.ancestry != ancestry_digest(authority["forks"]) and
           authority["forks"][-1][1] <= start < end,
           "T17b-anchor lacks a foreign record inside the authoritative timeline interval")
     check(all(view[phase]["completed"]["tli"] == 2 and view[phase]["completed"]["end"] >= end and
               view[phase]["endpoint"] in view["authority"]["endpoints"]
               for phase in ("before", "after")) and
-          witness["receipt"] is None and witness["baseline"]["token_fields_only"] == "SATISFIED",
+          witness["actual"] == "HISTORY_UNKNOWN" and witness["receipt"] is None and
+          witness["baseline"]["token_fields_only"] == "SATISFIED",
           "T17b-anchor lacks an eligible, caught-up target and a missing receipt")
 
 

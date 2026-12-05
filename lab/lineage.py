@@ -161,7 +161,7 @@ class Authority:
 
 @dataclass(frozen=True)
 class Observation:
-    endpoint: int
+    endpoint: int | str
     system: int
     database: int
     history: History | None
@@ -228,7 +228,12 @@ def coverage_token(authority, observation, token):
     return coverage(authority, observation, anchor)
 
 
-def release(authority, initial, final, anchor):
+def release(authority, initial, final, anchor, *, pre_snapshot=None):
+    """Release only after the caller recorded coverage before opening its snapshot."""
+    if pre_snapshot is None or pre_snapshot != coverage(authority, initial, anchor):
+        return "UNSUPPORTED"
+    if pre_snapshot != COVERED:
+        return pre_snapshot
     if (initial.endpoint, initial.backend) != (final.endpoint, final.backend):
         return "TOPOLOGY_CHANGED"
     verdict = eligibility(authority, final, final.started)
@@ -257,4 +262,4 @@ def token_fields_only(authority, initial, final, anchor):
     # LSN nor evidence that its ancestry matches the authority's.
     assumed = replace(anchor, ancestry=ancestry_digest(branch[2]), start=anchor.end - 1)
     verdict = coverage(authority, initial, assumed)
-    return release(authority, initial, final, assumed) if verdict == COVERED else verdict
+    return release(authority, initial, final, assumed, pre_snapshot=verdict)

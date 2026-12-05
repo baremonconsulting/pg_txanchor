@@ -30,12 +30,28 @@ class LineageProbeTests(unittest.TestCase):
         mark = replace(self.anchor, end=0x108, watermark=True)
         self.assertEqual("NOT_COVERED", coverage(self.authority, self.target, mark))
 
+    def test_release_refuses_when_pre_snapshot_coverage_was_skipped(self):
+        self.assertEqual("UNSUPPORTED", release(self.authority, self.target, self.target, self.anchor))
+
+    def test_later_replay_cannot_replace_pre_snapshot_coverage(self):
+        early = replace(self.target, completed=Point(0xE0, 1),
+                        started=Point(0xE0, 1), history=History(1))
+        verdict = coverage(self.authority, early, self.anchor)
+        self.assertEqual("BEHIND", verdict)
+        self.assertEqual("BEHIND", release(self.authority, early, self.target, self.anchor,
+                                          pre_snapshot=verdict))
+        self.assertEqual("UNSUPPORTED", release(self.authority, early, self.target, self.anchor,
+                                               pre_snapshot="COVERED"))
+        self.assertEqual("SATISFIED", release(self.authority, self.target, self.target, self.anchor,
+                                             pre_snapshot="COVERED"))
+
     def test_old_standby_started_past_fork_before_completed(self):
         early = replace(self.target, completed=Point(0x100, 1),
                         started=Point(0x100, 1), history=History(1))
         late = replace(early, started=Point(0x110, 1))
         self.assertEqual("COVERED", coverage(self.authority, early, self.anchor))
-        self.assertEqual("TOPOLOGY_CHANGED", release(self.authority, early, late, self.anchor))
+        self.assertEqual("TOPOLOGY_CHANGED", release(self.authority, early, late, self.anchor,
+                                                    pre_snapshot="COVERED"))
 
     def test_unknown_route_and_conflicting_ancestry(self):
         route = replace(self.target, endpoint=5433)

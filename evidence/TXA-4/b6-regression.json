@@ -1,0 +1,91 @@
+{
+  "collision": {
+    "gated": "RECORD_MISMATCH",
+    "original": {
+      "differences": [
+        "commit_time_us"
+      ],
+      "observed": {
+        "commit_time_us": 849807179966898,
+        "end": 9495528,
+        "kind": "COMMIT",
+        "manager": "Transaction",
+        "start": 9495488,
+        "xid": 664
+      },
+      "outcome": "RECORD_MISMATCH",
+      "sqlstate": null
+    },
+    "original_token": "TXA1:v2:exact:7715874289362703146:5:1:664:0/90E3C0:0/90E3E8:849807179716261:e3b0c44298fc1c149afbf4c8996fb924:b6-collision-identical-first",
+    "replacement": {
+      "differences": [],
+      "observed": {
+        "commit_time_us": 849807179966898,
+        "end": 9495528,
+        "kind": "COMMIT",
+        "manager": "Transaction",
+        "start": 9495488,
+        "xid": 664
+      },
+      "outcome": "VERIFIED",
+      "sqlstate": null
+    },
+    "replacement_token": "TXA1:v2:exact:7715874289362703146:5:1:664:0/90E3C0:0/90E3E8:849807179966898:e3b0c44298fc1c149afbf4c8996fb924:b6-collision-identical-first",
+    "xid_and_lsn_coincide": true
+  },
+  "result": "PASS",
+  "retention": {
+    "first_missing": {
+      "batch": 1,
+      "elapsed_ms": 350,
+      "gated": "WAL_UNKNOWN",
+      "record_verified": {
+        "differences": [],
+        "observed": null,
+        "outcome": "WAL_UNKNOWN",
+        "sqlstate": "58P01"
+      },
+      "restartpoints_done": 1,
+      "wal_bytes_advanced": 3144656,
+      "wal_segment_present": false
+    },
+    "last_readable": {
+      "elapsed_ms": 141,
+      "wal_bytes_advanced": 0
+    },
+    "query_latency_us": {
+      "max": 224,
+      "median": 190.0,
+      "p95": 221,
+      "samples": 64
+    },
+    "read_server_files": {
+      "differences": [],
+      "observed": {
+        "commit_time_us": 849807185835535,
+        "end": 11535664,
+        "kind": "COMMIT",
+        "manager": "Transaction",
+        "start": 11535624,
+        "xid": 665
+      },
+      "outcome": "VERIFIED",
+      "sqlstate": null
+    },
+    "settings": {
+      "archive_mode": "off",
+      "checkpoint_timeout": "1h",
+      "max_wal_size": "8MB",
+      "min_wal_size": "2MB",
+      "wal_keep_size": "0",
+      "wal_segment_size": "1MB"
+    },
+    "token": "TXA1:v2:exact:7715874303552865150:5:1:665:0/B00508:0/B00530:849807185835535:e3b0c44298fc1c149afbf4c8996fb924:b6-retention-retention-000",
+    "unprivileged": {
+      "differences": [],
+      "observed": null,
+      "outcome": "WAL_PRIVILEGE_UNKNOWN",
+      "sqlstate": "42501"
+    }
+  }
+}

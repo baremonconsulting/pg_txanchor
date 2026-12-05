@@ -1,0 +1,221 @@
+"""Disposable PostgreSQL, TLS, authority and PgBouncer fixtures for TXA-04."""
+
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import time
+from contextlib import contextmanager, closing
+from dataclasses import asdict, is_dataclass
+from datetime import datetime
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+import psycopg2
+
+from capture_boundaries import configure
+from capture_oracle import query, require, value
+from direct_authority import AuthorityFile
+from direct_client import DirectClient, DirectSession
+from lineage import history_bytes
+from lineage_lab import Fixture
+
+PROBE_USER = "txa4_probe"
+REPLAY_BARRIER = "txa4-before-replay-completion"
+
+
+def _jsonable(item):
+    if is_dataclass(item):
+        return asdict(item)
+    if isinstance(item, datetime):
+        return item.isoformat()
+    return item
+
+
+class TracedSession(DirectSession):
+    def __init__(self, *args, **kwargs):
+        self.trace = []
+        self.handler = None
+        self.witnesses = []
+        super().__init__(*args, **kwargs)
+
+    def _phase(self, name, **details):
+        self.trace.append(dict(phase=name, **{key: _jsonable(value) for key, value in details.items()}))
+        if self.handler is not None:
+            self.handler(self, name, details)
+
+    def _snapshot_requests(self, request):
+        return [request, *self.witnesses]
+
+
+class TracedClient(DirectClient):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.dials = []
+
+    def _connect(self, endpoint, declaration):
+        self.dials.append(endpoint.label)
+        return super()._connect(endpoint, declaration)
+
+    def _new_session(self, connection, endpoint, declaration, writer):
+        return TracedSession(self.authority_file, connection, endpoint, declaration, writer)
+
+
+class ProtocolFixture(Fixture):
+    def __init__(self, path, evidence, port, *, barrier=False):
+        super().__init__(path, evidence, port)
+        self.barrier = barrier
+        self.openssl = shutil.which("openssl")
+        require(self.openssl is not None, "openssl is required for the TLS fixtures")
+        self.tls = self.path / "tls"
+        self.tls.mkdir()
+        self.operator = self.path / "operator"
+        self.operator.mkdir(mode=0o700)
+        self.document = self.operator / "authority.json"
+        self.password = secrets.token_hex(24)
+        self.passfile = self.path / "probe.passfile"
+        with os.fdopen(os.open(self.passfile, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600),
+                       "w", encoding="ascii") as stream:
+            stream.write(f"*:*:*:{PROBE_USER}:{self.password}\n")
+        self.client = TracedClient(AuthorityFile(self.document, operator_uid=os.getuid()),
+                                   user=PROBE_USER, passfile=self.passfile)
+
+    def init_writer(self, name):
+        node = super().init_writer(name)
+        with node.connection() as conn:
+            query(conn, f"CREATE ROLE {PROBE_USER} LOGIN PASSWORD %s", self.password)
+            query(conn, f"GRANT pg_read_all_stats TO {PROBE_USER}")
+            query(conn, f"GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO {PROBE_USER}")
+            query(conn, f"GRANT USAGE ON SCHEMA txanchor TO {PROBE_USER}")
+            query(conn, f"GRANT SELECT ON txanchor.capture_receipts TO {PROBE_USER}")
+            query(conn, f"""
+                GRANT EXECUTE ON FUNCTION txanchor.probe_version(), txanchor.arm(text),
+                    txanchor.capture_write(text, text, text), txanchor.take_commit_token(text)
+                TO {PROBE_USER}
+            """)
+            if self.barrier:
+                query(conn, "CREATE EXTENSION injection_points")
+            query(conn, "VACUUM (FREEZE, DISABLE_PAGE_SKIPPING)")
+        return node
+
+    def start(self, node):
+        tls = self.tls / node.name
+        if not tls.exists():
+            tls.mkdir(mode=0o700)
+            name = self.host(node)
+            self.programs.run("tls.log", self.openssl, "req", "-new", "-x509", "-nodes", "-days", "2",
+                              "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                              "-subj", f"/CN={name}", "-addext", f"subjectAltName=DNS:{name}",
+                              "-keyout", tls / "key.pem", "-out", tls / "cert.pem")
+            (tls / "key.pem").chmod(0o600)
+            auth = node.data / "pg_hba.conf"
+            previous = auth.read_text()
+            rules = (f"hostssl all {PROBE_USER} 127.0.0.1/32 scram-sha-256\n"
+                     f"hostnossl all {PROBE_USER} 127.0.0.1/32 reject\n")
+            if not previous.startswith(rules):
+                auth.write_text(rules + previous)
+        configure(node.data, ssl="on", ssl_cert_file=str(tls / "cert.pem"),
+                  ssl_key_file=str(tls / "key.pem"), password_encryption="scram-sha-256")
+        if self.barrier:
+            configure(node.data, shared_preload_libraries="injection_points")
+        super().start(node)
+
+    @staticmethod
+    def host(node):
+        return f"{node.name}.txa4.invalid"
+
+    def endpoint(self, node):
+        return dict(route="direct", host=self.host(node), address="127.0.0.1", port=node.port,
+                    ca=str(self.tls / node.name / "cert.pem"), history_directory=str(node.data / "pg_wal"))
+
+    def declare(self, authority, writer, readers, *, other=()):
+        endpoints = {node.name: self.endpoint(node) for node in (writer, *readers)}
+        endpoints.update(other)
+        history = history_bytes(writer.data / "pg_wal", authority.history.tli).decode("ascii")
+        declaration = dict(format=1, system=authority.system, database=writer.db,
+                           database_oid=authority.database, timeline=authority.history.tli, history=history,
+                           writer=writer.name, readers=[node.name for node in readers], endpoints=endpoints)
+        self.replace_declaration(declaration)
+        return declaration
+
+    def replace_declaration(self, document):
+        with NamedTemporaryFile(dir=self.operator, delete=False, mode="w", encoding="utf-8") as file:
+            json.dump(document, file, sort_keys=True)
+            file.write("\n")
+        os.replace(file.name, self.document)
+
+    def capture(self, request, *, operation=None):
+        with self.client.open(writer=True) as session:
+            result = session.capture(request, operation or f"op-{request}")
+            require(result.outcome == "EXACT", f"capture {request} refused: {result.outcome}")
+            return result.token
+
+    def pause(self, node):
+        with node.connection() as conn:
+            query(conn, "SELECT pg_catalog.pg_wal_replay_pause()")
+        self.wait(node, lambda conn: value(conn, "SELECT pg_catalog.pg_get_wal_replay_pause_state()") == "paused",
+                  "paused replay")
+
+    @staticmethod
+    def resume(node):
+        with node.connection() as conn:
+            query(conn, "SELECT pg_catalog.pg_wal_replay_resume()")
+
+    def promote(self, node):
+        with node.connection() as conn:
+            require(value(conn, "SELECT pg_catalog.pg_promote(true, 20)"), "promotion did not finish")
+        self.ready(node, recovery=False)
+
+    def trace(self, case, session):
+        self.evidence.save("traces", dict(case=case, endpoint=session._endpoint.label,
+                                         backend=session._identity[2], events=session.trace))
+
+
+@contextmanager
+def pooler(fixture, node, executable):
+    root = fixture.path / "pooler"
+    root.mkdir(mode=0o700)
+    port = fixture.allocate_port()
+    with node.connection() as control:
+        user = value(control, "SELECT current_user")
+    users = root / "users.txt"
+    users.write_text(f'"{user}" ""\n')
+    config = root / "pgbouncer.ini"
+    config.write_text(f"""
+[databases]
+session_lab = host=127.0.0.1 port={node.port} dbname={node.db} pool_mode=session
+transaction_lab = host=127.0.0.1 port={node.port} dbname={node.db} pool_mode=transaction
+
+[pgbouncer]
+listen_addr = 127.0.0.1
+listen_port = {port}
+unix_socket_dir =
+auth_type = trust
+auth_file = {users}
+client_tls_sslmode = disable
+server_tls_sslmode = disable
+default_pool_size = 3
+""")
+    with (root / "process.log").open("w") as log:
+        proc = subprocess.Popen([executable, str(config)], stdout=log, stderr=subprocess.STDOUT)
+        try:
+            def connect(database):
+                return closing(psycopg2.connect(host="127.0.0.1", port=port, dbname=database, user=user,
+                                                sslmode="disable", connect_timeout=2))
+
+            for _ in range(50):
+                require(proc.poll() is None, f"PgBouncer exited, see {root / 'process.log'}")
+                try:
+                    with connect("session_lab") as connection:
+                        value(connection, "SELECT 1")
+                    break
+                except psycopg2.OperationalError:
+                    time.sleep(0.1)
+            else:
+                raise RuntimeError("PgBouncer did not open its isolated lab port")
+            yield port, connect
+        finally:
+            proc.terminate()
+            proc.wait(timeout=15)
+

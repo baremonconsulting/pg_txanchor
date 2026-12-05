@@ -127,7 +127,7 @@ def limitation_witnesses(fixture, label, authority, before, after, anchors, rows
     final = replace(after, unsupported=False)
     for anchor, row in zip(anchors, rows, strict=True):
         pre = coverage(designated, initial, anchor)
-        verdict = release(designated, initial, final, anchor) if pre == COVERED else pre
+        verdict = release(designated, initial, final, anchor, pre_snapshot=pre)
         fixture.evidence.save("limitations", dict(case=label, request=anchor.request,
                               verdict=verdict, receipt=row["receipt"]))
         require(verdict == "SATISFIED", f"{label} declared-endpoint witness did not verify")

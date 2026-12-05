@@ -1,0 +1,2 @@
+PASS: T24-cross-request altered to SATISFIED was rejected with false SATISFIED=1
+PASS: direct-RC altered to DIVERGED was rejected with false DIVERGED=1

@@ -39,3 +39,19 @@ Each seed records the source anchors and decoded WAL, sealed archive hashes, bra
 The client proof in TXA-4 covers the initial coverage decision, authority configuration and change detection, production endpoint identity, and token transport. TXA-6 covers token v2 and the bounded history and replay checks under application privileges. TXA-7 reruns the evidence against the C validator with varied fork placement and write load. TXA-8 measures extra WAL in the capture path. [Carried-over acceptance items](../docs/decisions.md#carried-over-acceptance-items)
 
 [TXA-03 result](../evidence/TXA-3/result.md) · [Validation matrix](../docs/validation.md)
+
+## Optional target WAL verification
+
+B6 uses the start and end LSN, low 32 bits of the XID, and microsecond commit time in the exact v2 token. It compares all four fields with a `Transaction/COMMIT` from `pg_get_wal_record_info` on the standby. The lab records each baseline release decision and the optional gate's result. The gate preserves baseline refusals and requires a verified record for a candidate release.
+
+The record check reports `VERIFIED` for an exact match, `RECORD_MISMATCH` for a different record, `WAL_UNKNOWN` for unreadable WAL and `WAL_PRIVILEGE_UNKNOWN` for insufficient SQL privilege. The lab's inspection connections run in autocommit. The MVP continues to use the operator's endpoint designation and the scope in D2. [Decisions](../docs/decisions.md)
+
+Run the focused checks against the pinned installed build with psycopg2. Reserve three consecutive 24-port blocks outside the ephemeral range. The runner exercises promotion and rollback cases, a repeated first transaction from a stopped snapshot, normal standby WAL recycling, and the stock privilege grants.
+
+```bash
+export PG_CONFIG="$TXA_BUILD_ROOT/pg/REL_19_0/bin/pg_config"
+b6_parent=$(mktemp -d /var/tmp/pg_txanchor-b6.XXXXXX)
+python3 -B lab/verify_record_verification.py --root "$b6_parent/run" --port 21480
+```
+
+Set `TXA3_VERIFY_RECORDS=1` for `verify_lineage.sh` to include the optional check in the full debugger matrix. The optional audit reconciles the target WAL rows with the existing scenario observations and the independent writer oracle.

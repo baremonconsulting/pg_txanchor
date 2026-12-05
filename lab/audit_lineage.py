@@ -8,6 +8,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from lineage import ancestry_digest, parse_exact_token, wal_commit_time_us
+from record_verification import MISMATCH, VERIFIED, WAL_UNKNOWN, expected_records
 
 
 CORE = ("T10", "T11", "T12", "T13", "T14", "T15", "T27", "T35")
@@ -193,10 +194,52 @@ def audit_seed(path, summary, writer, measurements):
           views["T15"]["after"]["receiver_tli"] is None, f"{path.name}: multi-hop or archive-only evidence missing")
     if summary["controls"]:
         stats["known_limitation_witnesses"] = check_branch_controls(path, views, wal, cut)
+    if summary.get("verify_records"):
+        stats.update(check_record_proof(path, views, wal))
     stats["source_anchors"] = len(captures)
     stats["source_anchors_timeline_2"] = token_timelines[2]
     stats["source_anchors_timeline_3"] = token_timelines[3]
     return stats, mismatches
+
+
+def check_record_proof(path, views, wal):
+    rows_by_case = rows(path, "record-verification")
+    observed = {(row["case"], row["request"]): row for row in rows_by_case}
+    expected = {}
+    for case, view in views.items():
+        outcomes = view["observations"]
+        wants = expected_records(case, outcomes)
+        if wants:
+            for outcome, want in zip(outcomes, wants, strict=True):
+                if want is not None:
+                    expected[case, outcome["request"]] = (want, outcome["actual"])
+    check(len(observed) == len(rows_by_case) and observed.keys() == expected.keys(),
+          f"{path.name}: incomplete optional record checks")
+
+    counts = Counter()
+    for (case, request), row in observed.items():
+        want, baseline = expected[case, request]
+        result = row["record_verified"]
+        verdict = result["outcome"]
+        check(row["token"] == wal[request]["token"] and row["baseline"] == baseline and
+              row["expected"] == ("verified" if want else "refused"),
+              f"{path.name}/{case}: record proof does not match the observed token")
+        allowed = (VERIFIED,) if want else (MISMATCH, WAL_UNKNOWN)
+        check(verdict in allowed, f"{path.name}/{case}: unexpected WAL verdict {verdict}")
+        if verdict in (VERIFIED, MISMATCH):
+            anchor = parse_exact_token(row["token"])
+            actual = result["observed"]
+            header = dict(start=anchor.start, end=anchor.end, xid=anchor.xid % 2**32,
+                          manager="Transaction", kind="COMMIT")
+            if (actual["manager"], actual["kind"]) == ("Transaction", "COMMIT"):
+                header["commit_time_us"] = anchor.commit_time_us
+            differences = [field for field in header if actual[field] != header[field]]
+            check(differences == result["differences"] and bool(differences) == (verdict == MISMATCH),
+                  f"{path.name}/{case}: decoded record comparison disagrees")
+        gated = verdict if baseline == "SATISFIED" and verdict != VERIFIED else baseline
+        check(row["gated"] == gated, f"{path.name}/{case}: optional gate changed a baseline refusal")
+        counts["target_wal_" + verdict.lower()] += 1
+    return counts
 
 
 def check_foreign_anchor(views, wal, conflict):

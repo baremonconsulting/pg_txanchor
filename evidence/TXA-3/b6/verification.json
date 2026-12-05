@@ -1,0 +1,300 @@
+{
+  "azure_run": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/b6-final.UvS10O",
+  "base_commit": "231fbe5f00316c42f42d16a5fb62a3c4ef88add2",
+  "base_regression": {
+    "cases_passed": 59,
+    "exit_status": 0,
+    "extension_sha256": "bd2f478356813c08320c1474545aa32063ba677943a7cffe83a92f98afbeab2e",
+    "outputs_sha256": {
+      "lab/evidence/txa2-20261205T112402Z.dgkuYu/cases.jsonl": "4a15721c2bb2d06232b02712dcef1a28c0fe79a1eaaac6d01254d8e993205f7c",
+      "lab/evidence/txa2-20261205T112402Z.dgkuYu/exit.status": "ed163d69a09ddc0ffcbdf126a42d5745a93449fa7a39354788e948b7ac795c04",
+      "lab/evidence/txa2-20261205T112402Z.dgkuYu/result.txt": "e1be83cb9b2e3b406a9de9319c2215e47de711552f6bf75694b4fb1f592966a1",
+      "logs/build-identity.txt": "c1c7d0809d784cf92171f393019b545b8848c8deb98f22b9ae461d5dde09fd82",
+      "logs/capture.log": "3e01d6fdfd1d88c673e7ba3250e7dea9a64b119e07c9167eeb3af928b6412fea",
+      "logs/contracts.log": "eefe22a0dcaa9b1e9990f47eaccc9ce73ac7c1585576c09e2fcfcecb1b9242e4",
+      "logs/exit.status": "ed163d69a09ddc0ffcbdf126a42d5745a93449fa7a39354788e948b7ac795c04",
+      "logs/extension.sha256": "adbd1d633aa9065145129d2f23f02e2c559bed99b7446ab3c703cbb7e4bc947c",
+      "logs/installcheck.log": "03daf93fb82e2bebac8c2c1b1d119632eb65ff35d0aedd2da346c03f4c27e115",
+      "logs/replay.log": "be01e1f2d1961570307d30a8a2a7d50c60891ef630b44e433e525a233a0fdeea",
+      "logs/shellcheck.log": "602f8419784cf3389f21393cd71439f685b232fbee961acd411c90b7b460c355"
+    },
+    "physical_replay": {
+      "standby_replay_lsn": "0/047C5AF0",
+      "target_flush_lsn": "0/047C5AF0"
+    },
+    "result": "PASS",
+    "selected_cases": {
+      "B4-G1-C1-bulk": {
+        "case": "B4-G1-C1-bulk",
+        "deletes": 10016,
+        "eligible": 10016,
+        "end": "0/042C3140",
+        "exact": 10016,
+        "independent_preimages": 20032,
+        "inserts": 10016,
+        "released_savepoints": 20032,
+        "result": "PASS",
+        "sessions": 32,
+        "start": "0/03F360F8",
+        "updates": 10016
+      },
+      "B4-no-extra-WAL": {
+        "bytes": 539,
+        "case": "B4-no-extra-WAL",
+        "extra_bytes": 0,
+        "extra_records": 0,
+        "operations": [
+          "insert",
+          "update",
+          "delete"
+        ],
+        "records": 5,
+        "result": "PASS"
+      },
+      "B4-streaming-replay": {
+        "case": "B4-streaming-replay",
+        "end": "0/042C3140",
+        "replay": "0/042C5F10",
+        "result": "PASS",
+        "rows": 20032
+      },
+      "G1-C1": {
+        "case": "G1-C1",
+        "expected": 10016,
+        "result": "PASS",
+        "scan_end": "0/0342D080",
+        "scan_start": "0/0307BEB0",
+        "sessions": 32,
+        "verified": 10016,
+        "with_savepoint": 4992
+      }
+    },
+    "shellcheck_version": "0.9.0",
+    "sql_regression": [
+      "pg_txanchor",
+      "pg_txanchor_capture",
+      "pg_txanchor_dml"
+    ],
+    "unit_tests": 13
+  },
+  "focus": {
+    "cases": [
+      {
+        "case": "T10",
+        "count": 113,
+        "expected": "verified",
+        "outcome": "VERIFIED"
+      },
+      {
+        "case": "T11",
+        "count": 101,
+        "expected": "verified",
+        "outcome": "VERIFIED"
+      },
+      {
+        "case": "T12",
+        "count": 101,
+        "expected": "verified",
+        "outcome": "VERIFIED"
+      },
+      {
+        "case": "T13",
+        "count": 105,
+        "expected": "verified",
+        "outcome": "VERIFIED"
+      },
+      {
+        "case": "T14",
+        "count": 103,
+        "expected": "verified",
+        "outcome": "VERIFIED"
+      },
+      {
+        "case": "T15",
+        "count": 105,
+        "expected": "verified",
+        "outcome": "VERIFIED"
+      },
+      {
+        "case": "T16a-descendant-only",
+        "count": 2,
+        "expected": "verified",
+        "outcome": "VERIFIED"
+      },
+      {
+        "case": "T17b-anchor",
+        "count": 1,
+        "expected": "refused",
+        "outcome": "WAL_UNKNOWN"
+      },
+      {
+        "case": "T17c",
+        "count": 1,
+        "expected": "refused",
+        "outcome": "RECORD_MISMATCH"
+      },
+      {
+        "case": "T17c",
+        "count": 1,
+        "expected": "verified",
+        "outcome": "VERIFIED"
+      },
+      {
+        "case": "T34b",
+        "count": 1,
+        "expected": "refused",
+        "outcome": "RECORD_MISMATCH"
+      },
+      {
+        "case": "T34b",
+        "count": 1,
+        "expected": "verified",
+        "outcome": "VERIFIED"
+      },
+      {
+        "case": "T35-inside",
+        "count": 101,
+        "expected": "verified",
+        "outcome": "VERIFIED"
+      }
+    ],
+    "collision": {
+      "gated": "RECORD_MISMATCH",
+      "original": {
+        "differences": [
+          "commit_time_us"
+        ],
+        "observed": {
+          "commit_time_us": 849785081523151,
+          "end": 9495528,
+          "kind": "COMMIT",
+          "manager": "Transaction",
+          "start": 9495488,
+          "xid": 664
+        },
+        "outcome": "RECORD_MISMATCH",
+        "sqlstate": null
+      },
+      "original_token": "TXA1:v2:exact:7715779373868255633:5:1:664:0/90E3C0:0/90E3E8:849785081158571:e3b0c44298fc1c149afbf4c8996fb924:b6-collision-identical-first",
+      "replacement": {
+        "differences": [],
+        "observed": {
+          "commit_time_us": 849785081523151,
+          "end": 9495528,
+          "kind": "COMMIT",
+          "manager": "Transaction",
+          "start": 9495488,
+          "xid": 664
+        },
+        "outcome": "VERIFIED",
+        "sqlstate": null
+      },
+      "replacement_token": "TXA1:v2:exact:7715779373868255633:5:1:664:0/90E3C0:0/90E3E8:849785081523151:e3b0c44298fc1c149afbf4c8996fb924:b6-collision-identical-first",
+      "xid_and_lsn_coincide": true
+    },
+    "collision_time_difference_us": 364580,
+    "extension_build_run": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/b5-proof.Jkqn3h",
+    "extension_sha256": "cbf6ae9f93c5da68d0c06bbf9414014b84a25d7d1c752fb677e1a3037400f29a",
+    "named_counts": {
+      "target_wal_record_mismatch": 2,
+      "target_wal_verified": 733,
+      "target_wal_wal_unknown": 1
+    },
+    "outputs_sha256": {
+      "focus.log": "b73e1af7026b56ecf31040be05e8be11fb08e96b65e491c3bc416f6d7d2e5c26",
+      "focus/b6-collision/collision.jsonl": "d56f948d71bd117cbaa92ba85bef609d7bd54fbe2f0633f21411af0965d693cc",
+      "focus/b6-collision/oracle.jsonl": "1c61f5a5baef3788944b21a14ac2b8533d7e74c8719ea5269dd6a72a8cd81b99",
+      "focus/b6-named/cases.jsonl": "adc064affbfd4094711f7756dc4a4abc5a2fb236a8f2ed0539fc9b13e81e0048",
+      "focus/b6-named/observations.jsonl": "950875f897113dacdbc526db9459bb5381da374f07f7a4c4a6bd5f72df0d5723",
+      "focus/b6-named/oracle.jsonl": "3a7d71eff1743f5ba13df56ca04a33bce1fba1d2857615ebf1907e3061e00d5a",
+      "focus/b6-named/record-verification.jsonl": "98d09567b48b19d6231079889c42092320a7945164ac063ea21e14d1a81f3a25",
+      "focus/b6-retention/oracle.jsonl": "70f84c68c1c79cf806ace48f9310f54e7bf4687896d603764daea61eef7e9add",
+      "focus/b6-retention/retention.jsonl": "26dd6d552506712180e83c4a99bdafed4815f3a7a9bf2d9bde933d72c7b49b3f",
+      "focus/result.json": "24fd76b7f4fc029eb3a5ab8bbabf6bf6587b7488949f5a4877f661f96b6515ed"
+    },
+    "port": 21480,
+    "result": "PASS",
+    "retention": {
+      "first_missing": {
+        "batch": 1,
+        "elapsed_ms": 1095,
+        "gated": "WAL_UNKNOWN",
+        "record_verified": {
+          "differences": [],
+          "observed": null,
+          "outcome": "WAL_UNKNOWN",
+          "sqlstate": "58P01"
+        },
+        "restartpoints_done": 1,
+        "wal_bytes_advanced": 3144656,
+        "wal_segment_present": false
+      },
+      "last_readable": {
+        "elapsed_ms": 407,
+        "wal_bytes_advanced": 0
+      },
+      "query_latency_us": {
+        "max": 720,
+        "median": 331.5,
+        "p95": 613,
+        "samples": 64
+      },
+      "read_server_files": {
+        "differences": [],
+        "observed": {
+          "commit_time_us": 849785092035143,
+          "end": 11535664,
+          "kind": "COMMIT",
+          "manager": "Transaction",
+          "start": 11535624,
+          "xid": 665
+        },
+        "outcome": "VERIFIED",
+        "sqlstate": null
+      },
+      "settings": {
+        "archive_mode": "off",
+        "checkpoint_timeout": "1h",
+        "max_wal_size": "8MB",
+        "min_wal_size": "2MB",
+        "wal_keep_size": "0",
+        "wal_segment_size": "1MB"
+      },
+      "token": "TXA1:v2:exact:7715779395875781155:5:1:665:0/B00508:0/B00530:849785092035143:e3b0c44298fc1c149afbf4c8996fb924:b6-retention-retention-000",
+      "unprivileged": {
+        "differences": [],
+        "observed": null,
+        "outcome": "WAL_PRIVILEGE_UNKNOWN",
+        "sqlstate": "42501"
+      }
+    },
+    "target_checks": 736
+  },
+  "full_txa3_debugger_matrix": "Pending GitHub Actions",
+  "postgresql": {
+    "binaries_sha256": {
+      "pg_config": "81a8adfe02caca7cb5bf83a9a7e84a1ce260c60adfeefa733d1cf66685931bb0",
+      "pg_waldump": "8d57ace80b713876dd21f11920ba5615c8f64f22565cf9b9e07a8da1e49e02d5",
+      "postgres": "451e2d33ec1af576b6189293e33ef234e358cb416085e5c5317cd2e69dbe7cd2"
+    },
+    "commit": "5c839a2a08b9b87a349be97371fac6c5a2873b10",
+    "release": "19.0"
+  },
+  "prior_focus_runs": [
+    {
+      "finding": "T34b setup copied a late backup to the standby. The shared COMMIT returned WAL_UNKNOWN (58P01).",
+      "result": "FAIL",
+      "root": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/b6-proof.WL7j4J"
+    },
+    {
+      "focus_result_sha256": "025932f5d0c5e6a8459141bd557f1ff8f7c5ca2a7598f08b8103c9738884f9eb",
+      "result": "PASS",
+      "root": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/b6-proof.ryjHQc"
+    }
+  ],
+  "result": "PASS",
+  "source": {
+    "archive_sha256": "af1a7af319f28f676abbb8a4abf91a7ea7cde5adaf7319b4165410955ff50641",
+    "manifest_sha256": "e1f6cd33dda1e841f97460272d3c24890b71469d0241be7155adb86fe03f8292"
+  }
+}

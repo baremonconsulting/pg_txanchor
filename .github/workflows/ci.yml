@@ -96,6 +96,7 @@ jobs:
         env:
           TXA3_GDB_PREFIX: "sudo -n timeout -k 5s 85s"
           TXA3_PRUNE_SUCCESSFUL_FIXTURES: "1"
+          TXA3_VERIFY_RECORDS: "1"
         run: |
           mkdir "$TXA3_INPUT"
           git rev-parse HEAD > "$TXA3_INPUT/source-commit.txt"

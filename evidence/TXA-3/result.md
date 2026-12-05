@@ -1,5 +1,7 @@
 # TXA-03 WAL lineage and authority proof
 
+The B6 standby WAL spike has a separate [Human Review report](b6/result.md).
+
 **G1-C2 and G1-C3 passed at model level on PostgreSQL 19.0.** The Python lineage model uses privileged `pg_stat_recovery` observations. The harness supplies the operator's authority declaration and the anchor's originating branch history and COMMIT start LSN. The WAL oracle independently joins each captured anchor to its original COMMIT record and receipt.
 
 GitHub Actions ran seeds 41031–41050 against 20 independent writer systems. Each core case tracked at least 100 anchors or linked watermarks in every seed. The audit matched 2,530 exact anchors and counted zero false `SATISFIED` and zero false `DIVERGED` results. A separate replay of the audit reproduced both the JSON result and the case table from the downloaded artefact. [Audit](audit.json) · [Case counts](case-counts.tsv)
@@ -50,3 +52,5 @@ The 80 separate limitation witnesses cover T17c and T34b. With those endpoints d
 TXA-4 covers the initial coverage decision, authority declarations and changes, endpoint identity, and token transport. TXA-6 covers token v2, the backend history parser, the two replay positions under application privileges, and privilege boundaries. TXA-7 reruns the matrix against the C validator with varied fork placement and write load. TXA-8 measures extra WAL in the selected capture mode. [Carried-over acceptance items](../../docs/decisions.md#carried-over-acceptance-items)
 
 **Amendments (2026-12-04).** Replaced the evidence from commit `72f7dc4` with the hosted B3 run, scoped the claims to the Python model, and recorded both unsuccessful hosted attempts. [Previous evidence](https://github.com/baremonconsulting/pg_txanchor/blob/72f7dc424115e60bd01ae661eff68319dfb48a96/evidence/TXA-3/result.md)
+
+**Amendment (2026-12-05).** Linked the B6 focused test results and matching source manifest. [B6 evidence](b6/result.md)

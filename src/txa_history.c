@@ -17,7 +17,7 @@ static bool
 read_history(TimeLineID tli, char *buffer)
 {
     char path[MAXPGPATH];
-    struct stat status;
+    struct stat status, after;
     size_t used = 0;
     int flags = O_RDONLY | PG_BINARY | O_NONBLOCK;
     int fd;
@@ -32,7 +32,7 @@ read_history(TimeLineID tli, char *buffer)
         return false;
 
     if (fstat(fd, &status) == 0 && S_ISREG(status.st_mode) &&
-        status.st_size <= TXA_HISTORY_LIMIT)
+        status.st_size > 0 && status.st_size <= TXA_HISTORY_LIMIT)
     {
         while (used < TXA_HISTORY_LIMIT + 1)
         {
@@ -44,7 +44,15 @@ read_history(TimeLineID tli, char *buffer)
                 break;
             if (count == 0)
             {
-                ok = used != 0 && memchr(buffer, '\0', used) == NULL;
+                ok = used == (size_t) status.st_size &&
+                    memchr(buffer, '\0', used) == NULL &&
+                    lstat(path, &after) == 0 &&
+                    status.st_dev == after.st_dev && status.st_ino == after.st_ino &&
+                    status.st_size == after.st_size &&
+                    status.st_mtim.tv_sec == after.st_mtim.tv_sec &&
+                    status.st_mtim.tv_nsec == after.st_mtim.tv_nsec &&
+                    status.st_ctim.tv_sec == after.st_ctim.tv_sec &&
+                    status.st_ctim.tv_nsec == after.st_ctim.tv_nsec;
                 break;
             }
             used += count;
@@ -108,21 +116,37 @@ parse_fork(const char *line, TimeLineID *parent, XLogRecPtr *position)
     return true;
 }
 
-static bool
-hash_forks(char *line, TimeLineID tli, pg_cryptohash_ctx *hash,
-           XLogRecPtr *branch_start)
+/*
+ * Use only fixed pg_wal history filenames and expose only parsed intervals.
+ * The current descendant's complete history also supplies its ancestors.
+ */
+bool
+txa_history_read(TimeLineID tli, TxaHistory *history)
 {
+    char *raw;
+    char *line;
     TimeLineID last_tli = 0;
     XLogRecPtr last_end = InvalidXLogRecPtr;
+    bool ok = false;
 
-    while (line != NULL)
+    *history = (TxaHistory) { .tli = tli };
+    if (tli == 0)
+        return false;
+    if (tli == 1)
+        return true;
+
+    raw = palloc(TXA_HISTORY_LIMIT + 1);
+    if (!read_history(tli, raw))
+        goto done;
+
+    /* A valid line needs at least a TLI, a separator and an LSN. */
+    history->forks = palloc((strlen(raw) / 5 + 1) * sizeof(TxaFork));
+    for (line = raw; line != NULL;)
     {
         char *next = strchr(line, '\n');
         char *end = next ? next : line + strlen(line);
         TimeLineID parent;
         XLogRecPtr position;
-        char entry[32];
-        int size;
 
         if (next)
             next++;
@@ -130,68 +154,89 @@ hash_forks(char *line, TimeLineID tli, pg_cryptohash_ctx *hash,
             end--;
         *end = '\0';
         line += strspn(line, " \t\r");
-        if (*line == '\0' || *line == '#')
+        if (*line != '\0' && *line != '#')
         {
-            line = next;
-            continue;
+            if (!parse_fork(line, &parent, &position) || parent >= tli ||
+                (last_tli == 0 ? parent != 1 : parent <= last_tli) ||
+                XLogRecPtrIsInvalid(position) || position < last_end)
+                goto done;
+            history->forks[history->count++] = (TxaFork) { parent, position };
+            last_tli = parent;
+            last_end = position;
         }
-        if (!parse_fork(line, &parent, &position) || parent >= tli ||
-            (last_tli == 0 ? parent != 1 : parent <= last_tli) ||
-            XLogRecPtrIsInvalid(position) || position < last_end)
-            return false;
-
-        size = snprintf(entry, sizeof(entry), "%s%u:%08X%08X",
-                        last_tli == 0 ? "" : ";", parent, LSN_FORMAT_ARGS(position));
-        if (size < 0 || size >= sizeof(entry) ||
-            pg_cryptohash_update(hash, (const uint8 *) entry, size) != 0)
-            return false;
-        last_tli = parent;
-        last_end = position;
         line = next;
     }
+    ok = history->count > 0;
 
-    *branch_start = last_end;
-    return last_tli != 0;
+done:
+    pfree(raw);
+    if (!ok && history->forks)
+    {
+        pfree(history->forks);
+        history->forks = NULL;
+        history->count = 0;
+    }
+    return ok;
 }
 
-/* Read only at arm. The commit callback uses the saved digest and branch floor. */
 bool
-txa_history_digest(TimeLineID tli, char digest[TXA_ANCESTRY_HEX_LEN + 1],
-                   XLogRecPtr *branch_start)
+txa_history_branch(const TxaHistory *history, TimeLineID tli,
+                   XLogRecPtr *start, XLogRecPtr *end, int *prefix)
+{
+    *start = InvalidXLogRecPtr;
+    for (int i = 0; i < history->count; i++)
+    {
+        if (history->forks[i].tli == tli)
+        {
+            *end = history->forks[i].end;
+            *prefix = i;
+            return true;
+        }
+        *start = history->forks[i].end;
+    }
+
+    if (history->tli != tli)
+        return false;
+    *end = PG_UINT64_MAX;
+    *prefix = history->count;
+    return true;
+}
+
+bool
+txa_history_hash(const TxaHistory *history, int prefix,
+                 char digest[TXA_ANCESTRY_HEX_LEN + 1])
 {
     static const char hex[] = "0123456789abcdef";
     pg_cryptohash_ctx *hash;
     uint8 bytes[PG_SHA256_DIGEST_LENGTH];
-    char *raw;
     bool ok;
 
-    if (tli == 0)
-        return false;
-    if (tli == 1)
+    Assert(prefix >= 0 && prefix <= history->count);
+    if (prefix == 0)
     {
         memcpy(digest, "e3b0c44298fc1c149afbf4c8996fb924", TXA_ANCESTRY_HEX_LEN + 1);
-        *branch_start = InvalidXLogRecPtr;
         return true;
     }
 
-    raw = palloc(TXA_HISTORY_LIMIT + 1);
-    ok = read_history(tli, raw);
-    if (ok)
+    hash = pg_cryptohash_create(PG_SHA256);
+    if (hash == NULL)
+        return false;
+    ok = pg_cryptohash_init(hash) == 0;
+    for (int i = 0; ok && i < prefix; i++)
     {
-        hash = pg_cryptohash_create(PG_SHA256);
-        if (hash == NULL)
-            ok = false;
-        else
-        {
-            ok = pg_cryptohash_init(hash) == 0 && hash_forks(raw, tli, hash, branch_start) &&
-                pg_cryptohash_final(hash, bytes, sizeof(bytes)) == 0;
-            pg_cryptohash_free(hash);
-        }
-    }
-    pfree(raw);
+        char entry[32];
+        int size = snprintf(entry, sizeof(entry), "%s%u:%08X%08X",
+                            i == 0 ? "" : ";", history->forks[i].tli,
+                            LSN_FORMAT_ARGS(history->forks[i].end));
 
+        ok = size > 0 && size < sizeof(entry) &&
+            pg_cryptohash_update(hash, (const uint8 *) entry, size) == 0;
+    }
+    ok = ok && pg_cryptohash_final(hash, bytes, sizeof(bytes)) == 0;
+    pg_cryptohash_free(hash);
     if (!ok)
         return false;
+
     for (int i = 0; i < TXA_ANCESTRY_HEX_LEN / 2; i++)
     {
         digest[2 * i] = hex[bytes[i] >> 4];
@@ -199,4 +244,22 @@ txa_history_digest(TimeLineID tli, char digest[TXA_ANCESTRY_HEX_LEN + 1],
     }
     digest[TXA_ANCESTRY_HEX_LEN] = '\0';
     return true;
+}
+
+/* Read only at arm. The commit callback uses the saved digest and branch floor. */
+bool
+txa_history_digest(TimeLineID tli, char digest[TXA_ANCESTRY_HEX_LEN + 1],
+                   XLogRecPtr *branch_start)
+{
+    TxaHistory history;
+    bool ok;
+
+    if (!txa_history_read(tli, &history))
+        return false;
+    *branch_start = history.count == 0 ? InvalidXLogRecPtr :
+        history.forks[history.count - 1].end;
+    ok = txa_history_hash(&history, history.count, digest);
+    if (history.forks)
+        pfree(history.forks);
+    return ok;
 }

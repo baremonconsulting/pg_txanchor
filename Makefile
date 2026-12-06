@@ -1,5 +1,5 @@
 MODULE_big = pg_txanchor
-OBJS = src/pg_txanchor.o src/txa_dml.o src/txa_history.o
+OBJS = src/pg_txanchor.o src/txa_dml.o src/txa_history.o src/txa_validation.o
 EXTENSION = pg_txanchor
 DATA = sql/pg_txanchor--0.1.0.sql \
 	sql/pg_txanchor--0.2.0.sql \
@@ -7,7 +7,8 @@ DATA = sql/pg_txanchor--0.1.0.sql \
 	sql/pg_txanchor--0.3.0.sql \
 	sql/pg_txanchor--0.2.0--0.3.0.sql \
 	sql/pg_txanchor--0.4.0.sql \
-	sql/pg_txanchor--0.3.0--0.4.0.sql
+	sql/pg_txanchor--0.3.0--0.4.0.sql \
+	sql/pg_txanchor--0.4.0--0.5.0.sql
 REGRESS =
 REGRESS_OPTS = --inputdir=test --schedule=test/serial_schedule
 

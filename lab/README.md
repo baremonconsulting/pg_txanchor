@@ -45,7 +45,7 @@ COMMIT;
 SELECT txanchor.take_commit_token('request-1');
 ```
 
-Check for `ARMED` before using application DML capture. Versions 0.3.0 and 0.4.0 accept
+Check for `ARMED` before using application DML capture. Versions 0.3.0 through 0.5.0 accept
 direct `INSERT ... VALUES` or `DEFAULT VALUES`, single-table `UPDATE` and
 single-table `DELETE` on ordinary permanent heaps. The probe checks the
 original relation, the single executed target, the expressions and the
@@ -70,13 +70,13 @@ it. Savepoint rollback, 2PC, an ineligible receipt table and asynchronous
 commits are refused. Abort and durability outcomes follow the existing
 transaction lifecycle.
 
-The schema and API are restricted by default. Grant schema usage and only the four API functions to the designated client role. `capture_write` runs as the extension owner with a fixed `search_path` to insert into the protected table. Keep direct table access and DDL with the operator.
+The schema and API are restricted by default. See the [candidate role grants](#direct-read-candidate) for the application and diagnostics interfaces.
 
 ### Exact token v2
 
 The 0.4.0 SQL upgrade selects v2 capture. Existing 0.2.0 and 0.3.0
-installations issue their existing v1 tokens until upgrade. The model
-validator returns `INVALID_TOKEN` for v1 input.
+installations issue their existing v1 tokens until upgrade. The candidate
+validator and reference client return `UNSUPPORTED` for bounded v1 tokens.
 
 ```text
 TXA1:v2:exact:<system-id>:<db-oid>:<insertion-tli>:<xid8>:<commit-start>:<commit-end>:<commit-time-us>:<ancestry>:<request-id>
@@ -104,3 +104,78 @@ ancestry digest with the decoded WAL and writer history.
 The paired WAL test compares armed and unarmed application writes. T12a and
 T12b also match the completed replay end on separate paused inclusive recovery
 targets. [Evidence and recorded commands](../evidence/TXA-2/result.md)
+
+## Direct read candidate
+
+Version 0.5.0 adds local validation and a reference client for operator-designated
+direct PostgreSQL 19 writer and standby endpoints. Use node-specific TLS certificates
+and an operator-owned authority file. The file names the writer, eligible readers,
+database, system identifier and current writer history. Each direct endpoint entry
+contains its route, DNS name, address, port and absolute CA path. The validator reads
+the standby history inside PostgreSQL.
+
+Provision the following roles as the extension owner after `CREATE EXTENSION`
+or `ALTER EXTENSION pg_txanchor UPDATE`. Give the application login membership in
+`txanchor_client`. Give administrators who need the history API membership in
+`txanchor_diagnostics`.
+
+```sql
+CREATE ROLE txanchor_client NOLOGIN;
+CREATE ROLE txanchor_diagnostics NOLOGIN;
+GRANT USAGE ON SCHEMA txanchor TO txanchor_client, txanchor_diagnostics;
+GRANT EXECUTE ON FUNCTION txanchor.probe_version(), txanchor.capabilities(),
+    txanchor.arm(text), txanchor.capture_write(text, text, text),
+    txanchor.take_commit_token(text), txanchor.validate(text) TO txanchor_client;
+GRANT SELECT (request_id, op_id, full_xid) ON txanchor.capture_receipts TO txanchor_client;
+GRANT EXECUTE ON FUNCTION txanchor.history() TO txanchor_diagnostics;
+```
+
+`validate(token)` runs with the caller's privileges. It returns a local outcome,
+target identity, two paired replay positions and the normalized history used in
+the check. Local `COVERED` confirms the complete v2 COMMIT interval on the
+target's completed replay prefix. A NULL token requests an observation only.
+History reads are limited to 64 KiB from the current timeline's history file.
+`history()` provides current local history to the diagnostics role on writers
+and standbys. `capabilities()` reports the installed candidate library profile.
+
+The client uses the operator's authority and the same authenticated physical
+connection throughout the attempt. It checks completed coverage before acquiring
+a fresh READ COMMITTED or REPEATABLE READ snapshot. For a compatible standby
+behind the anchor, it can first issue a bounded standalone `WAIT FOR LSN`. It
+holds the receipt until replay through the latest started record, the connection
+and the operator's authority pass the final check. `protected_read` returns the
+receipt only with `SATISFIED`.
+
+Use `lab/direct_client.py` with `lab/direct_authority.py`. The reference client
+expects the authority file in format 1 with `writer`, `readers`, `database`,
+`system`, `database_oid`, `timeline`, `history` and `endpoints` fields. The
+operator account owns the file and its directory. Give the service client read
+access and provision its PostgreSQL password file separately.
+
+
+For a service with a provisioned authority file and PostgreSQL login, run from
+the repository with `PYTHONPATH=lab`. The environment variables in this example
+identify the operator account, authority file, client login and password file.
+
+```python
+from os import environ
+
+from direct_authority import AuthorityFile
+from direct_client import DirectClient
+
+authority = AuthorityFile(environ['TXA_AUTHORITY_FILE'],
+                          operator_uid=int(environ['TXA_OPERATOR_UID']))
+client = DirectClient(authority, user=environ['TXA_USER'], passfile=environ['TXA_PASSFILE'])
+with client.open(writer=True) as writer:
+    capture = writer.capture('request-1', 'op-1')
+if capture.outcome == 'EXACT':
+    with client.open('reader') as reader:
+        result = reader.protected_read('request-1', capture.token, wait_ms=500)
+    if result.outcome == 'SATISFIED':
+        print(result.receipt)
+```
+
+Run `python3 lab/verify_candidate.py --help` for the targeted installation, privilege
+and history checks. Run `python3 lab/verify_direct_protocol.py --help` for the stock
+and replay-barrier suites and `python3 lab/audit_direct_protocol.py --help` for their
+evidence checks.

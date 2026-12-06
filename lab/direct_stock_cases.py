@@ -402,10 +402,10 @@ def stale_snapshots(fixture, writer, reader):
         before = value(connection, "SELECT pg_current_snapshot()::text")
         fixture.resume(reader)
         fixture.await_replay(reader, anchor.end, anchor.timeline)
-        observation = session._observe("stale_control")
+        observation, local = session._observe("stale_control", token)
         declaration = fixture.client.authority_file.load()
         ready = coverage(declaration.authority, observation, anchor)
-        require(ready == COVERED, ready)
+        require(ready == local == COVERED, (ready, local))
         snapshot, present = query(connection, """
             SELECT pg_current_snapshot()::text, EXISTS (
                 SELECT FROM txanchor.capture_receipts WHERE request_id=%s
@@ -457,7 +457,8 @@ def advances_during_history(fixture, writer, reader):
 
     def advance_between_samples(session, phase, details):
         if phase == "before_history" and details["stage"] == "initial" and not phases:
-            phases.append(details["completed"].end)
+            with reader.connection() as control:
+                phases.append(lsn(value(control, "SELECT pg_last_wal_replay_lsn()::text")))
             fixture.resume(reader)
             fixture.await_replay(reader, anchor.end, anchor.timeline)
 

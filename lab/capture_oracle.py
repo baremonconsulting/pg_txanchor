@@ -128,7 +128,7 @@ class Lab:
              extension, prepared) = settings
             require(Path(actual_dir).resolve() == self.data_dir and actual_port == self.port,
                     f"wrong lab server: {settings}")
-            require(not recovery and version_number == 190000 and extension == "0.4.0" and
+            require(not recovery and version_number == 190000 and extension in {"0.4.0", "0.5.0"} and
                     actual_fsync == ("on" if fsync else "off") and wal_level == "replica",
                     f"unexpected lab settings: {settings}")
             query(control, "CREATE EXTENSION IF NOT EXISTS pg_walinspect WITH SCHEMA public")

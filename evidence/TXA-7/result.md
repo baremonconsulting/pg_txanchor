@@ -85,3 +85,11 @@ python3 -B lab/audit_direct_protocol.py --stock "$TXA7_ROOT/direct" --barrier "$
 [Replay witnesses](final/replay-witnesses.json) · [Production workload and fault results](final/runtime-audit.json) ·
 [TLC audit](final/model-audit.json) · [TLC traces](final/model-witnesses.txt.gz) ·
 [Failed fixture attempts](failures/summary.json) · [Evidence hashes](SHA256SUMS)
+
+## Amendments
+
+On 6 December 2026, [the first PR CI run](https://github.com/baremonconsulting/pg_txanchor/actions/runs/47698149808)
+stopped in T15 because the base lineage fixture lacked the replay-pause method
+used for archive inspection. The base fixture now provides the same pause and
+confirmation used by the direct client fixture. The archive-only case uses
+that operation after verifying replay through the expected record.

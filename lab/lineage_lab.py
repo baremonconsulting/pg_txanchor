@@ -178,6 +178,12 @@ class Fixture:
             time.sleep(0.1)
         raise RuntimeError(f"BLOCKED: {node.name} did not reach {description}") from error
 
+    def pause(self, node):
+        with node.connection() as conn:
+            query(conn, "SELECT pg_catalog.pg_wal_replay_pause()")
+        self.wait(node, lambda conn: value(conn, "SELECT pg_catalog.pg_get_wal_replay_pause_state()") == "paused",
+                  "paused replay")
+
     def await_replay(self, node, end, tli=None):
         def replayed(conn):
             status = observe(node, conn)

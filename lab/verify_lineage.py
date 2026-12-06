@@ -9,6 +9,7 @@ import socket
 import traceback
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 
@@ -38,15 +39,22 @@ def initial_writer(fixture, seed, count, losses):
         lab.warm(marker_conn)
         start = value(observer, INSERT_SQL)
         attempts = []
-        for i in range(count - 1):
-            attempts.append(lab.positive(writer, observer, "common", f"common-{i:03d}",
-                                         savepoints=seed.randrange(2), payload="p" * seed.randrange(13, 420)))
+        write_load = getattr(fixture, "write_load", None)
+        with (write_load(w) if write_load is not None else nullcontext()):
+            for i in range(count - 1):
+                attempts.append(lab.positive(writer, observer, "common", f"common-{i:03d}",
+                                             savepoints=seed.randrange(2), payload="p" * seed.randrange(13, 420)))
         marker = lab.attempt(marker_conn, "marker", "marker")
         lab.begin(marker_conn, marker)
         lab.write(marker_conn, marker)
         marker.top = xid(marker_conn)
-        attempts.append(lab.positive(writer, observer, "common", "fork", payload="fork witness"))
-        fork = lsn(value(observer, INSERT_SQL))
+        capture_fork = getattr(fixture, "capture_fork", None)
+        if capture_fork is None:
+            attempts.append(lab.positive(writer, observer, "common", "fork", payload="fork witness"))
+            fork = lsn(value(observer, INSERT_SQL))
+        else:
+            attempt, fork = capture_fork(lab, writer, observer)
+            attempts.append(attempt)
         fixture.await_replay(stale, fork, 1)
         with stale.connection() as conn:
             query(conn, "SELECT pg_wal_replay_pause()")
@@ -67,6 +75,9 @@ def initial_writer(fixture, seed, count, losses):
         anchors = decode(lab, observer, attempts + lost, start, end)
         common, excluded = anchors[:count], anchors[count:]
         need_oracle(common[-1].end == fork, "last common COMMIT did not end at the selected cutoff")
+        verify_placement = getattr(fixture, "verify_fork_placement", None)
+        if verify_placement is not None:
+            verify_placement(common[-1])
         first = query(observer, """
             SELECT start_lsn, end_lsn, resource_manager, record_type, xid::text
             FROM pg_get_wal_records_info(%s, %s)
@@ -292,6 +303,10 @@ def run_scenario(fixture, random_seed, count, controls):
     final = fixture.authority(reader, [archive_only])
     sample = fixture.await_replay(archive_only, latest[-1].end, 3)
     require(sample.receiver_tli is None, "T15 unexpectedly used a WAL receiver")
+    if fixture.verify_records:
+        # Keep the archive tail in place while pg_walinspect opens it.
+        # Startup can otherwise replace the same tail file between attempts.
+        fixture.pause(archive_only)
     observe_lossy(fixture, "T15", archive_only, final, common, lost, new + latest)
     fixture.stop(archive_only)
     fixture.stop(reader)

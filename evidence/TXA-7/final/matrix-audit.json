@@ -1,0 +1,90 @@
+{
+  "cases": {
+    "T10": 2315,
+    "T11": 2315,
+    "T12": 2315,
+    "T13": 2395,
+    "T14": 2355,
+    "T14-before-switch": 2029,
+    "T15": 2395,
+    "T16": 40,
+    "T16a-descendant-only": 40,
+    "T16a-unproved": 40,
+    "T16b": 40,
+    "T16c": 40,
+    "T16d": 40,
+    "T17a": 2029,
+    "T17b": 40,
+    "T17b-anchor": 20,
+    "T17c": 40,
+    "T23": 2029,
+    "T23-designated": 2029,
+    "T23-undesignated": 2029,
+    "T27": 2029,
+    "T34": 20,
+    "T34b": 40,
+    "T35-inside": 2029,
+    "T35-race": 2029,
+    "T35-stale": 2315
+  },
+  "completed_only_false_accepts": 2029,
+  "eligible_refusals": 0,
+  "false_diverged": 0,
+  "false_satisfied": 0,
+  "isolations": {
+    "read committed": 8415,
+    "repeatable read": 8343
+  },
+  "numeric_false_accepts": {
+    "T11": 286,
+    "T12": 286,
+    "T13": 286,
+    "T14": 286,
+    "T15": 286
+  },
+  "observations": 33037,
+  "outcomes": {
+    "AUTHORITY_UNKNOWN": 4138,
+    "CLUSTER_MISMATCH": 2029,
+    "DIVERGED": 1430,
+    "HISTORY_UNKNOWN": 260,
+    "INVALID_TOKEN": 2029,
+    "SATISFIED": 16758,
+    "TOPOLOGY_CHANGED": 6373,
+    "UNSUPPORTED": 20
+  },
+  "placements": {
+    "page-end": 7,
+    "segment-after": 6,
+    "segment-before": 7
+  },
+  "result": "PASS",
+  "seeds": [
+    43002,
+    43003,
+    43004,
+    43005,
+    43006,
+    43007,
+    43008,
+    43009,
+    43010,
+    43011,
+    43012,
+    43013,
+    43014,
+    43015,
+    43016,
+    43017,
+    43018,
+    43019,
+    43020,
+    43021
+  ],
+  "source_manifest_sha256": "1f861b3b91695ca759ba4b5c47b0340db4dae6193d9cb8f9db3b1606a46114b6",
+  "target_record_checks": {
+    "target_wal_record_mismatch": 44,
+    "target_wal_verified": 16798,
+    "target_wal_wal_unknown": 16
+  }
+}

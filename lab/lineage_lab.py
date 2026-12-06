@@ -294,7 +294,12 @@ def observational_read(fixture, label, node, authority, anchors, expected, *, ga
         before = observe(node, conn, history_dir, unsupported)
         initial = [coverage(authority, before, anchor) if anchor.watermark else
                    coverage_token(authority, before, anchor.token) for anchor in anchors]
-        if gate:
+        reference_read = getattr(fixture, "reference_read", None)
+        if reference_read is not None:
+            reference_read(label, node, authority, anchors, expected, before=before, gate=gate,
+                           history_dir=history_dir, unsupported=unsupported, marker=marker,
+                           missing_receipts=missing_receipts)
+        elif gate:
             gate()
         query(conn, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         snapshot, time_seen = query(conn, "SELECT pg_current_snapshot()::text, clock_timestamp()::text")[0]

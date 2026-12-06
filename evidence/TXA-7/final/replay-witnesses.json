@@ -1,0 +1,942 @@
+[
+  {
+    "numeric_controls": [
+      {
+        "accepts_missing": 16,
+        "case": "T11"
+      },
+      {
+        "accepts_missing": 16,
+        "case": "T12"
+      },
+      {
+        "accepts_missing": 16,
+        "case": "T14"
+      },
+      {
+        "accepts_missing": 16,
+        "case": "T13"
+      },
+      {
+        "accepts_missing": 16,
+        "case": "T15"
+      }
+    ],
+    "placement": {
+      "boundary": 11632640,
+      "case": "page-end",
+      "end": 11632640,
+      "start": 11632600
+    },
+    "seed": 43002,
+    "t14": {
+      "completed": 1,
+      "kind": "CHECKPOINT_SHUTDOWN",
+      "received": 2,
+      "started": 1,
+      "switch_end": "0/00B18098",
+      "switch_start": "0/00B18018"
+    },
+    "t35": {
+      "completed": "0/B18000",
+      "completed_tli": 1,
+      "fork": "0/B18000",
+      "marker": "s43002-marker",
+      "started": "0/B18040",
+      "started_tli": 1
+    }
+  },
+  {
+    "numeric_controls": [
+      {
+        "accepts_missing": 16,
+        "case": "T11"
+      },
+      {
+        "accepts_missing": 16,
+        "case": "T12"
+      },
+      {
+        "accepts_missing": 16,
+        "case": "T14"
+      },
+      {
+        "accepts_missing": 16,
+        "case": "T13"
+      },
+      {
+        "accepts_missing": 16,
+        "case": "T15"
+      }
+    ],
+    "placement": {
+      "boundary": 12582912,
+      "case": "segment-before",
+      "end": 12581600,
+      "start": 12581560
+    },
+    "seed": 43003,
+    "t14": {
+      "completed": 1,
+      "kind": "CHECKPOINT_SHUTDOWN",
+      "received": 2,
+      "started": 1,
+      "switch_end": "0/00BFFB60",
+      "switch_start": "0/00BFFAE0"
+    },
+    "t35": {
+      "completed": "0/BFFAE0",
+      "completed_tli": 1,
+      "fork": "0/BFFAE0",
+      "marker": "s43003-marker",
+      "started": "0/BFFB08",
+      "started_tli": 1
+    }
+  },
+  {
+    "numeric_controls": [
+      {
+        "accepts_missing": 16,
+        "case": "T11"
+      },
+      {
+        "accepts_missing": 16,
+        "case": "T12"
+      },
+      {
+        "accepts_missing": 16,
+        "case": "T14"
+      },
+      {
+        "accepts_missing": 16,
+        "case": "T13"
+      },
+      {
+        "accepts_missing": 16,
+        "case": "T15"
+      }
+    ],
+    "placement": {
+      "boundary": 12582912,
+      "case": "segment-after",
+      "end": 12583392,
+      "start": 12583352
+    },
+    "seed": 43004,
+    "t14": {
+      "completed": 1,
+      "kind": "CHECKPOINT_SHUTDOWN",
+      "received": 2,
+      "started": 1,
+      "switch_end": "0/00C00260",
+      "switch_start": "0/00C001E0"
+    },
+    "t35": {
+      "completed": "0/C001E0",
+      "completed_tli": 1,
+      "fork": "0/C001E0",
+      "marker": "s43004-marker",
+      "started": "0/C00208",
+      "started_tli": 1
+    }
+  },
+  {
+    "numeric_controls": [
+      {
+        "accepts_missing": 16,
+        "case": "T11"
+      },
+      {
+        "accepts_missing": 16,
+        "case": "T12"
+      },
+      {
+        "accepts_missing": 16,
+        "case": "T14"
+      },
+      {
+        "accepts_missing": 16,
+        "case": "T13"
+      },
+      {
+        "accepts_missing": 16,
+        "case": "T15"
+      }
+    ],
+    "placement": {
+      "boundary": 11616256,
+      "case": "page-end",
+      "end": 11616256,
+      "start": 11616216
+    },
+    "seed": 43005,
+    "t14": {
+      "completed": 1,
+      "kind": "CHECKPOINT_SHUTDOWN",
+      "received": 2,
+      "started": 1,
+      "switch_end": "0/00B14098",
+      "switch_start": "0/00B14018"
+    },
+    "t35": {
+      "completed": "0/B14000",
+      "completed_tli": 1,
+      "fork": "0/B14000",
+      "marker": "s43005-marker",
+      "started": "0/B14040",
+      "started_tli": 1
+    }
+  },
+  {
+    "numeric_controls": [
+      {
+        "accepts_missing": 13,
+        "case": "T11"
+      },
+      {
+        "accepts_missing": 13,
+        "case": "T12"
+      },
+      {
+        "accepts_missing": 13,
+        "case": "T14"
+      },
+      {
+        "accepts_missing": 13,
+        "case": "T13"
+      },
+      {
+        "accepts_missing": 13,
+        "case": "T15"
+      }
+    ],
+    "placement": {
+      "boundary": 12582912,
+      "case": "segment-before",
+      "end": 12581600,
+      "start": 12581560
+    },
+    "seed": 43006,
+    "t14": {
+      "completed": 1,
+      "kind": "CHECKPOINT_SHUTDOWN",
+      "received": 2,
+      "started": 1,
+      "switch_end": "0/00BFFB60",
+      "switch_start": "0/00BFFAE0"
+    },
+    "t35": {
+      "completed": "0/BFFAE0",
+      "completed_tli": 1,
+      "fork": "0/BFFAE0",
+      "marker": "s43006-marker",
+      "started": "0/BFFB08",
+      "started_tli": 1
+    }
+  },
+  {
+    "numeric_controls": [
+      {
+        "accepts_missing": 15,
+        "case": "T11"
+      },
+      {
+        "accepts_missing": 15,
+        "case": "T12"
+      },
+      {
+        "accepts_missing": 15,
+        "case": "T14"
+      },
+      {
+        "accepts_missing": 15,
+        "case": "T13"
+      },
+      {
+        "accepts_missing": 15,
+        "case": "T15"
+      }
+    ],
+    "placement": {
+      "boundary": 12582912,
+      "case": "segment-after",
+      "end": 12583392,
+      "start": 12583352
+    },
+    "seed": 43007,
+    "t14": {
+      "completed": 1,
+      "kind": "CHECKPOINT_SHUTDOWN",
+      "received": 2,
+      "started": 1,
+      "switch_end": "0/00C00260",
+      "switch_start": "0/00C001E0"
+    },
+    "t35": {
+      "completed": "0/C001E0",
+      "completed_tli": 1,
+      "fork": "0/C001E0",
+      "marker": "s43007-marker",
+      "started": "0/C00208",
+      "started_tli": 1
+    }
+  },
+  {
+    "numeric_controls": [
+      {
+        "accepts_missing": 15,
+        "case": "T11"
+      },
+      {
+        "accepts_missing": 15,
+        "case": "T12"
+      },
+      {
+        "accepts_missing": 15,
+        "case": "T14"
+      },
+      {
+        "accepts_missing": 15,
+        "case": "T13"
+      },
+      {
+        "accepts_missing": 15,
+        "case": "T15"
+      }
+    ],
+    "placement": {
+      "boundary": 11616256,
+      "case": "page-end",
+      "end": 11616256,
+      "start": 11616216
+    },
+    "seed": 43008,
+    "t14": {
+      "completed": 1,
+      "kind": "CHECKPOINT_SHUTDOWN",
+      "received": 2,
+      "started": 1,
+      "switch_end": "0/00B14098",
+      "switch_start": "0/00B14018"
+    },
+    "t35": {
+      "completed": "0/B14000",
+      "completed_tli": 1,
+      "fork": "0/B14000",
+      "marker": "s43008-marker",
+      "started": "0/B14040",
+      "started_tli": 1
+    }
+  },
+  {
+    "numeric_controls": [
+      {
+        "accepts_missing": 15,
+        "case": "T11"
+      },
+      {
+        "accepts_missing": 15,
+        "case": "T12"
+      },
+      {
+        "accepts_missing": 15,
+        "case": "T14"
+      },
+      {
+        "accepts_missing": 15,
+        "case": "T13"
+      },
+      {
+        "accepts_missing": 15,
+        "case": "T15"
+      }
+    ],
+    "placement": {
+      "boundary": 12582912,
+      "case": "segment-before",
+      "end": 12581600,
+      "start": 12581560
+    },
+    "seed": 43009,
+    "t14": {
+      "completed": 1,
+      "kind": "CHECKPOINT_SHUTDOWN",
+      "received": 2,
+      "started": 1,
+      "switch_end": "0/00BFFB60",
+      "switch_start": "0/00BFFAE0"
+    },
+    "t35": {
+      "completed": "0/BFFAE0",
+      "completed_tli": 1,
+      "fork": "0/BFFAE0",
+      "marker": "s43009-marker",
+      "started": "0/BFFB08",
+      "started_tli": 1
+    }
+  },
+  {
+    "numeric_controls": [
+      {
+        "accepts_missing": 13,
+        "case": "T11"
+      },
+      {
+        "accepts_missing": 13,
+        "case": "T12"
+      },
+      {
+        "accepts_missing": 13,
+        "case": "T14"
+      },
+      {
+        "accepts_missing": 13,
+        "case": "T13"
+      },
+      {
+        "accepts_missing": 13,
+        "case": "T15"
+      }
+    ],
+    "placement": {
+      "boundary": 12582912,
+      "case": "segment-after",
+      "end": 12583392,
+      "start": 12583352
+    },
+    "seed": 43010,
+    "t14": {
+      "completed": 1,
+      "kind": "CHECKPOINT_SHUTDOWN",
+      "received": 2,
+      "started": 1,
+      "switch_end": "0/00C00260",
+      "switch_start": "0/00C001E0"
+    },
+    "t35": {
+      "completed": "0/C001E0",
+      "completed_tli": 1,
+      "fork": "0/C001E0",
+      "marker": "s43010-marker",
+      "started": "0/C00208",
+      "started_tli": 1
+    }
+  },
+  {
+    "numeric_controls": [
+      {
+        "accepts_missing": 13,
+        "case": "T11"
+      },
+      {
+        "accepts_missing": 13,
+        "case": "T12"
+      },
+      {
+        "accepts_missing": 13,
+        "case": "T14"
+      },
+      {
+        "accepts_missing": 13,
+        "case": "T13"
+      },
+      {
+        "accepts_missing": 13,
+        "case": "T15"
+      }
+    ],
+    "placement": {
+      "boundary": 11616256,
+      "case": "page-end",
+      "end": 11616256,
+      "start": 11616216
+    },
+    "seed": 43011,
+    "t14": {
+      "completed": 1,
+      "kind": "CHECKPOINT_SHUTDOWN",
+      "received": 2,
+      "started": 1,
+      "switch_end": "0/00B14098",
+      "switch_start": "0/00B14018"
+    },
+    "t35": {
+      "completed": "0/B14000",
+      "completed_tli": 1,
+      "fork": "0/B14000",
+      "marker": "s43011-marker",
+      "started": "0/B14040",
+      "started_tli": 1
+    }
+  },
+  {
+    "numeric_controls": [
+      {
+        "accepts_missing": 13,
+        "case": "T11"
+      },
+      {
+        "accepts_missing": 13,
+        "case": "T12"
+      },
+      {
+        "accepts_missing": 13,
+        "case": "T14"
+      },
+      {
+        "accepts_missing": 13,
+        "case": "T13"
+      },
+      {
+        "accepts_missing": 13,
+        "case": "T15"
+      }
+    ],
+    "placement": {
+      "boundary": 12582912,
+      "case": "segment-before",
+      "end": 12581600,
+      "start": 12581560
+    },
+    "seed": 43012,
+    "t14": {
+      "completed": 1,
+      "kind": "CHECKPOINT_SHUTDOWN",
+      "received": 2,
+      "started": 1,
+      "switch_end": "0/00BFFB60",
+      "switch_start": "0/00BFFAE0"
+    },
+    "t35": {
+      "completed": "0/BFFAE0",
+      "completed_tli": 1,
+      "fork": "0/BFFAE0",
+      "marker": "s43012-marker",
+      "started": "0/BFFB08",
+      "started_tli": 1
+    }
+  },
+  {
+    "numeric_controls": [
+      {
+        "accepts_missing": 14,
+        "case": "T11"
+      },
+      {
+        "accepts_missing": 14,
+        "case": "T12"
+      },
+      {
+        "accepts_missing": 14,
+        "case": "T14"
+      },
+      {
+        "accepts_missing": 14,
+        "case": "T13"
+      },
+      {
+        "accepts_missing": 14,
+        "case": "T15"
+      }
+    ],
+    "placement": {
+      "boundary": 12582912,
+      "case": "segment-after",
+      "end": 12583392,
+      "start": 12583352
+    },
+    "seed": 43013,
+    "t14": {
+      "completed": 1,
+      "kind": "CHECKPOINT_SHUTDOWN",
+      "received": 2,
+      "started": 1,
+      "switch_end": "0/00C00260",
+      "switch_start": "0/00C001E0"
+    },
+    "t35": {
+      "completed": "0/C001E0",
+      "completed_tli": 1,
+      "fork": "0/C001E0",
+      "marker": "s43013-marker",
+      "started": "0/C00208",
+      "started_tli": 1
+    }
+  },
+  {
+    "numeric_controls": [
+      {
+        "accepts_missing": 12,
+        "case": "T11"
+      },
+      {
+        "accepts_missing": 12,
+        "case": "T12"
+      },
+      {
+        "accepts_missing": 12,
+        "case": "T14"
+      },
+      {
+        "accepts_missing": 12,
+        "case": "T13"
+      },
+      {
+        "accepts_missing": 12,
+        "case": "T15"
+      }
+    ],
+    "placement": {
+      "boundary": 11616256,
+      "case": "page-end",
+      "end": 11616256,
+      "start": 11616216
+    },
+    "seed": 43014,
+    "t14": {
+      "completed": 1,
+      "kind": "CHECKPOINT_SHUTDOWN",
+      "received": 2,
+      "started": 1,
+      "switch_end": "0/00B14098",
+      "switch_start": "0/00B14018"
+    },
+    "t35": {
+      "completed": "0/B14000",
+      "completed_tli": 1,
+      "fork": "0/B14000",
+      "marker": "s43014-marker",
+      "started": "0/B14040",
+      "started_tli": 1
+    }
+  },
+  {
+    "numeric_controls": [
+      {
+        "accepts_missing": 15,
+        "case": "T11"
+      },
+      {
+        "accepts_missing": 15,
+        "case": "T12"
+      },
+      {
+        "accepts_missing": 15,
+        "case": "T14"
+      },
+      {
+        "accepts_missing": 15,
+        "case": "T13"
+      },
+      {
+        "accepts_missing": 15,
+        "case": "T15"
+      }
+    ],
+    "placement": {
+      "boundary": 12582912,
+      "case": "segment-before",
+      "end": 12581600,
+      "start": 12581560
+    },
+    "seed": 43015,
+    "t14": {
+      "completed": 1,
+      "kind": "CHECKPOINT_SHUTDOWN",
+      "received": 2,
+      "started": 1,
+      "switch_end": "0/00BFFB60",
+      "switch_start": "0/00BFFAE0"
+    },
+    "t35": {
+      "completed": "0/BFFAE0",
+      "completed_tli": 1,
+      "fork": "0/BFFAE0",
+      "marker": "s43015-marker",
+      "started": "0/BFFB08",
+      "started_tli": 1
+    }
+  },
+  {
+    "numeric_controls": [
+      {
+        "accepts_missing": 13,
+        "case": "T11"
+      },
+      {
+        "accepts_missing": 13,
+        "case": "T12"
+      },
+      {
+        "accepts_missing": 13,
+        "case": "T14"
+      },
+      {
+        "accepts_missing": 13,
+        "case": "T13"
+      },
+      {
+        "accepts_missing": 13,
+        "case": "T15"
+      }
+    ],
+    "placement": {
+      "boundary": 12582912,
+      "case": "segment-after",
+      "end": 12583392,
+      "start": 12583352
+    },
+    "seed": 43016,
+    "t14": {
+      "completed": 1,
+      "kind": "CHECKPOINT_SHUTDOWN",
+      "received": 2,
+      "started": 1,
+      "switch_end": "0/00C00260",
+      "switch_start": "0/00C001E0"
+    },
+    "t35": {
+      "completed": "0/C001E0",
+      "completed_tli": 1,
+      "fork": "0/C001E0",
+      "marker": "s43016-marker",
+      "started": "0/C00208",
+      "started_tli": 1
+    }
+  },
+  {
+    "numeric_controls": [
+      {
+        "accepts_missing": 13,
+        "case": "T11"
+      },
+      {
+        "accepts_missing": 13,
+        "case": "T12"
+      },
+      {
+        "accepts_missing": 13,
+        "case": "T14"
+      },
+      {
+        "accepts_missing": 13,
+        "case": "T13"
+      },
+      {
+        "accepts_missing": 13,
+        "case": "T15"
+      }
+    ],
+    "placement": {
+      "boundary": 11624448,
+      "case": "page-end",
+      "end": 11624448,
+      "start": 11624408
+    },
+    "seed": 43017,
+    "t14": {
+      "completed": 1,
+      "kind": "CHECKPOINT_SHUTDOWN",
+      "received": 2,
+      "started": 1,
+      "switch_end": "0/00B16098",
+      "switch_start": "0/00B16018"
+    },
+    "t35": {
+      "completed": "0/B16000",
+      "completed_tli": 1,
+      "fork": "0/B16000",
+      "marker": "s43017-marker",
+      "started": "0/B16040",
+      "started_tli": 1
+    }
+  },
+  {
+    "numeric_controls": [
+      {
+        "accepts_missing": 16,
+        "case": "T11"
+      },
+      {
+        "accepts_missing": 16,
+        "case": "T12"
+      },
+      {
+        "accepts_missing": 16,
+        "case": "T14"
+      },
+      {
+        "accepts_missing": 16,
+        "case": "T13"
+      },
+      {
+        "accepts_missing": 16,
+        "case": "T15"
+      }
+    ],
+    "placement": {
+      "boundary": 12582912,
+      "case": "segment-before",
+      "end": 12581600,
+      "start": 12581560
+    },
+    "seed": 43018,
+    "t14": {
+      "completed": 1,
+      "kind": "CHECKPOINT_SHUTDOWN",
+      "received": 2,
+      "started": 1,
+      "switch_end": "0/00BFFB60",
+      "switch_start": "0/00BFFAE0"
+    },
+    "t35": {
+      "completed": "0/BFFAE0",
+      "completed_tli": 1,
+      "fork": "0/BFFAE0",
+      "marker": "s43018-marker",
+      "started": "0/BFFB08",
+      "started_tli": 1
+    }
+  },
+  {
+    "numeric_controls": [
+      {
+        "accepts_missing": 14,
+        "case": "T11"
+      },
+      {
+        "accepts_missing": 14,
+        "case": "T12"
+      },
+      {
+        "accepts_missing": 14,
+        "case": "T14"
+      },
+      {
+        "accepts_missing": 14,
+        "case": "T13"
+      },
+      {
+        "accepts_missing": 14,
+        "case": "T15"
+      }
+    ],
+    "placement": {
+      "boundary": 12582912,
+      "case": "segment-after",
+      "end": 12583392,
+      "start": 12583352
+    },
+    "seed": 43019,
+    "t14": {
+      "completed": 1,
+      "kind": "CHECKPOINT_SHUTDOWN",
+      "received": 2,
+      "started": 1,
+      "switch_end": "0/00C00260",
+      "switch_start": "0/00C001E0"
+    },
+    "t35": {
+      "completed": "0/C001E0",
+      "completed_tli": 1,
+      "fork": "0/C001E0",
+      "marker": "s43019-marker",
+      "started": "0/C00208",
+      "started_tli": 1
+    }
+  },
+  {
+    "numeric_controls": [
+      {
+        "accepts_missing": 14,
+        "case": "T11"
+      },
+      {
+        "accepts_missing": 14,
+        "case": "T12"
+      },
+      {
+        "accepts_missing": 14,
+        "case": "T14"
+      },
+      {
+        "accepts_missing": 14,
+        "case": "T13"
+      },
+      {
+        "accepts_missing": 14,
+        "case": "T15"
+      }
+    ],
+    "placement": {
+      "boundary": 11624448,
+      "case": "page-end",
+      "end": 11624448,
+      "start": 11624408
+    },
+    "seed": 43020,
+    "t14": {
+      "completed": 1,
+      "kind": "CHECKPOINT_SHUTDOWN",
+      "received": 2,
+      "started": 1,
+      "switch_end": "0/00B16098",
+      "switch_start": "0/00B16018"
+    },
+    "t35": {
+      "completed": "0/B16000",
+      "completed_tli": 1,
+      "fork": "0/B16000",
+      "marker": "s43020-marker",
+      "started": "0/B16040",
+      "started_tli": 1
+    }
+  },
+  {
+    "numeric_controls": [
+      {
+        "accepts_missing": 14,
+        "case": "T11"
+      },
+      {
+        "accepts_missing": 14,
+        "case": "T12"
+      },
+      {
+        "accepts_missing": 14,
+        "case": "T14"
+      },
+      {
+        "accepts_missing": 14,
+        "case": "T13"
+      },
+      {
+        "accepts_missing": 14,
+        "case": "T15"
+      }
+    ],
+    "placement": {
+      "boundary": 12582912,
+      "case": "segment-before",
+      "end": 12581600,
+      "start": 12581560
+    },
+    "seed": 43021,
+    "t14": {
+      "completed": 1,
+      "kind": "CHECKPOINT_SHUTDOWN",
+      "received": 2,
+      "started": 1,
+      "switch_end": "0/00BFFB60",
+      "switch_start": "0/00BFFAE0"
+    },
+    "t35": {
+      "completed": "0/BFFAE0",
+      "completed_tli": 1,
+      "fork": "0/BFFAE0",
+      "marker": "s43021-marker",
+      "started": "0/BFFB08",
+      "started_tli": 1
+    }
+  }
+]

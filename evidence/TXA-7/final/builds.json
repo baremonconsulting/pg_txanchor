@@ -1,0 +1,42 @@
+{
+  "builds": {
+    "pg-barrier": {
+      "configure": [
+        "--enable-debug",
+        "--enable-cassert",
+        "--enable-tap-tests",
+        "--with-openssl",
+        "--enable-injection-points"
+      ],
+      "extension_sha256": "4569fdedd57a3252ec882240af7000d297ae0ef38847bf5aac137e5f604141e3",
+      "postgres_sha256": "53dc09187019cf04d385bf77d9269eb41b8c1103f207d201f165b4ccc11e63ae",
+      "version": "postgres (PostgreSQL) 19.0",
+      "waldump_sha256": "32477f9462bbdca99a60ac345f16b81ef9827c46d81fd7dec559f4101f3895b6"
+    },
+    "pg-production": {
+      "configure": [
+        "--with-openssl"
+      ],
+      "extension_sha256": "5199852272003d53f7a2428c41dda29cadd407ba42798e902210c45eca2873d7",
+      "postgres_sha256": "8b75e2d29d5b6d1c09a60b21ccd051159e1e35c1644c04181126fddb3e55e3a6",
+      "version": "postgres (PostgreSQL) 19.0",
+      "waldump_sha256": "0ecbe5fb7d69781b133b4b0f26bd443c22f8ad86bbabbd75644b50aaf0ede106"
+    },
+    "pg-stock": {
+      "configure": [
+        "--enable-debug",
+        "--enable-cassert",
+        "--enable-tap-tests",
+        "--with-openssl"
+      ],
+      "extension_sha256": "1d79da9d2fc1667caa825d1a55a5a6e4d6783c19ee7439a88145e0a439b89460",
+      "postgres_sha256": "451e2d33ec1af576b6189293e33ef234e358cb416085e5c5317cd2e69dbe7cd2",
+      "version": "postgres (PostgreSQL) 19.0",
+      "waldump_sha256": "8d57ace80b713876dd21f11920ba5615c8f64f22565cf9b9e07a8da1e49e02d5"
+    }
+  },
+  "candidate_commit": "b1071e53de75e24e3dd6a75079d5160d8dbf4f2a",
+  "candidate_tree": "caf291aa251022e18d7777697f42abb9312e7649",
+  "postgres_commit": "5c839a2a08b9b87a349be97371fac6c5a2873b10",
+  "postgres_tag": "REL_19_0"
+}

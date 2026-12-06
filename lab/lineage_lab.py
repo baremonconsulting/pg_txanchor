@@ -178,6 +178,12 @@ class Fixture:
             time.sleep(0.1)
         raise RuntimeError(f"BLOCKED: {node.name} did not reach {description}") from error
 
+    def pause(self, node):
+        with node.connection() as conn:
+            query(conn, "SELECT pg_catalog.pg_wal_replay_pause()")
+        self.wait(node, lambda conn: value(conn, "SELECT pg_catalog.pg_get_wal_replay_pause_state()") == "paused",
+                  "paused replay")
+
     def await_replay(self, node, end, tli=None):
         def replayed(conn):
             status = observe(node, conn)
@@ -294,7 +300,12 @@ def observational_read(fixture, label, node, authority, anchors, expected, *, ga
         before = observe(node, conn, history_dir, unsupported)
         initial = [coverage(authority, before, anchor) if anchor.watermark else
                    coverage_token(authority, before, anchor.token) for anchor in anchors]
-        if gate:
+        reference_read = getattr(fixture, "reference_read", None)
+        if reference_read is not None:
+            reference_read(label, node, authority, anchors, expected, before=before, gate=gate,
+                           history_dir=history_dir, unsupported=unsupported, marker=marker,
+                           missing_receipts=missing_receipts)
+        elif gate:
             gate()
         query(conn, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         snapshot, time_seen = query(conn, "SELECT pg_current_snapshot()::text, clock_timestamp()::text")[0]

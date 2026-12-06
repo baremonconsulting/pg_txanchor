@@ -155,12 +155,6 @@ class ProtocolFixture(Fixture):
             require(result.outcome == "EXACT", f"capture {request} refused: {result.outcome}")
             return result.token
 
-    def pause(self, node):
-        with node.connection() as conn:
-            query(conn, "SELECT pg_catalog.pg_wal_replay_pause()")
-        self.wait(node, lambda conn: value(conn, "SELECT pg_catalog.pg_get_wal_replay_pause_state()") == "paused",
-                  "paused replay")
-
     @staticmethod
     def resume(node):
         with node.connection() as conn:

@@ -1,0 +1,228 @@
+{
+  "faults": [
+    {
+      "actual": "TOPOLOGY_CHANGED",
+      "fault": "promotion",
+      "isolation": "read committed",
+      "phase": "transaction_open",
+      "revalidated": false,
+      "seed": 44011,
+      "timeout_ms": 15000,
+      "wait_status": []
+    },
+    {
+      "actual": "TOPOLOGY_CHANGED",
+      "fault": "policy",
+      "isolation": "repeatable read",
+      "phase": "transaction_open",
+      "revalidated": true,
+      "seed": 44012,
+      "timeout_ms": 15000,
+      "wait_status": []
+    },
+    {
+      "actual": "TOPOLOGY_CHANGED",
+      "fault": "promotion",
+      "isolation": "repeatable read",
+      "phase": "snapshot",
+      "revalidated": false,
+      "seed": 44013,
+      "timeout_ms": 15000,
+      "wait_status": []
+    },
+    {
+      "actual": "TIMEOUT",
+      "fault": "timeout",
+      "isolation": "read committed",
+      "phase": "waiting",
+      "revalidated": true,
+      "seed": 44014,
+      "timeout_ms": 44,
+      "wait_status": [
+        "timeout"
+      ]
+    },
+    {
+      "actual": "SATISFIED",
+      "fault": "replay",
+      "isolation": "repeatable read",
+      "phase": "waiting",
+      "revalidated": true,
+      "seed": 44015,
+      "timeout_ms": 15000,
+      "wait_status": [
+        "success"
+      ]
+    },
+    {
+      "actual": "TOPOLOGY_CHANGED",
+      "fault": "policy",
+      "isolation": "repeatable read",
+      "phase": "before_release",
+      "revalidated": true,
+      "seed": 44016,
+      "timeout_ms": 15000,
+      "wait_status": []
+    },
+    {
+      "actual": "TOPOLOGY_CHANGED",
+      "fault": "backend",
+      "isolation": "read committed",
+      "phase": "snapshot",
+      "revalidated": true,
+      "seed": 44017,
+      "timeout_ms": 15000,
+      "wait_status": []
+    },
+    {
+      "actual": "SATISFIED",
+      "fault": "replay",
+      "isolation": "repeatable read",
+      "phase": "preliminary",
+      "revalidated": true,
+      "seed": 44018,
+      "timeout_ms": 15000,
+      "wait_status": [
+        "success"
+      ]
+    },
+    {
+      "actual": "TOPOLOGY_CHANGED",
+      "fault": "backend",
+      "isolation": "repeatable read",
+      "phase": "before_release",
+      "revalidated": true,
+      "seed": 44019,
+      "timeout_ms": 15000,
+      "wait_status": []
+    },
+    {
+      "actual": "TOPOLOGY_CHANGED",
+      "fault": "backend",
+      "isolation": "repeatable read",
+      "phase": "pre_snapshot",
+      "revalidated": true,
+      "seed": 44020,
+      "timeout_ms": 15000,
+      "wait_status": []
+    },
+    {
+      "actual": "TIMEOUT",
+      "fault": "timeout",
+      "isolation": "repeatable read",
+      "phase": "waiting",
+      "revalidated": true,
+      "seed": 44021,
+      "timeout_ms": 50,
+      "wait_status": [
+        "timeout"
+      ]
+    },
+    {
+      "actual": "TOPOLOGY_CHANGED",
+      "fault": "policy",
+      "isolation": "read committed",
+      "phase": "pre_snapshot",
+      "revalidated": true,
+      "seed": 44022,
+      "timeout_ms": 15000,
+      "wait_status": []
+    },
+    {
+      "actual": "TOPOLOGY_CHANGED",
+      "fault": "promotion",
+      "isolation": "repeatable read",
+      "phase": "wait_finished",
+      "revalidated": false,
+      "seed": 44023,
+      "timeout_ms": 15000,
+      "wait_status": [
+        "success"
+      ]
+    },
+    {
+      "actual": "SATISFIED",
+      "fault": "replay",
+      "isolation": "read committed",
+      "phase": "waiting",
+      "revalidated": true,
+      "seed": 44024,
+      "timeout_ms": 15000,
+      "wait_status": [
+        "success"
+      ]
+    },
+    {
+      "actual": "TOPOLOGY_CHANGED",
+      "fault": "promotion",
+      "isolation": "read committed",
+      "phase": "before_release",
+      "revalidated": false,
+      "seed": 44025,
+      "timeout_ms": 15000,
+      "wait_status": []
+    },
+    {
+      "actual": "TIMEOUT",
+      "fault": "timeout",
+      "isolation": "repeatable read",
+      "phase": "waiting",
+      "revalidated": true,
+      "seed": 44026,
+      "timeout_ms": 68,
+      "wait_status": [
+        "timeout"
+      ]
+    },
+    {
+      "actual": "TOPOLOGY_CHANGED",
+      "fault": "policy",
+      "isolation": "read committed",
+      "phase": "snapshot",
+      "revalidated": true,
+      "seed": 44027,
+      "timeout_ms": 15000,
+      "wait_status": []
+    },
+    {
+      "actual": "TOPOLOGY_CHANGED",
+      "fault": "backend",
+      "isolation": "read committed",
+      "phase": "waiting",
+      "revalidated": true,
+      "seed": 44028,
+      "timeout_ms": 15000,
+      "wait_status": []
+    },
+    {
+      "actual": "TOPOLOGY_CHANGED",
+      "fault": "promotion",
+      "isolation": "read committed",
+      "phase": "waiting",
+      "revalidated": false,
+      "seed": 44029,
+      "timeout_ms": 15000,
+      "wait_status": [
+        "not in recovery"
+      ]
+    },
+    {
+      "actual": "TOPOLOGY_CHANGED",
+      "fault": "backend",
+      "isolation": "read committed",
+      "phase": "transaction_open",
+      "revalidated": true,
+      "seed": 44030,
+      "timeout_ms": 15000,
+      "wait_status": []
+    }
+  ],
+  "load": {
+    "application_commits": 1968,
+    "autovacuums": 8,
+    "commits_during_capture": 263,
+    "exact_reads": 64,
+    "sessions": 4
+  },
+  "source_manifest_sha256": "84cf0481ce23ca042b567f7e8ba81af940b5e2f6f3803372b318083d913c7826"
+}

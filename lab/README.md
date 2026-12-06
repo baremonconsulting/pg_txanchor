@@ -179,3 +179,51 @@ Run `python3 lab/verify_candidate.py --help` for the targeted installation, priv
 and history checks. Run `python3 lab/verify_direct_protocol.py --help` for the stock
 and replay-barrier suites and `python3 lab/audit_direct_protocol.py --help` for their
 evidence checks.
+
+## Validate TXA-7
+
+Build PostgreSQL at the pinned `REL_19_0` revision and install candidate 0.5.0
+using the lab setup above. For the seeded lineage run use the stock binary with
+debug symbols so GDB can stop the disposable startup process at the pinned
+source line. Set `TXA3_PG_SRC` to the clean PostgreSQL source checkout,
+`TXA3_GDB` to GDB and `TXA3_GDB_PREFIX` to the timeout and local permissions
+needed for attaching to that process. The script runs only against its own
+loopback clusters. Choose a free port block spanning 24 ports per seed.
+
+```bash
+export TXA7_ROOT="$(mktemp -d /var/tmp/pg_txanchor/txa-7.XXXXXX)"
+git ls-files -z | xargs -0r sha256sum > "$TXA7_ROOT/source.sha256"
+python3 -B lab/verify_candidate_matrix.py \
+    --root "$TXA7_ROOT/matrix" --port 25000 --seed 43002 --runs 20 --jobs 2 \
+    --source-manifest "$TXA7_ROOT/source.sha256"
+python3 -B lab/audit_candidate_matrix.py "$TXA7_ROOT/matrix" > "$TXA7_ROOT/matrix-audit.json"
+sha256sum --strict --check "$TXA7_ROOT/source.sha256"
+```
+
+This run compares the TLS direct client and C validator with separately
+observed COMMIT records, timeline history, completed and started replay and
+held receipts. It places forks at an interior page end and on each side of a
+segment boundary. A completed seed retains its logs, archived WAL hashes and
+oracle evidence. A failed seed also retains its physical fixture.
+
+Run the exact capture and PGXS checks, the targeted candidate check and the
+stock direct suite with an OpenSSL-enabled production build configured without
+`--enable-cassert` or injection points. The existing replay-barrier suite uses
+a separate instrumented build of the same PostgreSQL revision, with the
+replay barrier described in the TXA-4 evidence. For the production runtime run,
+point `PG_CONFIG` to the production build with `pg_txanchor`, `pg_walinspect`
+and `pgbench` installed. It exercises concurrent ledger transactions and uses
+seeded barrier selection to place authority, backend, promotion and replay
+changes at specific stages of actual direct reads.
+
+```bash
+python3 -B lab/verify_candidate_runtime.py \
+    --root "$TXA7_ROOT/runtime" --port 24670 --seed 44011 \
+    --source-manifest "$TXA7_ROOT/source.sha256"
+python3 -B lab/verify_model.py \
+    --root "$TXA7_ROOT/model" --tlc "$TLA2TOOLS_JAR"
+```
+
+Set `TLA2TOOLS_JAR` to the [v1.7.4 TLA+ tools release](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4)
+and use Java 17. The runner checks the JAR checksum and records the model
+checksum, tool version, state counts, commands and witness traces. [Model bounds](../model/README.md)

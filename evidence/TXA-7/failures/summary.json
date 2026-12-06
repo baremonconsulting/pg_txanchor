@@ -1,0 +1,8 @@
+{
+  "archive_only_inspection": "The candidate released expected receipts. The independent pg_walinspect session got 58P01 while recovery replaced the same tail WAL file. The rerun pauses archive recovery at the verified cutoff for the independent record inspection.",
+  "incidental_pruning_and_duplicate_oracle": "Placement uses a WAL-only scan. The tracked cohort is audited once with receipts and original WAL.",
+  "initial_catalog_preparation": "Catalog DDL was moved before the base backup and the existing catalog preparation ran before capture.",
+  "isolated_tlc": "The extracted JRE required its packaged configuration symlinks to stay within the private prefix. The runner uses a relative TLC configuration in the evidence directory.",
+  "runtime_evidence_serialization": "The first load run reached the 64 direct reads but could not serialize a SQL bigint sum returned as Decimal. The rerun uses the explicit bigint aggregate result.",
+  "wal_page_boundary": "The fork is the decoded COMMIT end. The insertion pointer can already name the next WAL page."
+}

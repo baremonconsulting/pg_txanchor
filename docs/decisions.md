@@ -22,10 +22,10 @@
 
 **TXA-6**
 
-5. Use the token v2 format proved in B5. Reject the unsupported v1 format with a typed outcome.
-6. Validation without `pg_read_all_stats` through the extension's C path (T25a). Decide how both replay pairs are sampled and prove it with T35; see B10.
-7. A bounded history parser inside the backend. Malformed input must not raise FATAL. Re-run T16–T16d against the C implementation.
-8. `SECURITY DEFINER`: record the rationale in `docs/` (today it is one sentence in `lab/README.md`) and set `search_path = pg_catalog, pg_temp`. Grant the client API to a NOLOGIN role and diagnostics to a separate administrator role. Role names must not start with `pg_`.
+5. The validator and client use the bounded v2 exact token. Both return `UNSUPPORTED` for bounded v1 tokens.
+6. The C validator samples completed and latest-started LSN and timeline pairs and rechecks them after reading history. T25a exercises restricted roles and T35 exercises replay before completion is published.
+7. The validator uses the local bounded backend history parser. The T16 cases exercise missing, malformed, conflicting and descendant-only history under live PostgreSQL recovery.
+8. The synthetic receipt writer uses a qualified target and a pinned `search_path = pg_catalog, pg_temp`. The client and diagnostics interfaces use separate designated NOLOGIN roles. [Database privileges](architecture.md#database-privileges)
 
 **TXA-7**
 

@@ -142,7 +142,9 @@ def replay_barriers(fixture):
         observation=asdict(observed), receipts=receipts))
     read_case(fixture, eligible, "T35-inherited-on-authority", fork.token)
     read_case(fixture, eligible, "authority-child-token", child_token)
-    read_case(fixture, eligible, "T35-lost-on-authority", marker.token, "DIVERGED")
+    trace = read_case(fixture, eligible, "T35-lost-on-authority", marker.token, "DIVERGED")
+    validation = next(row for row in trace if row["phase"] == "replay" and row["stage"] == "initial")
+    require(validation["local_outcome"] == "HISTORY_UNKNOWN", "C validator did not find the excluding fork")
 
 
 def verify_in_flight(fixture, stale, authority, fork, marker):
@@ -174,8 +176,9 @@ def verify_in_flight(fixture, stale, authority, fork, marker):
                               isolation="repeatable read", witnesses=[marker.request])
             require(len(witness) == 1, "handler did not witness the replay barrier")
             held = next(row["receipts"] for row in trace if row["phase"] == "snapshot")
-            candidate = next(row["observation"] for row in trace
-                             if row["phase"] == "replay" and row["stage"] == "release")
+            validation = next(row for row in trace if row["phase"] == "replay" and row["stage"] == "release")
+            require(validation["local_outcome"] == COVERED, "C validator did not observe local coverage")
+            candidate = validation["observation"]
             observed = witness[0]
             comparisons = baselines(observed, fork)
             require(all(comparisons.values()), "the T35 baseline comparisons missed the visible commit")

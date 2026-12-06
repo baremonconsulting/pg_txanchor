@@ -14,6 +14,7 @@ class Txa2RepositoryContractTests(unittest.TestCase):
             "sql/pg_txanchor--0.2.0--0.3.0.sql",
             "sql/pg_txanchor--0.4.0.sql",
             "sql/pg_txanchor--0.3.0--0.4.0.sql",
+            "sql/pg_txanchor--0.4.0--0.5.0.sql",
             "test/sql/pg_txanchor_capture.sql",
             "test/expected/pg_txanchor_capture.out",
             "test/sql/pg_txanchor_dml.sql",
@@ -32,7 +33,7 @@ class Txa2RepositoryContractTests(unittest.TestCase):
         self.assertEqual([], missing)
 
         control = (ROOT / "pg_txanchor.control").read_text()
-        self.assertIn("default_version = '0.4.0'", control)
+        self.assertIn("default_version = '0.5.0'", control)
 
         source = (ROOT / "src/pg_txanchor.c").read_text()
         for symbol in [

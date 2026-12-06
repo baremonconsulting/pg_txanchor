@@ -85,15 +85,19 @@ class ProtocolFixture(Fixture):
         node = super().init_writer(name)
         with node.connection() as conn:
             query(conn, f"CREATE ROLE {PROBE_USER} LOGIN PASSWORD %s", self.password)
-            query(conn, f"GRANT pg_read_all_stats TO {PROBE_USER}")
-            query(conn, f"GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO {PROBE_USER}")
-            query(conn, f"GRANT USAGE ON SCHEMA txanchor TO {PROBE_USER}")
-            query(conn, f"GRANT SELECT ON txanchor.capture_receipts TO {PROBE_USER}")
-            query(conn, f"""
-                GRANT EXECUTE ON FUNCTION txanchor.probe_version(), txanchor.arm(text),
-                    txanchor.capture_write(text, text, text), txanchor.take_commit_token(text)
-                TO {PROBE_USER}
+            query(conn, "CREATE ROLE txanchor_client NOLOGIN")
+            query(conn, "CREATE ROLE txanchor_diagnostics NOLOGIN")
+            query(conn, "GRANT USAGE ON SCHEMA txanchor TO txanchor_client, txanchor_diagnostics")
+            query(conn, "GRANT SELECT (request_id, op_id, full_xid) ON txanchor.capture_receipts TO txanchor_client")
+            query(conn, """
+                GRANT EXECUTE ON FUNCTION txanchor.probe_version(), txanchor.capabilities(),
+                    txanchor.validate(text), txanchor.arm(text), txanchor.capture_write(text, text, text),
+                    txanchor.take_commit_token(text) TO txanchor_client
             """)
+            query(conn, "GRANT EXECUTE ON FUNCTION txanchor.history() TO txanchor_diagnostics")
+            # Prove the client can operate when this PostgreSQL diagnostic is restricted.
+            query(conn, "REVOKE EXECUTE ON FUNCTION pg_catalog.pg_control_system() FROM PUBLIC")
+            query(conn, f"GRANT txanchor_client TO {PROBE_USER}")
             if self.barrier:
                 query(conn, "CREATE EXTENSION injection_points")
             query(conn, "VACUUM (FREEZE, DISABLE_PAGE_SKIPPING)")
@@ -127,7 +131,7 @@ class ProtocolFixture(Fixture):
 
     def endpoint(self, node):
         return dict(route="direct", host=self.host(node), address="127.0.0.1", port=node.port,
-                    ca=str(self.tls / node.name / "cert.pem"), history_directory=str(node.data / "pg_wal"))
+                    ca=str(self.tls / node.name / "cert.pem"))
 
     def declare(self, authority, writer, readers, *, other=()):
         endpoints = {node.name: self.endpoint(node) for node in (writer, *readers)}

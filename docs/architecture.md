@@ -18,7 +18,7 @@ Account for every surviving effect of the requested operation, including trigger
 
 ## Interface and reference client
 
-| Proposed interface | Purpose |
+| Interface | Purpose |
 |---|---|
 | `txanchor.arm(request_id)` | Set up backend-local state for one supported top-level transaction. |
 | `txanchor.take_commit_token(request_id)` | Take a matching anchor once, or return an explicit unavailable result. |
@@ -32,3 +32,15 @@ For a read that needs to wait, use autocommit for the preliminary checks and the
 ## Database privileges
 
 Start with the non-trusted, non-relocatable `pg_txanchor` extension in schema `txanchor`. Revoke PUBLIC execution on restricted functions. Grant the supported client interface to a designated NOLOGIN role and full diagnostics to a separate administrator role. PostgreSQL reserves the `pg_` prefix for schema and role names, so provision the designated roles under another prefix. Keep authority settings privileged, use qualified references and keep the application role independent of `pg_read_all_stats`. If a function needs SECURITY DEFINER, record why, set `search_path` to trusted schemas and keep privileges narrow. Keep sensitive payloads out of tokens and diagnostics. [Technical acceptance cases](validation.md#technical-test-matrix)
+
+The 0.5.0 candidate uses caller privileges for the validator and the diagnostics.
+The validator gets paired replay positions from the PG19 recovery APIs and reads
+only the current timeline's bounded, normalized history. Grant the
+`txanchor_client` role EXECUTE on the validator to obtain this evidence.
+The separate `txanchor_diagnostics` role grants access to `txanchor.history()`.
+
+`txanchor.capture_write` uses SECURITY DEFINER so the reference writer can insert
+one verified synthetic receipt into the extension-owned table. It qualifies the
+target relation and pins `search_path` to `pg_catalog, pg_temp`. The client role
+gets SELECT on the three receipt columns needed for the protected read.
+Grant application DML privileges separately. [Role setup](../lab/README.md#direct-read-candidate)

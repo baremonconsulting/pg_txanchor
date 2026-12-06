@@ -89,8 +89,8 @@ def _endpoint(label, value):
     if route != "direct":
         raise ValueError("unknown endpoint route")
     ca = Path(value["ca"])
-    history = Path(value["history_directory"])
-    if not ca.is_absolute() or not history.is_absolute():
+    history = Path(value["history_directory"]) if "history_directory" in value else None
+    if not ca.is_absolute() or (history is not None and not history.is_absolute()):
         raise ValueError("endpoint trust and diagnostics paths must be absolute")
     return Endpoint(label, route, host, address, port, ca, history)
 

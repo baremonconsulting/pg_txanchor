@@ -1,4 +1,4 @@
-"""TXA-04 reference protocol for authenticated direct PostgreSQL sessions."""
+"""Reference TXA v2 protocol for authenticated direct PostgreSQL sessions."""
 
 import os
 import re
@@ -11,8 +11,8 @@ from psycopg2.extensions import TRANSACTION_STATUS_IDLE
 
 from direct_authority import Refusal
 from lineage import (
-    COVERED, HistoryError, Observation, Point, TokenError, ancestry_digest,
-    coverage, history_bytes, parse_exact_token, parse_history, parse_lsn, release,
+    COVERED, TOKEN_LIMIT, HistoryError, Observation, Point, TokenError, ancestry_digest,
+    coverage, eligibility, parse_exact_token, parse_history, parse_lsn, release,
 )
 
 REQUEST = re.compile(r"[A-Za-z0-9_.-]{1,64}")
@@ -23,17 +23,13 @@ READ_SNAPSHOT = {
 MAX_WAIT_MS = 60000
 
 IDENTITY_FIELDS = """
-    (pg_catalog.pg_control_system()).system_identifier,
-    (SELECT oid FROM pg_catalog.pg_database WHERE datname=pg_catalog.current_database()),
-    pg_catalog.pg_backend_pid(),
-    (SELECT backend_start FROM pg_catalog.pg_stat_activity WHERE pid=pg_catalog.pg_backend_pid()),
-    pg_catalog.pg_is_in_recovery()
+    system_identifier, database_oid, backend_pid, backend_start, in_recovery
 """
-IDENTITY_SQL = "SELECT " + IDENTITY_FIELDS
-REPLAY_SQL = "SELECT " + IDENTITY_FIELDS + """,
-    last_replayed_end_lsn, last_replayed_tli, replay_end_lsn, replay_end_tli,
-    (SELECT received_tli FROM pg_catalog.pg_stat_wal_receiver)
-    FROM pg_catalog.pg_stat_recovery
+IDENTITY_SQL = "SELECT " + IDENTITY_FIELDS + " FROM txanchor.validate(NULL::pg_catalog.text)"
+VALIDATION_SQL = "SELECT " + IDENTITY_FIELDS + """,
+    outcome, completed_lsn::pg_catalog.text, completed_timeline,
+    started_lsn::pg_catalog.text, started_timeline, history_timeline, history_text
+    FROM txanchor.validate(%s::pg_catalog.text)
 """
 RECEIPTS_SQL = """
     SELECT pg_catalog.pg_current_snapshot()::text, pg_catalog.statement_timestamp(),
@@ -66,6 +62,10 @@ def _send(connection, sql, *params):
 def _socket_identity(connection):
     info = os.fstat(connection.fileno())
     return info.st_dev, info.st_ino
+
+
+def _identity_fields(row):
+    return (int(row[0]), *row[1:5])
 
 
 def _point(end, tli):
@@ -102,7 +102,12 @@ class DirectClient:
         except psycopg2.Error as error:
             raise Refusal("AUTHORITY_UNKNOWN") from error
         with closing(connection):
-            session = self._new_session(connection, endpoint, declaration, writer)
+            try:
+                session = self._new_session(connection, endpoint, declaration, writer)
+            except psycopg2.Error as error:
+                outcome = ("UNSUPPORTED" if error.pgcode in {"3F000", "42501", "42883"}
+                           else "AUTHORITY_UNKNOWN")
+                raise Refusal(outcome) from error
             yield session
 
 
@@ -117,7 +122,7 @@ class DirectSession:
         if not connection.info.ssl_in_use:
             raise Refusal("AUTHORITY_UNKNOWN")
         self._socket = _socket_identity(connection)
-        system, database, pid, started, recovery = _send(connection, IDENTITY_SQL)
+        system, database, pid, started, recovery = _identity_fields(_send(connection, IDENTITY_SQL))
         if (system, database) != (declaration.authority.system, declaration.authority.database):
             raise Refusal("CLUSTER_MISMATCH")
         if pid != connection.get_backend_pid() or started is None or recovery == writer:
@@ -155,33 +160,23 @@ class DirectSession:
         if self._authority_file.load().revision != initial.revision:
             raise Refusal("TOPOLOGY_CHANGED")
 
-    def _replay(self):
-        row = _send(self._bound(), REPLAY_SQL)
-        if row is None:
-            # The view is empty after promotion or without recovery statistics privileges.
-            self._require_identity(_send(self._bound(), IDENTITY_SQL))
-            raise Refusal("HISTORY_UNKNOWN")
-        self._require_identity(row[:5])
-        return _point(row[5], row[6]), _point(row[7], row[8]), row[9]
-
-    def _observe(self, stage):
-        for _ in range(2):
-            completed, started, _ = self._replay()
-            timeline = max(completed.tli, started.tli)
-            self._phase("before_history", stage=stage, completed=completed, started=started)
+    def _observe(self, stage, token):
+        self._phase("before_history", stage=stage)
+        row = _send(self._bound(), VALIDATION_SQL, token)
+        self._require_identity(_identity_fields(row))
+        outcome, completed, completed_tli, started, started_tli, timeline, raw = row[5:]
+        history = None
+        if timeline is not None and raw is not None:
             try:
-                raw = history_bytes(self._endpoint.history_directory, timeline)
-                history = parse_history(timeline, raw)
-            except HistoryError:
-                history = None
-            completed, started, receiver = self._replay()
-            if max(completed.tli, started.tli) == timeline:
-                system, database, pid, _, recovery = self._identity
-                result = Observation(self._endpoint.label, system, database, history, completed,
-                                     started, receiver, recovery, pid)
-                self._phase("replay", stage=stage, observation=result)
-                return result
-        raise Refusal("TOPOLOGY_CHANGED")
+                history = parse_history(timeline, raw.encode("ascii"))
+            except (HistoryError, UnicodeError) as error:
+                raise Refusal("HISTORY_UNKNOWN") from error
+        system, database, pid, _, recovery = self._identity
+        observation = Observation(self._endpoint.label, system, database, history,
+                                  _point(completed, completed_tli), _point(started, started_tli),
+                                  None, recovery, pid)
+        self._phase("replay", stage=stage, observation=observation, local_outcome=outcome)
+        return observation, outcome
 
     def _wait(self, end, timeout):
         self._idle()
@@ -212,6 +207,9 @@ class DirectSession:
             return ReadResult("UNSUPPORTED")
         if wait_ms is not None and (type(wait_ms) is not int or not 1 <= wait_ms <= MAX_WAIT_MS):
             return ReadResult("UNSUPPORTED")
+        if (isinstance(token, str) and len(token) <= TOKEN_LIMIT and token.isascii()
+                and "\0" not in token and token.startswith("TXA1:v1:")):
+            return ReadResult("UNSUPPORTED")
         try:
             anchor = parse_exact_token(token)
         except TokenError:
@@ -224,17 +222,28 @@ class DirectSession:
             self._idle()
             initial_policy = self._policy()
             authority = initial_policy.authority
-            before = self._observe("initial")
+            before, local_outcome = self._observe("initial", token)
             pre_snapshot = coverage(authority, before, anchor)
             self._phase("preliminary", verdict=pre_snapshot, observation=before)
             if pre_snapshot == "BEHIND" and wait_ms is not None:
+                # The origin may be on a future branch of the designated lineage.
+                # A known conflicting origin cannot become eligible by waiting.
+                future_origin = (local_outcome == "HISTORY_UNKNOWN" and
+                                 before.history.branch(anchor.timeline) is None)
+                if local_outcome != "BEHIND" and not future_origin:
+                    return ReadResult("HISTORY_UNKNOWN")
+                compatibility = eligibility(authority, before, before.started)
+                if compatibility != COVERED:
+                    return ReadResult(compatibility)
                 self._same_policy(initial_policy)
                 self._wait(anchor.end, wait_ms)
                 self._same_policy(initial_policy)
-                before = self._observe("after_wait")
+                before, local_outcome = self._observe("after_wait", token)
                 pre_snapshot = coverage(authority, before, anchor)
             if pre_snapshot != COVERED:
                 return ReadResult(pre_snapshot)
+            if local_outcome != COVERED:
+                return ReadResult(local_outcome)
 
             self._phase("pre_snapshot", observation=before)
             self._same_policy(initial_policy)
@@ -242,12 +251,14 @@ class DirectSession:
             held = self._snapshot(request, isolation)
             transaction_started = False
             self._phase("before_release")
-            after = self._observe("release")
+            after, local_outcome = self._observe("release", token)
             self._bound()
             self._same_policy(initial_policy)
             verdict = release(authority, before, after, anchor, pre_snapshot=pre_snapshot)
             if verdict != "SATISFIED":
                 return ReadResult(verdict)
+            if local_outcome != COVERED:
+                return ReadResult(local_outcome)
             if held is None or held[2] != anchor.xid:
                 return ReadResult("HISTORY_UNKNOWN")
             return ReadResult("SATISFIED", held)
@@ -274,7 +285,7 @@ class DirectSession:
         try:
             self._idle()
             policy = self._policy()
-            self._require_identity(_send(self._bound(), IDENTITY_SQL))
+            self._require_identity(_identity_fields(_send(self._bound(), IDENTITY_SQL)))
             _send(self._bound(), "SELECT txanchor.probe_version()")
             _send(self._bound(), "BEGIN")
             write_started = True
@@ -298,7 +309,7 @@ class DirectSession:
             if token.startswith("UNAVAILABLE:"):
                 self._phase("take_refused", request=request, outcome=token)
                 raise Refusal(token)
-            self._require_identity(_send(self._bound(), IDENTITY_SQL))
+            self._require_identity(_identity_fields(_send(self._bound(), IDENTITY_SQL)))
             anchor = parse_exact_token(token)
             authority = policy.authority
             if ((anchor.request, anchor.xid) != (request, int(xid)) or

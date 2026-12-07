@@ -463,6 +463,9 @@ static Oid
 txa_fk_peer(Relation relation, const Trigger *trigger)
 {
     Oid peer = InvalidOid;
+    Oid constraint_oid;
+    Oid constraint_index;
+    Oid constraint_relation;
     HeapTuple tuple;
     Form_pg_constraint constraint;
     int event;
@@ -506,7 +509,17 @@ txa_fk_peer(Relation relation, const Trigger *trigger)
     if (!TRIGGER_TYPE_MATCHES(trigger->tgtype, TRIGGER_TYPE_ROW,
                               TRIGGER_TYPE_AFTER, event))
         return InvalidOid;
-    tuple = SearchSysCache1(CONSTROID, ObjectIdGetDatum(trigger->tgconstraint));
+
+    /*
+     * The catalogue access below can accept invalidation messages and rebuild
+     * the relcache entry, which frees the TriggerDesc that "trigger" points
+     * into.  Copy the fields still needed and do not use "trigger" after this.
+     */
+    constraint_oid = trigger->tgconstraint;
+    constraint_index = trigger->tgconstrindid;
+    constraint_relation = trigger->tgconstrrelid;
+
+    tuple = SearchSysCache1(CONSTROID, ObjectIdGetDatum(constraint_oid));
     if (!HeapTupleIsValid(tuple))
         return InvalidOid;
     constraint = (Form_pg_constraint) GETSTRUCT(tuple);
@@ -518,18 +531,18 @@ txa_fk_peer(Relation relation, const Trigger *trigger)
         txa_fk_action(constraint->confdeltype) &&
         (constraint->confmatchtype == FKCONSTR_MATCH_SIMPLE ||
          constraint->confmatchtype == FKCONSTR_MATCH_FULL) &&
-        trigger->tgconstrindid == constraint->conindid &&
+        constraint_index == constraint->conindid &&
         RelationGetRelid(relation) == (referencing ? constraint->conrelid :
                                                     constraint->confrelid) &&
-        trigger->tgconstrrelid == (referencing ? constraint->confrelid :
-                                                constraint->conrelid) &&
+        constraint_relation == (referencing ? constraint->confrelid :
+                                             constraint->conrelid) &&
         (referencing || action == (event == TRIGGER_TYPE_UPDATE ?
                                     constraint->confupdtype : constraint->confdeltype)) &&
         txa_fk_operators(tuple, Anum_pg_constraint_conpfeqop) &&
         txa_fk_operators(tuple, Anum_pg_constraint_conppeqop) &&
         txa_fk_operators(tuple, Anum_pg_constraint_conffeqop))
     {
-        Relation other = relation_open(trigger->tgconstrrelid, AccessShareLock);
+        Relation other = relation_open(constraint_relation, AccessShareLock);
         Relation key_index = index_open(constraint->conindid, AccessShareLock);
 
         if (txa_heap(other) && txa_columns(other, CMD_DELETE) &&

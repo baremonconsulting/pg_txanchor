@@ -1,5 +1,6 @@
 """Prove the B4 application DML scope using committed data and decoded WAL."""
 
+import argparse
 import io
 import os
 import re
@@ -529,12 +530,28 @@ def verify_wal_cost(lab, writer, observer):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--relcache-fk", action="store_true",
+                        help="run the FK controls with cache discarding on the writer")
+    arguments = parser.parse_args()
     lab = main_lab(Evidence(os.environ["TXA2_RUN_DIR"]))
-    schema = fixture_schema(lab, "cases")
+    schema = fixture_schema(lab, "relcache" if arguments.relcache_fk else "cases")
     with lab.connect() as writer, lab.connect() as observer:
         lab.warm(writer)
         use_schema(writer, schema)
         use_schema(observer, schema)
+        if arguments.relcache_fk:
+            # The refusal controls record an adjacent write in this table.
+            query(writer, "CREATE TABLE control(op text PRIMARY KEY)")
+            settle_catalogs(writer)
+            query(writer, "SET debug_discard_caches = 1")
+            level = value(writer, "SELECT current_setting('debug_discard_caches')::integer")
+            require(level == 1, "FK diagnostic did not enable cache discarding")
+            lab.evidence.status("B4-FK-relcache-settings", debug_discard_caches=level)
+            prove_foreign_keys(lab, writer, observer)
+            lab.evidence.status("B4-FK-relcache-controls", debug_discard_caches=level)
+            print(f"Application DML FK controls validated in {lab.evidence.path}")
+            return
         fixture_controls(lab, writer, observer, schema)
         prove_foreign_keys(lab, writer, observer)
         prove_toast(lab, writer, observer)

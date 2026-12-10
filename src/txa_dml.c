@@ -177,9 +177,11 @@ txa_prepared_parameter_array(const ArrayType *types)
 }
 
 /*
- * Simple BEGIN drops PostgreSQL's unnamed statement. A client can still bind
- * a named statement without executing it, so check existing declarations,
- * including unused parameters, before any application effects can qualify.
+ * A simple BEGIN drops PostgreSQL's unnamed statement; an extended BEGIN
+ * relies on pg_txanchor.c's unproved_parse_since_simple for it.  A client can
+ * still bind a named statement without executing it, so check existing
+ * declarations, including unused parameters, before any application effects
+ * can qualify.
  */
 bool
 txa_dml_prepared_parameters(void)

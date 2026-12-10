@@ -31,10 +31,15 @@ Preserve the raw files in `final/` and `failures/`, along with archives, logs, a
 ## Exact capture protocol
 
 On an operator-provisioned direct connection, preload the probe with a standalone
-`SELECT txanchor.probe_version()`. Send each command as a separate statement.
+simple-query `SELECT txanchor.probe_version()`. Send each command as a separate statement.
 Start the transaction with a simple-query `BEGIN`, or with an extended-protocol
-`BEGIN` when no protocol-level Parse has declared an unsupported parameter type
-since the last simple-query statement. The probe supports bound
+`BEGIN` when no protocol-level Parse has declared or inferred an unsupported
+parameter type since the backend's last simple-query statement. A backend that
+loaded the library through the extended protocol has not seen the earlier
+Parses, so it must run one simple-query statement first. The same applies to a
+load through `session_preload_libraries` or `local_preload_libraries`. A
+preload through `shared_preload_libraries` or a load by a simple-query
+statement needs nothing more. The probe supports bound
 parameters and cached DML plans when it can verify the original statement,
 the resolved parameter types and the executed target.
 

@@ -68,8 +68,11 @@ SELECT txanchor.take_commit_token($1) AS simple_token \bind 'pl-after-simple' \g
 SELECT split_part(:'simple_token', ':', 3) = 'exact' AS after_simple_exact;
 
 -- 6. A named statement with an unproved parameter type also blocks the proof
---    of an extended BEGIN, as it blocks a simple BEGIN.
+--    of an extended BEGIN, as it blocks a simple BEGIN.  The simple statement
+--    after PREPARE clears the unnamed-statement condition, so only the named
+--    statement can block the proof here.
 PREPARE pl_named_unproved(pg_catalog.inet) AS SELECT $1;
+SELECT 1 AS simple_after_prepare;
 BEGIN \bind \g
 SELECT txanchor.arm($1) \bind 'pl-named-unproved' \g
 ROLLBACK;
@@ -94,6 +97,81 @@ SELECT txanchor.take_commit_token($1) \bind 'pl-commit-fails' \sendpipeline
 \endpipeline
 SELECT count(*) AS committed_rows FROM txa_pl_deferred;
 SELECT txanchor.take_commit_token('pl-commit-fails') AS after_failed_commit;
+
+-- 8. A DO block that rolls back inside a bound portal releases the portal's
+--    cached plan.  Its nested statements are not simple-protocol statements,
+--    so the unnamed statement with an unproved parameter type survives and
+--    blocks the proof of the extended BEGIN that follows.
+SELECT 1 AS simple_before_do;
+BEGIN \parse pl_begin_do
+DO $$ BEGIN ROLLBACK; PERFORM count(*) FROM pg_catalog.pg_class; END $$ \parse pl_do
+SELECT $1::pg_catalog.inet \parse ''
+\bind_named pl_do \g
+\bind_named pl_begin_do \g
+SELECT txanchor.arm($1) \bind 'pl-do-rollback' \g
+ROLLBACK;
+\close_prepared pl_do
+\close_prepared pl_begin_do
+
+-- 8b. The same with a utility statement after the rollback, which reaches
+--     the ProcessUtility hook rather than ExecutorStart.
+SELECT 1 AS simple_before_do_utility;
+BEGIN \parse pl_begin_du
+DO $$ BEGIN ROLLBACK; EXECUTE 'RESET work_mem'; END $$ \parse pl_do_utility
+SELECT $1::pg_catalog.inet \parse ''
+\bind_named pl_do_utility \g
+\bind_named pl_begin_du \g
+SELECT txanchor.arm($1) \bind 'pl-do-utility' \g
+ROLLBACK;
+\close_prepared pl_do_utility
+\close_prepared pl_begin_du
+
+-- 8c. A procedure that rolls back behaves like the DO block.
+CREATE PROCEDURE pl_rollback_proc() LANGUAGE plpgsql AS $$
+BEGIN ROLLBACK; PERFORM count(*) FROM pg_catalog.pg_class; END $$;
+SELECT 1 AS simple_before_call;
+BEGIN \parse pl_begin_call
+CALL pl_rollback_proc() \parse pl_call
+SELECT $1::pg_catalog.inet \parse ''
+\bind_named pl_call \g
+\bind_named pl_begin_call \g
+SELECT txanchor.arm($1) \bind 'pl-call-rollback' \g
+ROLLBACK;
+\close_prepared pl_call
+\close_prepared pl_begin_call
+DROP PROCEDURE pl_rollback_proc();
+
+-- 9. A backend that loads the library through an extended-protocol statement
+--    has not observed the Parses before the load, so an extended BEGIN stays
+--    unproved until a simple-protocol statement drops the unnamed statement.
+--    This shows the lazy load only on an instance without pg_txanchor in
+--    shared_preload_libraries, such as the lab.
+\c
+SELECT $1::pg_catalog.inet \parse ''
+SELECT txanchor.probe_version() LIKE 'pg_txanchor/%' AS loaded_by_extended \parse pl_probe
+BEGIN \parse pl_begin_lazy
+\bind_named pl_probe \g
+\bind_named pl_begin_lazy \g
+SELECT txanchor.arm($1) \bind 'pl-lazy-load' \g
+ROLLBACK;
+-- The simple ROLLBACK dropped the unnamed statement, so the proof is available.
+-- Without the fix the first attempt arms, and its ROLLBACK leaves a pending
+-- result that the next BEGIN would count as an effect before arm.  With the
+-- fix this take returns NO_TOKEN and changes nothing.
+SELECT txanchor.take_commit_token('pl-lazy-load') AS lazy_load_take;
+\bind_named pl_begin_lazy \g
+SELECT txanchor.arm($1) \bind 'pl-lazy-simple' \g
+ROLLBACK;
+\close_prepared pl_probe
+\close_prepared pl_begin_lazy
+
+-- 9b. A backend that loads the library with a simple-protocol statement can
+--     prove an extended BEGIN straight away.
+\c
+SELECT txanchor.probe_version() LIKE 'pg_txanchor/%' AS loaded_by_simple;
+BEGIN \bind \g
+SELECT txanchor.arm($1) \bind 'pl-simple-load' \g
+ROLLBACK;
 
 SELECT id, op FROM txa_pl ORDER BY id;
 DROP TABLE txa_pl_deferred, txa_pl;

@@ -133,8 +133,11 @@ static Oid executing_function;
 /*
  * Set when a protocol-level Parse declares a parameter type outside the
  * proved set.  pg_prepared_statements does not show the unnamed statement,
- * and exec_simple_query drops it, so a simple-protocol statement clears this.
- * A BEGIN over the extended protocol is proved only while it is clear.
+ * and exec_simple_query drops it, so only a top-level simple-protocol
+ * statement clears this.  A backend that loaded us lazily has not seen the
+ * Parses before the load, so it starts set unless the load happened inside a
+ * simple-protocol statement.  A BEGIN over the extended protocol is proved
+ * only while it is clear.
  */
 static bool unproved_parse_since_simple;
 static post_parse_analyze_hook_type previous_post_parse_analyze;
@@ -405,14 +408,20 @@ txa_observe_between_writes(void)
 
 /*
  * exec_simple_query drops the unnamed statement and runs each statement in
- * the unnamed portal without a cached plan.  Bound portals carry a cached
- * plan and cursor portals carry a name, so neither clears the flag.
+ * the unnamed portal without a cached plan, with debug_query_string itself as
+ * the portal's source text.  exec_bind_message copies the query string into
+ * a bound portal and exec_execute_message points debug_query_string at
+ * another copy, so an extended-protocol portal never matches, even after a
+ * CALL or DO that rolled back released its cached plan.  Cursor portals carry
+ * a name.
  */
 static void
 txa_note_simple_protocol(void)
 {
     if (ActivePortal != NULL && ActivePortal->cplan == NULL &&
-        ActivePortal->name != NULL && ActivePortal->name[0] == '\0')
+        ActivePortal->name != NULL && ActivePortal->name[0] == '\0' &&
+        ActivePortal->sourceText != NULL &&
+        ActivePortal->sourceText == debug_query_string)
         unproved_parse_since_simple = false;
 }
 
@@ -926,6 +935,9 @@ _PG_init(void)
 
     /* A backend that loaded us mid-transaction must finish that transaction. */
     lifecycle_ready = !IsTransactionState();
+    /* Parses before a lazy load were not observed; a preload sees them all. */
+    unproved_parse_since_simple = !process_shared_preload_libraries_in_progress;
+    txa_note_simple_protocol();
 
     previous_post_parse_analyze = post_parse_analyze_hook;
     post_parse_analyze_hook = txa_post_parse_analyze;

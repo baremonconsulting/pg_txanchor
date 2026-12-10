@@ -71,6 +71,16 @@ typedef struct TxaRequest
     Oid extension_oid;
 } TxaRequest;
 
+typedef struct TxaDmlState
+{
+    QueryDesc *query;
+    List *foreign_key_peers;
+    XLogRecPtr start;
+    bool ran;
+    bool finishing;
+    MemoryContextCallback cleanup;
+} TxaDmlState;
+
 typedef struct TxaCapture
 {
     bool explicit_begin;
@@ -81,16 +91,13 @@ typedef struct TxaCapture
     bool token_v2;
     bool writing;
     bool receipt_written;
-    bool dml_ran;
-    bool dml_finishing;
+    bool dml_incomplete;
     bool internal_insert_seen;
     bool precommit_valid;
     TxaRequest request;
     TxaReason reason;
     Oid relation_oid;
-    QueryDesc *dml;
-    List *foreign_key_peers;
-    XLogRecPtr dml_start;
+    TxaDmlState *dml;
     XLogRecPtr observed_end;
     XLogRecPtr write_end;
     XLogRecPtr prior_commit_end;
@@ -360,8 +367,9 @@ txa_query_call(Query *query)
 static bool
 txa_ri_active(void)
 {
-    return capture.dml_finishing && capture.foreign_key_peers != NIL &&
-           DatumGetInt32(pg_trigger_depth(NULL)) > 0;
+    return capture.dml != NULL && capture.dml->finishing &&
+           capture.dml->foreign_key_peers != NIL &&
+           DatumGetInt32(OidFunctionCall0(F_PG_TRIGGER_DEPTH)) > 0;
 }
 
 static bool
@@ -373,7 +381,7 @@ txa_ri_query_allowed(Query *query)
     if (!txa_ri_active())
         return false;
     before = XactLastRecEnd;
-    allowed = txa_ri_query(query, capture.foreign_key_peers);
+    allowed = txa_ri_query(query, capture.dml->foreign_key_peers);
     if (XactLastRecEnd != before)
         txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
     return allowed;
@@ -478,10 +486,33 @@ txa_plan_call(PlannedStmt *stmt)
     return txa_target_call(plan->targetlist);
 }
 
+static TxaDmlState *
+txa_tracked_dml(QueryDesc *desc)
+{
+    if (capture.dml != NULL && capture.dml->query == desc)
+        return capture.dml;
+    return NULL;
+}
+
+/*
+ * The portal context owns the tracking state and its peers. An ERROR can
+ * discard that context before the normal ExecutorFinish path runs.
+ */
+static void
+txa_forget_dml(void *arg)
+{
+    if (capture.dml == arg)
+    {
+        capture.dml = NULL;
+        capture.dml_incomplete = true;
+    }
+}
+
 static void
 txa_executor_start(QueryDesc *desc, int eflags)
 {
     PlannedStmt *stmt = desc->plannedstmt;
+    TxaDmlState *state;
 
     if (capture.writing)
     {
@@ -504,9 +535,15 @@ txa_executor_start(QueryDesc *desc, int eflags)
             !(eflags & (EXEC_FLAG_EXPLAIN_ONLY | EXEC_FLAG_SKIP_TRIGGERS)) &&
             txa_dml_plan(desc, &peers) && XactLastRecEnd == capture.observed_end)
         {
-            capture.dml = desc;
-            capture.dml_start = XactLastRecEnd;
-            capture.foreign_key_peers = peers;
+            /* Track from before ExecutorStart, including any nested effects. */
+            state = palloc0_object(TxaDmlState);
+            state->query = desc;
+            state->start = XactLastRecEnd;
+            state->foreign_key_peers = peers;
+            state->cleanup.func = txa_forget_dml;
+            state->cleanup.arg = state;
+            MemoryContextRegisterResetCallback(CurrentMemoryContext, &state->cleanup);
+            capture.dml = state;
         }
         else
         {
@@ -515,7 +552,7 @@ txa_executor_start(QueryDesc *desc, int eflags)
         }
     }
     else if ((IsTransactionBlock() || result.pending) &&
-             !(txa_ri_active() && txa_ri_plan(stmt, capture.foreign_key_peers)) &&
+             !(txa_ri_active() && txa_ri_plan(stmt, capture.dml->foreign_key_peers)) &&
              !txa_call_allowed(txa_plan_call(stmt)))
         txa_other_statement();
 
@@ -524,30 +561,33 @@ txa_executor_start(QueryDesc *desc, int eflags)
     else
         standard_ExecutorStart(desc, eflags);
 
-    if (capture.dml == desc &&
-        (!txa_dml_open_indexes(desc) || XactLastRecEnd != capture.dml_start))
+    state = txa_tracked_dml(desc);
+    if (state != NULL &&
+        (!txa_dml_open_indexes(desc) || XactLastRecEnd != state->start))
         txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
 }
 
 static void
 txa_executor_run(QueryDesc *desc, ScanDirection direction, uint64 count)
 {
+    TxaDmlState *state = txa_tracked_dml(desc);
     TxaCall saved_call = executing_call;
     Oid saved_function = executing_function;
 
-    if (capture.dml == desc)
+    if (state != NULL)
     {
-        if (capture.dml_ran || !ScanDirectionIsForward(direction) || count != 0 ||
-            XactLastRecEnd != capture.dml_start)
+        if (state->ran || !ScanDirectionIsForward(direction) || count != 0 ||
+            XactLastRecEnd != state->start)
             txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
-        capture.dml_ran = true;
+        state->ran = true;
     }
     else
     {
         txa_observe_between_writes();
         /* A portal can be started by Bind before an application arms. */
         if (capture.armed && capture.application_dml && !capture.writing &&
-            !(txa_ri_active() && txa_ri_plan(desc->plannedstmt, capture.foreign_key_peers)) &&
+            !(txa_ri_active() &&
+              txa_ri_plan(desc->plannedstmt, capture.dml->foreign_key_peers)) &&
             !txa_call_allowed(txa_plan_call(desc->plannedstmt)))
             txa_other_statement();
     }
@@ -600,10 +640,10 @@ txa_record_write(XLogRecPtr before)
 static void
 txa_executor_finish(QueryDesc *desc)
 {
-    bool tracked = capture.dml == desc;
+    TxaDmlState *state = txa_tracked_dml(desc);
 
-    if (tracked)
-        capture.dml_finishing = true;
+    if (state != NULL)
+        state->finishing = true;
 
     PG_TRY();
     {
@@ -614,27 +654,25 @@ txa_executor_finish(QueryDesc *desc)
     }
     PG_FINALLY();
     {
-        if (tracked)
-            capture.dml_finishing = false;
+        if (state != NULL && capture.dml == state)
+            state->finishing = false;
     }
     PG_END_TRY();
 
-    if (tracked)
+    if (state != NULL && capture.dml == state)
     {
         if (capture.reason == TXA_REASON_NONE)
         {
-            if (!capture.dml_ran || desc->estate->es_total_processed == 0)
+            if (!state->ran || desc->estate->es_total_processed == 0)
             {
-                if (XactLastRecEnd != capture.dml_start)
+                if (XactLastRecEnd != state->start)
                     txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
             }
             else
-                txa_record_write(capture.dml_start);
+                txa_record_write(state->start);
         }
         capture.dml = NULL;
-        capture.dml_ran = false;
-        list_free(capture.foreign_key_peers);
-        capture.foreign_key_peers = NIL;
+        list_free(state->foreign_key_peers);
     }
 }
 
@@ -721,7 +759,8 @@ txa_precommit(void)
         txa_invalidate(TXA_REASON_NO_SUPPORTED_WRITE);
         return;
     }
-    if (capture.dml != NULL || XactLastRecEnd != capture.write_end ||
+    if (capture.dml != NULL || capture.dml_incomplete ||
+        XactLastRecEnd != capture.write_end ||
         (MyXactFlags & XACT_FLAGS_ACCESSEDTEMPNAMESPACE))
     {
         txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
@@ -838,12 +877,17 @@ txa_subxact_callback(SubXactEvent event, SubTransactionId my_subid,
                      SubTransactionId parent_subid, void *arg)
 {
     if (event == SUBXACT_EVENT_ABORT_SUB)
+    {
         txa_invalidate(TXA_REASON_SUBXACT_ABORT);
+        capture.dml = NULL;
+    }
 }
 
 void
 _PG_init(void)
 {
+    txa_dml_init();
+
     /* A backend that loaded us mid-transaction must finish that transaction. */
     lifecycle_ready = !IsTransactionState();
 

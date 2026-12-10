@@ -116,6 +116,47 @@ SELECT count(*) AS receipts FROM txanchor.capture_receipts;
         0
 (1 row)
 
+-- A simple BEGIN establishes the protocol proof before the unnamed Parse.
+BEGIN;
+SELECT $1::pg_catalog.inet \parse ''
+SELECT txanchor.arm('app-wire-unproved');
+              arm              
+-------------------------------
+ UNSUPPORTED:PROTOCOL_UNPROVED
+(1 row)
+
+INSERT INTO txa_app VALUES (6, 'wire-parse');
+COMMIT;
+SELECT txanchor.take_commit_token('app-wire-unproved');
+  take_commit_token   
+----------------------
+ UNAVAILABLE:NO_TOKEN
+(1 row)
+
+SELECT op = 'wire-parse' AS unarmed_write FROM txa_app WHERE id = 6;
+ unarmed_write 
+---------------
+ t
+(1 row)
+
+BEGIN;
+SELECT $1::pg_catalog.int4 \parse ''
+SELECT txanchor.arm('app-wire-proved');
+  arm  
+-------
+ ARMED
+(1 row)
+
+INSERT INTO txa_app VALUES (7, 'wire-parse');
+COMMIT;
+SELECT txanchor.take_commit_token('app-wire-proved') AS wire_token \gset
+SELECT split_part(:'wire_token', ':', 2) = 'v2' AND
+       split_part(:'wire_token', ':', 3) = 'exact' AS wire_exact;
+ wire_exact 
+------------
+ t
+(1 row)
+
 CREATE TABLE txa_rules(id integer, op text);
 CREATE RULE txa_redirect AS ON INSERT TO txa_rules DO INSTEAD
     INSERT INTO txa_app VALUES (NEW.id, NEW.op);

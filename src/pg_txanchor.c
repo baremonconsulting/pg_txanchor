@@ -129,6 +129,14 @@ static TxaCapture capture;
 static TxaResult result;
 static TxaCall executing_call;
 static Oid executing_function;
+
+/*
+ * Set when a protocol-level Parse declares a parameter type outside the
+ * proved set.  pg_prepared_statements does not show the unnamed statement,
+ * and exec_simple_query drops it, so a simple-protocol statement clears this.
+ * A BEGIN over the extended protocol is proved only while it is clear.
+ */
+static bool unproved_parse_since_simple;
 static post_parse_analyze_hook_type previous_post_parse_analyze;
 static needs_fmgr_hook_type previous_needs_fmgr;
 static fmgr_hook_type previous_fmgr;
@@ -395,6 +403,19 @@ txa_observe_between_writes(void)
         txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
 }
 
+/*
+ * exec_simple_query drops the unnamed statement and runs each statement in
+ * the unnamed portal without a cached plan.  Bound portals carry a cached
+ * plan and cursor portals carry a name, so neither clears the flag.
+ */
+static void
+txa_note_simple_protocol(void)
+{
+    if (ActivePortal != NULL && ActivePortal->cplan == NULL &&
+        ActivePortal->name != NULL && ActivePortal->name[0] == '\0')
+        unproved_parse_since_simple = false;
+}
+
 static void
 txa_post_parse_analyze(ParseState *pstate, Query *query, const JumbleState *jstate)
 {
@@ -403,6 +424,11 @@ txa_post_parse_analyze(ParseState *pstate, Query *query, const JumbleState *jsta
 
     if (txa_ri_query_allowed(query))
         return;
+    /* Only a protocol-level Parse can leave a statement for a later Bind. */
+    if (!capture.writing && pstate->p_sourcetext != NULL &&
+        pstate->p_sourcetext == debug_query_string &&
+        !txa_dml_parse_parameters(pstate))
+        unproved_parse_since_simple = true;
     if (capture.explicit_begin && !capture.writing && !txa_dml_parse_parameters(pstate))
     {
         capture.protocol_proved = false;
@@ -514,6 +540,7 @@ txa_executor_start(QueryDesc *desc, int eflags)
     PlannedStmt *stmt = desc->plannedstmt;
     TxaDmlState *state;
 
+    txa_note_simple_protocol();
     if (capture.writing)
     {
         if (!capture.internal_insert_seen && stmt->commandType == CMD_INSERT &&
@@ -719,6 +746,7 @@ txa_process_utility(PlannedStmt *stmt, const char *query_string,
         (((TransactionStmt *) node)->kind == TRANS_STMT_BEGIN ||
          ((TransactionStmt *) node)->kind == TRANS_STMT_START);
 
+    txa_note_simple_protocol();
     txa_observe_between_writes();
     if (capture.armed && capture.application_dml &&
         (capture.dml != NULL || !txa_dml_single_statement(query_string)))
@@ -741,7 +769,15 @@ txa_process_utility(PlannedStmt *stmt, const char *query_string,
         XLogRecPtr before = XactLastRecEnd;
 
         capture.explicit_begin = true;
-        capture.protocol_proved = ActivePortal != NULL && ActivePortal->cplan == NULL &&
+        /*
+         * A simple-protocol BEGIN has no cached plan and follows the drop of
+         * the unnamed statement.  An extended-protocol BEGIN qualifies only
+         * when no unproved protocol-level Parse has happened since the last
+         * simple-protocol statement, so the unnamed statement is proved too.
+         */
+        capture.protocol_proved = ActivePortal != NULL &&
+                                  (ActivePortal->cplan == NULL ||
+                                   !unproved_parse_since_simple) &&
                                   txa_dml_single_statement(query_string) &&
                                   txa_dml_prepared_parameters() &&
                                   XactLastRecEnd == before;

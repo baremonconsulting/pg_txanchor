@@ -2,3 +2,4 @@ test: pg_txanchor
 test: pg_txanchor_capture
 test: pg_txanchor_dml
 test: pg_txanchor_relcache
+test: pg_txanchor_pipeline

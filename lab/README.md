@@ -32,9 +32,16 @@ Preserve the raw files in `final/` and `failures/`, along with archives, logs, a
 
 On an operator-provisioned direct connection, preload the probe with a standalone
 `SELECT txanchor.probe_version()`. Send each command as a separate statement.
-Start the transaction with a simple-query `BEGIN`. The probe supports bound
+Start the transaction with a simple-query `BEGIN`, or with an extended-protocol
+`BEGIN` when no protocol-level Parse has declared an unsupported parameter type
+since the last simple-query statement. The probe supports bound
 parameters and cached DML plans when it can verify the original statement,
 the resolved parameter types and the executed target.
+
+A client can pipeline `BEGIN` with `arm` and `COMMIT` with `take_commit_token`,
+one statement per Parse, so that capture adds no network exchange. If the
+`COMMIT` fails, the server skips the rest of that pipeline segment, so `take`
+does not run.
 
 ```sql
 BEGIN;

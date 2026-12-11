@@ -7,6 +7,11 @@ comment-only statement.  PostgreSQL 19.0 stores that declaration without parse
 analysis, so no parser hook sees the Parse, and a Bind of the statement still
 runs the input function of the declared type.
 
+The fastpath cases call functions with FunctionCall messages through PQfn and
+the large-object functions.  libpq refuses PQfn in pipeline mode and cannot
+execute a named portal, so the one sequence it cannot express writes protocol
+messages to the connection's own socket between libpq calls.
+
 Usage: libpq_protocol_client.py DBNAME CASE.  The connection uses the usual
 libpq environment (PGHOST, PGPORT, PGUSER).  The script prints one result line
 and exits 0; an unexpected server response is printed as an ERROR line.
@@ -14,11 +19,14 @@ and exits 0; an unexpected server response is printed as an ERROR line.
 import ctypes
 import ctypes.util
 import os
+import select
 import shutil
+import struct
 import subprocess
 import sys
 
 INETOID = 869
+INV_READ = 0x00040000
 OK_STATUSES = {"PGRES_COMMAND_OK", "PGRES_TUPLES_OK", "PGRES_EMPTY_QUERY"}
 
 
@@ -103,6 +111,28 @@ pq.PQsendFlushRequest.restype = ctypes.c_int
 pq.PQsendFlushRequest.argtypes = [ctypes.c_void_p]
 pq.PQflush.restype = ctypes.c_int
 pq.PQflush.argtypes = [ctypes.c_void_p]
+pq.PQsocket.restype = ctypes.c_int
+pq.PQsocket.argtypes = [ctypes.c_void_p]
+
+
+class PQArgValue(ctypes.Union):
+    _fields_ = [("ptr", ctypes.POINTER(ctypes.c_int)), ("integer", ctypes.c_int)]
+
+
+class PQArgBlock(ctypes.Structure):
+    _fields_ = [("len", ctypes.c_int), ("isint", ctypes.c_int), ("u", PQArgValue)]
+
+
+pq.PQfn.restype = ctypes.c_void_p
+pq.PQfn.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int),
+                    ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.POINTER(PQArgBlock),
+                    ctypes.c_int]
+pq.lo_open.restype = ctypes.c_int
+pq.lo_open.argtypes = [ctypes.c_void_p, Oid, ctypes.c_int]
+pq.lo_read.restype = ctypes.c_int
+pq.lo_read.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t]
+pq.lo_close.restype = ctypes.c_int
+pq.lo_close.argtypes = [ctypes.c_void_p, ctypes.c_int]
 
 
 def conninfo_value(value):
@@ -110,8 +140,9 @@ def conninfo_value(value):
 
 
 class Session:
-    def __init__(self, dbname):
-        self.conn = pq.PQconnectdb(("dbname=%s" % conninfo_value(dbname)).encode())
+    def __init__(self, dbname, options=""):
+        self.conn = pq.PQconnectdb(("dbname=%s %s" % (conninfo_value(dbname),
+                                                      options)).encode())
         if not self.conn or pq.PQstatus(self.conn) != 0:
             fail("connect", pq.PQerrorMessage(self.conn).decode(errors="replace"))
 
@@ -132,6 +163,45 @@ class Session:
 
     def simple(self, step, sql):
         return self.check(step, pq.PQexec(self.conn, sql.encode()))
+
+    def fastpath(self, step, function, args=()):
+        """Call a function with a FunctionCall message through PQfn.  An int
+        argument is sent as a 4-byte integer and a str as text.  Return the
+        result bytes, or None for a null result."""
+        blocks = (PQArgBlock * max(len(args), 1))()
+        keep = []
+        for block, arg in zip(blocks, args):
+            if isinstance(arg, int):
+                block.len, block.isint, block.u.integer = 4, 1, arg
+            else:
+                data = arg.encode()
+                keep.append(ctypes.create_string_buffer(data, len(data)))
+                block.len, block.isint = len(data), 0
+                block.u.ptr = ctypes.cast(keep[-1], ctypes.POINTER(ctypes.c_int))
+        # PQfn copies the whole result into this buffer; every result here is short.
+        out = ctypes.create_string_buffer(256)
+        size = ctypes.c_int(0)
+        self.check(step, pq.PQfn(self.conn, function,
+                                 ctypes.cast(out, ctypes.POINTER(ctypes.c_int)),
+                                 ctypes.byref(size), 0, blocks, len(args)))
+        return out.raw[:size.value] if size.value >= 0 else None
+
+    def oid(self, step, regprocedure):
+        """The OID of a function, looked up by a simple-protocol statement."""
+        return int(self.simple(step, "SELECT '%s'::pg_catalog.regprocedure::pg_catalog.oid"
+                               % regprocedure))
+
+    def lo_read_all(self, step, loid):
+        """Open a large object for reading, read it and close it through libpq's
+        large-object functions, which send FunctionCall messages."""
+        fd = pq.lo_open(self.conn, loid, INV_READ)
+        if fd < 0:
+            fail(step, pq.PQerrorMessage(self.conn).decode(errors="replace").strip())
+        buf = ctypes.create_string_buffer(64)
+        count = pq.lo_read(self.conn, fd, buf, 64)
+        if count < 0 or pq.lo_close(self.conn, fd) != 0:
+            fail(step, pq.PQerrorMessage(self.conn).decode(errors="replace").strip())
+        return buf.raw[:count].decode()
 
     def parse(self, step, name, sql, types):
         array = (Oid * len(types))(*types) if types else None
@@ -216,6 +286,91 @@ def send_params(sql, values):
     array = (ctypes.c_char_p * len(values))(*[v.encode() for v in values])
     return lambda conn: pq.PQsendQueryParams(conn, sql.encode(), len(values), None, array, None,
                                              None, 0)
+
+
+class RawProtocol:
+    """Protocol messages written to a libpq connection's socket between libpq
+    calls, for a sequence that libpq cannot send.  The connection must use no
+    TLS or GSS encryption.  Each exchange reads the server's messages up to the
+    response to its last message, so libpq finds the connection idle again."""
+
+    def __init__(self, session):
+        self.fd = pq.PQsocket(session.conn)
+        self.pending = b""
+
+    def send(self, step, *messages):
+        data = b"".join(messages)
+        while data:
+            if not select.select([], [self.fd], [], 30)[1]:
+                fail(step, "the connection does not accept data")
+            data = data[os.write(self.fd, data):]
+
+    def receive(self, step):
+        """The next message other than a notice or a parameter status."""
+        while True:
+            if len(self.pending) >= 5:
+                size = struct.unpack("!I", self.pending[1:5])[0]
+                if len(self.pending) >= 1 + size:
+                    kind, body = self.pending[:1], self.pending[5:1 + size]
+                    self.pending = self.pending[1 + size:]
+                    if kind == b"E":
+                        fail(step, " ".join(field[1:].decode(errors="replace")
+                                            for field in body.split(b"\0")
+                                            if field[:1] in (b"S", b"M")))
+                    if kind not in (b"N", b"S"):
+                        return kind, body
+                    continue
+            if not select.select([self.fd], [], [], 30)[0]:
+                fail(step, "no response")
+            chunk = os.read(self.fd, 65536)
+            if not chunk:
+                fail(step, "the server closed the connection")
+            self.pending += chunk
+
+    def until(self, step, last):
+        """Read up to a message of type last; return the first column of each row."""
+        values = []
+        while True:
+            kind, body = self.receive(step)
+            if kind == b"D":
+                size = struct.unpack("!i", body[2:6])[0]
+                values.append(None if size < 0 else body[6:6 + size].decode())
+            if kind == last:
+                return values
+
+
+def raw_message(kind, body=b""):
+    return kind + struct.pack("!I", len(body) + 4) + body
+
+
+def raw_parse(sql, parameters):
+    """Parse into the unnamed statement, with parameter types left to the server."""
+    return raw_message(b"P", b"\0" + sql.encode() + b"\0" + struct.pack("!H", parameters) +
+                       b"\0\0\0\0" * parameters)
+
+
+def raw_bind(values):
+    """Bind the unnamed statement to the unnamed portal, all values and results as text."""
+    body = b"\0\0" + struct.pack("!HH", 0, len(values))
+    for value in values:
+        body += struct.pack("!i", len(value)) + value
+    return raw_message(b"B", body + struct.pack("!H", 0))
+
+
+def raw_execute(portal):
+    return raw_message(b"E", portal.encode() + b"\0" + struct.pack("!i", 0))
+
+
+def raw_function_call(function, args):
+    """A FunctionCall message with binary arguments and a binary result."""
+    body = struct.pack("!IHHH", function, 1, 1, len(args))
+    for arg in args:
+        body += struct.pack("!i", len(arg)) + arg
+    return raw_message(b"F", body + struct.pack("!H", 1))
+
+
+RAW_SYNC = raw_message(b"S")
+RAW_FLUSH = raw_message(b"H")
 
 
 def fail(step, message):
@@ -382,6 +537,178 @@ def parse_before_named_begin(session):
     return "arm=%s take=%s" % (values[-1], taken)
 
 
+LOID = 31031
+
+
+def exact(token):
+    return "EXACT" if token is not None and token.split(":")[2:3] == ["exact"] else token
+
+
+def fastpath_setup(session):
+    """TXA-31: load, warm this new backend's caches and the sequence, so that only
+    the FunctionCall can invalidate, and look up the OIDs of nextval and the
+    sequence with simple-protocol statements before any transaction starts."""
+    load(session)
+    session.simple("warm sequence", NEXTVAL)
+    session.simple("warm table", "SELECT count(*) FROM txa_pl_libpq")
+    nextval = session.oid("nextval oid", "pg_catalog.nextval(pg_catalog.regclass)")
+    sequence = int(session.simple("sequence oid",
+                                  "SELECT 'txa_pl_seq'::pg_catalog.regclass::pg_catalog.oid"))
+    return nextval, sequence
+
+
+def fastpath_in_transaction(session, row, where):
+    """TXA-31: nextval through PQfn after the INSERT of an armed transaction
+    (where="armed"), after its COMMIT and before take ("pending", a control: the
+    call runs in a transaction of its own, whose end discards the result), or
+    before BEGIN in a transaction of its own ("own", a control that stays exact)."""
+    request = "pl-libpq-fastpath-%d" % row
+    nextval, sequence = fastpath_setup(session)
+    if where == "own":
+        session.fastpath("fastpath", nextval, [sequence])
+    session.simple("begin", "BEGIN")
+    armed = session.simple("arm", "SELECT txanchor.arm('%s')" % request)
+    session.simple("insert", "INSERT INTO txa_pl_libpq VALUES (%d, '%s')" % (row, request))
+    if where == "armed":
+        session.fastpath("fastpath", nextval, [sequence])
+    session.simple("commit", "COMMIT")
+    if where == "pending":
+        session.fastpath("fastpath", nextval, [sequence])
+    token = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+    return "arm=%s take=%s" % (armed, exact(token))
+
+
+def fastpath_before_arm(session, call_arm=False):
+    """TXA-31: a simple-protocol BEGIN, then nextval through PQfn, then arm.  With
+    call_arm the FunctionCall calls arm itself, which is not a controlled call."""
+    request = "pl-libpq-fastpath-before-arm"
+    nextval, sequence = fastpath_setup(session)
+    arm = session.oid("arm oid", "txanchor.arm(pg_catalog.text)")
+    session.simple("begin", "BEGIN")
+    if call_arm:
+        first = "fastpath=%s " % session.fastpath("fastpath arm", arm, [request]).decode()
+    else:
+        first = ""
+        session.fastpath("fastpath", nextval, [sequence])
+    armed = session.simple("arm", "SELECT txanchor.arm('%s')" % request)
+    session.simple("rollback", "ROLLBACK")
+    taken = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+    return "%sarm=%s take=%s" % (first, armed, taken)
+
+
+def fastpath_before_extended_begin(session):
+    """TXA-31: an Execute of a WITH HOLD cursor portal from an earlier transaction
+    reads the cursor's stored rows and reaches no hook.  Without a Sync it leaves
+    its transaction open, so the FunctionCall that follows joins it, and so do an
+    extended BEGIN and arm.  libpq cannot send this sequence, so the messages go
+    to the connection's socket directly."""
+    request = "pl-libpq-fastpath-before-begin"
+    nextval, sequence = fastpath_setup(session)
+    session.simple("declare", "DECLARE txa_pl_hold CURSOR WITH HOLD FOR SELECT 1")
+    raw = RawProtocol(session)
+    raw.send("execute held portal", raw_execute("txa_pl_hold"), RAW_FLUSH)
+    raw.until("execute held portal", b"C")
+    raw.send("fastpath", raw_function_call(nextval, [struct.pack("!I", sequence)]))
+    raw.until("fastpath", b"Z")
+    raw.send("begin and arm", raw_parse("BEGIN", 0), raw_bind([]), raw_execute(""),
+             raw_parse("SELECT txanchor.arm($1)", 1), raw_bind([request.encode()]),
+             raw_execute(""), RAW_SYNC)
+    armed = raw.until("begin and arm", b"Z")[-1]
+    session.simple("rollback", "ROLLBACK")
+    taken = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+    return "arm=%s take=%s" % (armed, taken)
+
+
+def fastpath_xid_probe(session):
+    """TXA-31: the XID probe, which an armed transaction may run as a statement,
+    called through PQfn instead."""
+    row = 36
+    request = "pl-libpq-fastpath-%d" % row
+    fastpath_setup(session)
+    probe = session.oid("probe oid", "pg_catalog.pg_current_xact_id_if_assigned()")
+    session.simple("begin", "BEGIN")
+    armed = session.simple("arm", "SELECT txanchor.arm('%s')" % request)
+    session.simple("insert", "INSERT INTO txa_pl_libpq VALUES (%d, '%s')" % (row, request))
+    session.fastpath("fastpath probe", probe)
+    session.simple("commit", "COMMIT")
+    token = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+    return "arm=%s take=%s" % (armed, exact(token))
+
+
+def fastpath_take(session):
+    """TXA-31: take through PQfn is not a controlled call.  The call discards
+    the result like any other statement, so neither take finds one."""
+    row = 37
+    request = "pl-libpq-fastpath-%d" % row
+    fastpath_setup(session)
+    take = session.oid("take oid", "txanchor.take_commit_token(pg_catalog.text)")
+    session.simple("begin", "BEGIN")
+    armed = session.simple("arm", "SELECT txanchor.arm('%s')" % request)
+    session.simple("insert", "INSERT INTO txa_pl_libpq VALUES (%d, '%s')" % (row, request))
+    session.simple("commit", "COMMIT")
+    first = session.fastpath("fastpath take", take, [request]).decode()
+    taken = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+    return "arm=%s fastpath=%s take=%s" % (armed, first, taken)
+
+
+def fastpath_before_load(session):
+    """TXA-31 control: in a backend that has not loaded the library, a FunctionCall
+    reaches no hook, and arm loads the library inside the transaction, so it
+    refuses for that reason."""
+    request = "pl-libpq-fastpath-before-load"
+    session.simple("warm sequence", NEXTVAL)
+    nextval = session.oid("nextval oid", "pg_catalog.nextval(pg_catalog.regclass)")
+    sequence = int(session.simple("sequence oid",
+                                  "SELECT 'txa_pl_seq'::pg_catalog.regclass::pg_catalog.oid"))
+    session.simple("begin", "BEGIN")
+    session.fastpath("fastpath", nextval, [sequence])
+    armed = session.simple("arm", "SELECT txanchor.arm('%s')" % request)
+    session.simple("rollback", "ROLLBACK")
+    taken = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+    return "arm=%s take=%s" % (armed, taken)
+
+
+def lo_read_after_arm(session):
+    """TXA-31: libpq's large-object functions send FunctionCall messages.  The
+    first of them on a connection looks up their OIDs with a SQL query, so a
+    transaction before the armed one makes that call and reads the object once,
+    which also warms the caches.  Reading writes no WAL."""
+    row = 34
+    request = "pl-libpq-lo-%d" % row
+    load(session)
+    session.simple("warm table", "SELECT count(*) FROM txa_pl_libpq")
+    session.simple("warm begin", "BEGIN")
+    session.lo_read_all("warm read", LOID)
+    session.simple("warm commit", "COMMIT")
+    session.simple("begin", "BEGIN")
+    armed = session.simple("arm", "SELECT txanchor.arm('%s')" % request)
+    session.simple("insert", "INSERT INTO txa_pl_libpq VALUES (%d, '%s')" % (row, request))
+    data = session.lo_read_all("read", LOID)
+    session.simple("commit", "COMMIT")
+    token = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+    return "arm=%s read=%s take=%s" % (armed, data, exact(token))
+
+
+def deferred_sync_control(session):
+    """TXA-31 control: the Sync that commits an implicit transaction runs its
+    deferred foreign-key check outside any statement, and PostgreSQL 19.0's
+    foreign-key fast path reports the equality function to the same hook as a
+    FunctionCall.  The next transaction must still arm and stay exact."""
+    row = 38
+    request = "pl-libpq-deferred-sync-%d" % row
+    load(session)
+    session.simple("warm table", "SELECT count(*) FROM txa_pl_libpq")
+    session.pipeline("deferred insert", [
+        send_params("INSERT INTO txa_pl_deferred VALUES ($1, $2)", [str(row), "1"]),
+    ])
+    session.simple("begin", "BEGIN")
+    armed = session.simple("arm", "SELECT txanchor.arm('%s')" % request)
+    session.simple("insert", "INSERT INTO txa_pl_libpq VALUES (%d, '%s')" % (row, request))
+    session.simple("commit", "COMMIT")
+    token = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+    return "arm=%s take=%s" % (armed, exact(token))
+
+
 CASES = {
     "empty-before-begin": lambda s: before_begin(s, "", [INETOID]),
     "comment-before-begin": lambda s: before_begin(s, "/* only a comment */", [INETOID]),
@@ -406,13 +733,28 @@ CASES = {
     # For a one-off check on a server with pg_txanchor in shared_preload_libraries.
     "preload-empty-before-simple-begin": lambda s: before_simple_begin(s, EMPTY_BOUND, None,
                                                                        first="parse"),
+    "fastpath-after-arm": lambda s: fastpath_in_transaction(s, 30, "armed"),
+    "fastpath-pending-result": lambda s: fastpath_in_transaction(s, 31, "pending"),
+    "fastpath-own-transaction": lambda s: fastpath_in_transaction(s, 32, "own"),
+    "fastpath-before-arm": fastpath_before_arm,
+    "fastpath-arm-before-arm": lambda s: fastpath_before_arm(s, call_arm=True),
+    "fastpath-before-extended-begin": fastpath_before_extended_begin,
+    "fastpath-xid-probe": fastpath_xid_probe,
+    "fastpath-take": fastpath_take,
+    "fastpath-before-load": fastpath_before_load,
+    "lo-read-after-arm": lo_read_after_arm,
+    "deferred-sync-control": deferred_sync_control,
 }
+
+# Cases whose messages go to the socket directly need a connection without encryption.
+RAW_CASES = {"fastpath-before-extended-begin"}
 
 
 def main():
     if len(sys.argv) != 3 or sys.argv[2] not in CASES:
         raise SystemExit("usage: libpq_protocol_client.py DBNAME {%s}" % ",".join(CASES))
-    session = Session(sys.argv[1])
+    session = Session(sys.argv[1], "sslmode=disable gssencmode=disable"
+                      if sys.argv[2] in RAW_CASES else "")
     try:
         print(CASES[sys.argv[2]](session))
     finally:

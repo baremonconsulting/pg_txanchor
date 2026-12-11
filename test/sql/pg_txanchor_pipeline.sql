@@ -346,6 +346,82 @@ SELECT txanchor.arm($1) \bind 'pl-commit-before-begin' \sendpipeline
 ROLLBACK;
 SELECT txanchor.take_commit_token('pl-commit-before-begin') AS commit_before_begin_take;
 
+-- 18. A FunctionCall message (the fastpath interface behind libpq's PQfn and
+--     its large-object functions) calls one function outside any statement,
+--     so no parser, planner, executor or utility hook sees it.  libpq cases,
+--     each in a new backend that warms its caches and the sequence first, so
+--     that only the call itself can count.  18: nextval after the INSERT of an
+--     armed transaction makes the capture unsupported.  Controls: 18b, a call
+--     after COMMIT runs in a transaction of its own, whose end discards the
+--     result before take; 18c, a call in a transaction of its own before BEGIN
+--     does not count.
+\set pl_result `:pl_client fastpath-after-arm`
+SELECT :'pl_result' AS fastpath_after_arm;
+\set pl_result `:pl_client fastpath-pending-result`
+SELECT :'pl_result' AS fastpath_pending_result;
+\set pl_result `:pl_client fastpath-own-transaction`
+SELECT :'pl_result' AS fastpath_own_transaction;
+
+-- 18d. A call between a simple-protocol BEGIN and arm, and one before an
+--      extended BEGIN in the same transaction, are effects before arm.  The
+--      second needs messages that libpq cannot send: an Execute of a WITH HOLD
+--      cursor portal from an earlier transaction reaches no hook and, without
+--      a Sync, leaves its transaction open, so the FunctionCall and the BEGIN
+--      join it.
+\set pl_result `:pl_client fastpath-before-arm`
+SELECT :'pl_result' AS fastpath_before_arm;
+\set pl_result `:pl_client fastpath-before-extended-begin`
+SELECT :'pl_result' AS fastpath_before_extended_begin;
+
+-- 18e. The API and the XID probe through PQfn are not controlled calls.  arm
+--      refuses and counts as an effect before the next arm, the XID probe
+--      makes the capture unsupported, and take finds no result: the call
+--      discards it like any other statement.
+\set pl_result `:pl_client fastpath-arm-before-arm`
+SELECT :'pl_result' AS fastpath_arm_before_arm;
+\set pl_result `:pl_client fastpath-xid-probe`
+SELECT :'pl_result' AS fastpath_xid_probe;
+\set pl_result `:pl_client fastpath-take`
+SELECT :'pl_result' AS fastpath_take;
+
+-- 18f. Control: a backend that has not loaded the library has no hook yet,
+--      and arm loads the library inside the transaction, so it refuses for
+--      that reason.
+\set pl_result `:pl_client fastpath-before-load`
+SELECT :'pl_result' AS fastpath_before_load;
+
+-- 18g. libpq's large-object functions call the server through FunctionCall
+--      messages.  Reading an object inside an armed transaction writes no WAL
+--      and must still make the capture unsupported.
+SELECT pg_catalog.lo_from_bytea(31031, 'hi') AS pl_large_object;
+VACUUM (DISABLE_PAGE_SKIPPING);
+\set pl_result `:pl_client lo-read-after-arm`
+SELECT :'pl_result' AS lo_read_after_arm;
+
+-- 18h. Controls.  A deferred foreign-key check at the Sync that commits an
+--      implicit transaction runs outside any statement and reports its
+--      equality function like a FunctionCall; the next transaction still arms
+--      and stays exact.  Constant folding runs a statement's functions before
+--      its portal exists, in simple-protocol planning and in Bind; both
+--      statements stay exact.  Vacuum first, as in case 12.
+\set pl_result `:pl_client deferred-sync-control`
+SELECT :'pl_result' AS deferred_sync_control;
+VACUUM (DISABLE_PAGE_SKIPPING);
+BEGIN;
+SELECT txanchor.arm('pl-folded-simple');
+INSERT INTO txa_pl_libpq VALUES (40 + 1, pg_catalog.upper('folded simple'));
+COMMIT;
+SELECT txanchor.take_commit_token('pl-folded-simple') AS pl_token \gset
+SELECT split_part(:'pl_token', ':', 3) = 'exact' AS folded_simple_exact;
+BEGIN \bind \g
+SELECT txanchor.arm($1) \bind 'pl-folded-extended' \g
+INSERT INTO txa_pl_libpq VALUES ($1 + 1, pg_catalog.upper($2)) \bind 41 'folded extended' \g
+COMMIT \bind \g
+SELECT txanchor.take_commit_token($1) AS pl_token \bind 'pl-folded-extended' \gset
+SELECT split_part(:'pl_token', ':', 3) = 'exact' AS folded_extended_exact;
+SELECT id, op FROM txa_pl_libpq WHERE id >= 30 ORDER BY id;
+SELECT pg_catalog.lo_unlink(31031) AS pl_large_object_removed;
+
 SELECT id, op FROM txa_pl ORDER BY id;
 DROP TABLE txa_pl_deferred, txa_pl, txa_pl_libpq;
 DROP SEQUENCE txa_pl_seq;

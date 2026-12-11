@@ -8,6 +8,7 @@
 #include "access/xlog.h"
 #include "catalog/dependency.h"
 #include "catalog/namespace.h"
+#include "catalog/objectaccess.h"
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_collation_d.h"
 #include "catalog/pg_opfamily_d.h"
@@ -172,6 +173,7 @@ static ExecutorStart_hook_type previous_executor_start;
 static ExecutorRun_hook_type previous_executor_run;
 static ExecutorFinish_hook_type previous_executor_finish;
 static ProcessUtility_hook_type previous_process_utility;
+static object_access_hook_type previous_object_access;
 
 void _PG_init(void);
 
@@ -663,6 +665,36 @@ txa_fmgr(FmgrHookEventType event, FmgrInfo *function, Datum *arg)
         function->fn_oid >= FirstNormalObjectId &&
         function->fn_oid != executing_function)
         txa_other_statement();
+}
+
+/*
+ * A FunctionCall message, the fastpath interface behind libpq's PQfn and its
+ * large-object functions, calls one function outside any statement: no
+ * parser, planner, executor or utility hook runs, and fmgr_info() resolves a
+ * built-in function before it consults needs_fmgr_hook.  PostgreSQL 19.0's
+ * HandleFunctionRequest reports the call as OAT_FUNCTION_EXECUTE before it
+ * makes it.  Expressions, aggregates, CALL and the foreign-key fast path
+ * report their functions the same way, but the message of a statement sets
+ * debug_query_string before parse analysis, planning or execution, and
+ * PostgresMain clears it after every message and in error recovery.  It does
+ * not set it for a FunctionCall.  So in a regular backend an execution without
+ * debug_query_string counts as a statement of its own.  The other executions
+ * without it, a deferred check at the Sync that commits an implicit
+ * transaction and a login event trigger, cannot run in an armed transaction,
+ * and the transaction callback clears what they mark.
+ */
+static void
+txa_object_access(ObjectAccessType access, Oid class_id, Oid object_id,
+                  int sub_id, void *arg)
+{
+    if (previous_object_access)
+        previous_object_access(access, class_id, object_id, sub_id, arg);
+    if (access == OAT_FUNCTION_EXECUTE && debug_query_string == NULL &&
+        AmRegularBackendProcess())
+    {
+        txa_observe_message();
+        txa_other_statement();
+    }
 }
 
 static PlannedStmt *
@@ -1174,6 +1206,8 @@ _PG_init(void)
     ExecutorFinish_hook = txa_executor_finish;
     previous_process_utility = ProcessUtility_hook;
     ProcessUtility_hook = txa_process_utility;
+    previous_object_access = object_access_hook;
+    object_access_hook = txa_object_access;
     RegisterXactCallback(txa_xact_callback, NULL);
     RegisterSubXactCallback(txa_subxact_callback, NULL);
 }

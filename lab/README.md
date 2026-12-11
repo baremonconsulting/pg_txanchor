@@ -80,7 +80,13 @@ Foreign-key checks qualify for the separately verified immediate,
 nondeferrable `NO ACTION` and `RESTRICT` scope. Capture invalidates the
 request on unproved effects, including rewrite rules, user triggers,
 partitioning, sequence access and writes to temporary, unlogged or foreign
-tables.
+tables. A function call through the fastpath interface, such as libpq's
+`PQfn` or its large-object functions (`lo_open`, `lo_read`, `lo_write` and the
+others), counts as a statement of its own: inside the armed transaction it
+makes the capture unsupported, and earlier in the same transaction it makes
+`arm` return `UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS`. This applies to the API
+functions and to `pg_current_xact_id_if_assigned()` as well, so call them as
+SQL statements.
 
 Savepoint creation and release and changes to `synchronous_commit` remain
 eligible. Use standalone `SELECT pg_current_xact_id_if_assigned()` to observe

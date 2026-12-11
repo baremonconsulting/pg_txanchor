@@ -178,28 +178,43 @@ ROLLBACK;
 --     empty or comment-only unnamed statement with a declared inet parameter
 --     is stored without parse analysis, so no hook sees its Parse.  It is
 --     still present when an extended BEGIN from a named statement runs, so
---     that BEGIN stays unproved.  Case 11 writes to its own table, because
---     txa_pl is now referenced by a deferred foreign key.  The earlier cases
---     left dead catalogue tuples, and a new backend's first catalogue lookups
---     could prune them and write WAL inside the armed transaction, so vacuum
---     first.
+--     that BEGIN stays unproved.  The extension cannot see the declared types,
+--     so an empty Parse without parameters counts too.  Case 11 writes to its
+--     own table, because txa_pl is now referenced by a deferred foreign key.
+--     The earlier cases left dead catalogue tuples, and a new backend's first
+--     catalogue lookups could prune them and write WAL inside the armed
+--     transaction, so vacuum first.
 CREATE TABLE txa_pl_libpq(id integer PRIMARY KEY, op text NOT NULL);
 VACUUM (DISABLE_PAGE_SKIPPING);
-\set pl_result `python3 test/libpq_protocol_client.py :DBNAME empty-before-begin`
+\getenv abs_srcdir PG_ABS_SRCDIR
+\set pl_client 'python3 ' :abs_srcdir '/libpq_protocol_client.py ' :DBNAME
+\set pl_result `:pl_client empty-before-begin`
 SELECT :'pl_result' AS empty_before_begin;
-\set pl_result `python3 test/libpq_protocol_client.py :DBNAME comment-before-begin`
+\set pl_result `:pl_client comment-before-begin`
 SELECT :'pl_result' AS comment_before_begin;
+\set pl_result `:pl_client empty-no-parameter-before-begin`
+SELECT :'pl_result' AS empty_no_parameter_before_begin;
 
 -- 10b. A simple-protocol statement after the empty Parse drops the unnamed
 --      statement, so the extended BEGIN from the named statement is proved.
-\set pl_result `python3 test/libpq_protocol_client.py :DBNAME empty-then-simple`
+\set pl_result `:pl_client empty-then-simple`
 SELECT :'pl_result' AS empty_then_simple;
 
--- 11. Inside an armed transaction, an empty unnamed statement with a declared
---     inet parameter is parsed and bound with a value, which runs inet_in
---     outside any statement.  The commit must not produce an exact token.
-\set pl_result `python3 test/libpq_protocol_client.py :DBNAME empty-in-transaction`
+-- 10c. The empty Parse, the named BEGIN and arm in one pipeline segment with
+--      no Sync between them: the extension checks after every message.
+\set pl_result `:pl_client empty-in-pipeline`
+SELECT :'pl_result' AS empty_in_pipeline;
+
+-- 11. Inside an armed transaction, an empty statement with a declared inet
+--     parameter is parsed and bound with a value, which runs inet_in outside
+--     any statement.  The commit must not produce an exact token.  The control
+--     runs the same transaction without that Parse and stays exact.
+\set pl_result `:pl_client control-in-transaction`
+SELECT :'pl_result' AS control_in_transaction;
+\set pl_result `:pl_client empty-in-transaction`
 SELECT :'pl_result' AS empty_in_transaction;
+\set pl_result `:pl_client named-empty-in-transaction`
+SELECT :'pl_result' AS named_empty_in_transaction;
 SELECT id, op FROM txa_pl_libpq ORDER BY id;
 
 SELECT id, op FROM txa_pl ORDER BY id;

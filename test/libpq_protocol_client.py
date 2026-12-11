@@ -23,12 +23,16 @@ OK_STATUSES = {"PGRES_COMMAND_OK", "PGRES_TUPLES_OK", "PGRES_EMPTY_QUERY"}
 
 
 def load_libpq():
+    """Prefer the libpq of the server build under test (PG_CONFIG, then pg_config on PATH)."""
     candidates = []
     pg_config = os.environ.get("PG_CONFIG") or shutil.which("pg_config")
     if pg_config:
-        libdir = subprocess.run([pg_config, "--libdir"], capture_output=True, text=True,
-                                check=True).stdout.strip()
-        candidates.append(os.path.join(libdir, "libpq.so.5"))
+        try:
+            libdir = subprocess.run([pg_config, "--libdir"], capture_output=True, text=True,
+                                    check=True).stdout.strip()
+            candidates += [os.path.join(libdir, "libpq.so.5"), os.path.join(libdir, "libpq.so")]
+        except (OSError, subprocess.CalledProcessError):
+            pass
     candidates.append("libpq.so.5")
     found = ctypes.util.find_library("pq")
     if found:
@@ -38,7 +42,8 @@ def load_libpq():
             return ctypes.CDLL(candidate)
         except OSError:
             continue
-    raise SystemExit("ERROR libpq not found")
+    print("ERROR libpq not found")
+    sys.exit(0)
 
 
 pq = load_libpq()
@@ -75,11 +80,34 @@ pq.PQntuples.argtypes = [ctypes.c_void_p]
 pq.PQgetvalue.restype = ctypes.c_char_p
 pq.PQgetvalue.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
 pq.PQclear.argtypes = [ctypes.c_void_p]
+pq.PQenterPipelineMode.restype = ctypes.c_int
+pq.PQenterPipelineMode.argtypes = [ctypes.c_void_p]
+pq.PQexitPipelineMode.restype = ctypes.c_int
+pq.PQexitPipelineMode.argtypes = [ctypes.c_void_p]
+pq.PQpipelineSync.restype = ctypes.c_int
+pq.PQpipelineSync.argtypes = [ctypes.c_void_p]
+pq.PQsendPrepare.restype = ctypes.c_int
+pq.PQsendPrepare.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int,
+                             ctypes.POINTER(Oid)]
+pq.PQsendQueryPrepared.restype = ctypes.c_int
+pq.PQsendQueryPrepared.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, CharPP,
+                                   ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                                   ctypes.c_int]
+pq.PQsendQueryParams.restype = ctypes.c_int
+pq.PQsendQueryParams.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(Oid),
+                                 CharPP, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                                 ctypes.c_int]
+pq.PQgetResult.restype = ctypes.c_void_p
+pq.PQgetResult.argtypes = [ctypes.c_void_p]
+
+
+def conninfo_value(value):
+    return "'%s'" % value.replace("\\", "\\\\").replace("'", "\\'")
 
 
 class Session:
     def __init__(self, dbname):
-        self.conn = pq.PQconnectdb(("dbname=%s" % dbname).encode())
+        self.conn = pq.PQconnectdb(("dbname=%s" % conninfo_value(dbname)).encode())
         if not self.conn or pq.PQstatus(self.conn) != 0:
             fail("connect", pq.PQerrorMessage(self.conn).decode(errors="replace"))
 
@@ -116,6 +144,48 @@ class Session:
         return self.check(step, pq.PQexecParams(self.conn, sql.encode(), len(values), None, array,
                                                 None, None, 0))
 
+    def pipeline(self, step, sends):
+        """Send the calls in one pipeline segment with a single Sync at the end and
+        return the value of each result in order."""
+        if pq.PQenterPipelineMode(self.conn) != 1:
+            fail(step, "cannot enter pipeline mode")
+        for send in sends:
+            if send(self.conn) != 1:
+                fail(step, pq.PQerrorMessage(self.conn).decode(errors="replace").strip())
+        if pq.PQpipelineSync(self.conn) != 1:
+            fail(step, "pipeline sync failed")
+        values, separators = [], 0
+        while True:
+            res = pq.PQgetResult(self.conn)
+            if not res:
+                # A NULL ends the results of one query; more than one per query means trouble.
+                separators += 1
+                if separators > len(sends) + 1:
+                    fail(step, "pipeline ended without a sync result")
+                continue
+            if pq.PQresStatus(pq.PQresultStatus(res)).decode() == "PGRES_PIPELINE_SYNC":
+                pq.PQclear(res)
+                break
+            values.append(self.check(step, res))
+        if pq.PQexitPipelineMode(self.conn) != 1:
+            fail(step, "cannot exit pipeline mode")
+        return values
+
+
+def send_parse(name, sql, types):
+    array = (Oid * len(types))(*types) if types else None
+    return lambda conn: pq.PQsendPrepare(conn, name.encode(), sql.encode(), len(types), array)
+
+
+def send_prepared(name):
+    return lambda conn: pq.PQsendQueryPrepared(conn, name.encode(), 0, None, None, None, 0)
+
+
+def send_params(sql, values):
+    array = (ctypes.c_char_p * len(values))(*[v.encode() for v in values])
+    return lambda conn: pq.PQsendQueryParams(conn, sql.encode(), len(values), None, array, None,
+                                             None, 0)
+
 
 def fail(step, message):
     print("ERROR %s: %s" % (step, message))
@@ -127,11 +197,17 @@ def load(session):
     session.simple("load", "SELECT txanchor.probe_version()")
 
 
-def before_begin(session, text, clear):
-    """An empty or comment-only unnamed statement with a declared inet parameter is
-    still present when an extended BEGIN from a named statement runs."""
-    load(session)
-    session.parse("parse unnamed", "", text, [INETOID])
+def before_begin(session, text, types, clear=False, first=None):
+    """An empty or comment-only unnamed statement is still present when an extended
+    BEGIN from a named statement runs.  first replaces the simple-protocol load: None
+    loads first, "parse" makes the empty Parse the connection's first message (for a
+    server with pg_txanchor in shared_preload_libraries), "simple" runs SELECT 1 first."""
+    if first is None:
+        load(session)
+    elif first == "simple":
+        session.simple("first statement", "SELECT 1")
+    if first != "simple":
+        session.parse("parse unnamed", "", text, types)
     if clear:
         session.simple("simple statement", "SELECT 1")
     session.parse("parse begin", "pl_named_begin", "BEGIN", [])
@@ -142,9 +218,25 @@ def before_begin(session, text, clear):
     return "arm=%s" % armed
 
 
-def in_transaction(session):
+def in_pipeline(session):
+    """The empty Parse, the named BEGIN and arm in one pipeline segment without a Sync
+    between them: the check runs after every message, not at a Sync."""
+    load(session)
+    values = session.pipeline("pipeline", [
+        send_parse("", "", [INETOID]),
+        send_parse("pl_pipeline_begin", "BEGIN", []),
+        send_prepared("pl_pipeline_begin"),
+        send_params("SELECT txanchor.arm($1)", ["pl-libpq-pipeline"]),
+    ])
+    session.simple("rollback", "ROLLBACK")
+    session.simple("deallocate", "DEALLOCATE pl_pipeline_begin")
+    return "arm=%s" % values[-1]
+
+
+def in_transaction(session, row, statement):
     """Inside an armed transaction: Parse an empty statement with a declared inet
-    parameter and Bind it with a value, which runs inet_in, then commit."""
+    parameter and Bind it with a value, which runs inet_in, then commit.  With
+    statement None the transaction has no such Parse; this control must stay exact."""
     load(session)
     # Warm this new backend's caches first.  A cold catalogue lookup inside the
     # armed transaction can write WAL (page pruning, hint bits with checksums),
@@ -152,23 +244,32 @@ def in_transaction(session):
     # this case checks.
     session.simple("warm inet", "SELECT '192.0.2.1'::pg_catalog.inet")
     session.simple("warm table", "SELECT count(*) FROM txa_pl_libpq")
+    request = "pl-libpq-in-transaction-%d" % row
     session.simple("begin", "BEGIN")
-    armed = session.simple("arm", "SELECT txanchor.arm('pl-libpq-in-transaction')")
-    session.simple("insert", "INSERT INTO txa_pl_libpq VALUES (11, 'libpq-in-transaction')")
-    session.parse("parse unnamed", "", "", [INETOID])
-    session.execute_prepared("bind unnamed", "", ["192.0.2.1"])
+    armed = session.simple("arm", "SELECT txanchor.arm('%s')" % request)
+    session.simple("insert", "INSERT INTO txa_pl_libpq VALUES (%d, '%s')" % (row, request))
+    if statement is not None:
+        session.parse("parse empty", statement, "", [INETOID])
+        session.execute_prepared("bind empty", statement, ["192.0.2.1"])
     session.simple("commit", "COMMIT")
-    token = session.simple("take", "SELECT txanchor.take_commit_token('pl-libpq-in-transaction')")
+    token = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
     if token is not None and token.split(":")[2:3] == ["exact"]:
         token = "EXACT"
     return "arm=%s take=%s" % (armed, token)
 
 
 CASES = {
-    "empty-before-begin": lambda s: before_begin(s, "", False),
-    "comment-before-begin": lambda s: before_begin(s, "/* only a comment */", False),
-    "empty-then-simple": lambda s: before_begin(s, "", True),
-    "empty-in-transaction": in_transaction,
+    "empty-before-begin": lambda s: before_begin(s, "", [INETOID]),
+    "comment-before-begin": lambda s: before_begin(s, "/* only a comment */", [INETOID]),
+    "empty-no-parameter-before-begin": lambda s: before_begin(s, "", []),
+    "empty-then-simple": lambda s: before_begin(s, "", [INETOID], clear=True),
+    "empty-in-pipeline": in_pipeline,
+    "control-in-transaction": lambda s: in_transaction(s, 10, None),
+    "empty-in-transaction": lambda s: in_transaction(s, 11, ""),
+    "named-empty-in-transaction": lambda s: in_transaction(s, 12, "pl_named_empty"),
+    # For a one-off check on a server with pg_txanchor in shared_preload_libraries.
+    "preload-empty-first": lambda s: before_begin(s, "", [INETOID], first="parse"),
+    "preload-simple-first": lambda s: before_begin(s, "", [INETOID], first="simple"),
 }
 
 

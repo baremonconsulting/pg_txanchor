@@ -87,6 +87,7 @@ typedef struct TxaCapture
     bool explicit_begin;
     bool protocol_proved;
     bool prearm_effect_seen;
+    bool open_after_message;
     bool armed;
     bool application_dml;
     bool token_v2;
@@ -229,6 +230,29 @@ txa_other_statement(void)
     else
         capture.prearm_effect_seen = true;
     txa_clear_result();
+}
+
+static bool
+txa_begin_statement(Node *node)
+{
+    return node != NULL && IsA(node, TransactionStmt) &&
+           (((TransactionStmt *) node)->kind == TRANS_STMT_BEGIN ||
+            ((TransactionStmt *) node)->kind == TRANS_STMT_START);
+}
+
+/*
+ * Without a Sync, PostgreSQL runs the statements of a pipeline segment in one
+ * transaction, and BEGIN turns that transaction into a block: statements
+ * before BEGIN become part of the transaction that arm() captures.  The first
+ * of them runs before the transaction is a block, where the checks that test
+ * IsTransactionBlock() do not apply, so any hook activity before the explicit
+ * BEGIN, other than BEGIN's own, counts as an effect before arm.
+ */
+static void
+txa_before_begin(void)
+{
+    if (!capture.explicit_begin)
+        capture.prearm_effect_seen = true;
 }
 
 static char *
@@ -513,6 +537,9 @@ txa_message_end(void *arg)
     message_watch_live = false;
     if (txa_new_plan_source() && !message_observed)
         txa_unobserved_parse();
+    /* Without a Sync the next message joins this transaction. */
+    if (IsTransactionState())
+        capture.open_after_message = true;
     message_observed = false;
     txa_watch_next_message();
 }
@@ -565,6 +592,7 @@ txa_observe_message(void)
     {
         /* The watch stopped (an error in txa_message_end); messages went unchecked. */
         txa_unobserved_parse();
+        capture.open_after_message = true;
         (void) txa_new_plan_source();
     }
     txa_watch_next_message();
@@ -577,6 +605,8 @@ txa_post_parse_analyze(ParseState *pstate, Query *query, const JumbleState *jsta
         previous_post_parse_analyze(pstate, query, jstate);
 
     txa_observe_message();
+    if (query->commandType != CMD_UTILITY || !txa_begin_statement(query->utilityStmt))
+        txa_before_begin();
     if (txa_ri_query_allowed(query))
         return;
     /* Only a protocol-level Parse can leave a statement for a later Bind. */
@@ -635,6 +665,7 @@ txa_planner(Query *query, const char *query_string, int cursor_options,
             ParamListInfo bound_params, ExplainState *es)
 {
     txa_observe_message();
+    txa_before_begin();
     if (!capture.writing && (IsTransactionBlock() || result.pending))
     {
         txa_observe_between_writes();
@@ -697,6 +728,7 @@ txa_executor_start(QueryDesc *desc, int eflags)
     TxaDmlState *state;
 
     txa_observe_message();
+    txa_before_begin();
     txa_note_simple_protocol();
     if (capture.writing)
     {
@@ -759,6 +791,7 @@ txa_executor_run(QueryDesc *desc, ScanDirection direction, uint64 count)
     Oid saved_function = executing_function;
 
     txa_observe_message();
+    txa_before_begin();
     if (state != NULL)
     {
         if (state->ran || !ScanDirectionIsForward(direction) || count != 0 ||
@@ -828,6 +861,7 @@ txa_executor_finish(QueryDesc *desc)
     TxaDmlState *state = txa_tracked_dml(desc);
 
     txa_observe_message();
+    txa_before_begin();
     if (state != NULL)
         state->finishing = true;
 
@@ -901,11 +935,11 @@ txa_process_utility(PlannedStmt *stmt, const char *query_string,
                     DestReceiver *dest, QueryCompletion *qc)
 {
     Node *node = stmt->utilityStmt;
-    bool begin = IsA(node, TransactionStmt) &&
-        (((TransactionStmt *) node)->kind == TRANS_STMT_BEGIN ||
-         ((TransactionStmt *) node)->kind == TRANS_STMT_START);
+    bool begin = txa_begin_statement(node);
 
     txa_observe_message();
+    if (!begin)
+        txa_before_begin();
     txa_note_simple_protocol();
     txa_observe_between_writes();
     if (capture.armed && capture.application_dml &&
@@ -943,6 +977,20 @@ txa_process_utility(PlannedStmt *stmt, const char *query_string,
                                   txa_dml_single_statement(query_string) &&
                                   txa_dml_prepared_parameters() &&
                                   XactLastRecEnd == before;
+
+        /*
+         * A simple-protocol BEGIN has also dropped the unnamed statement, so
+         * a Bind of it earlier in this transaction, which runs input
+         * functions without reaching a hook, left no trace.  That BEGIN
+         * therefore qualifies only if its own message started the
+         * transaction: no earlier message ended with the transaction open,
+         * and the transaction started with this statement.  The second test
+         * covers a preloaded backend's messages before its first hook ran.
+         */
+        if (txa_simple_protocol_portal() &&
+            (capture.open_after_message ||
+             GetCurrentTransactionStartTimestamp() != GetCurrentStatementStartTimestamp()))
+            capture.prearm_effect_seen = true;
     }
 }
 

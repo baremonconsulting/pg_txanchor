@@ -99,6 +99,10 @@ pq.PQsendQueryParams.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int,
                                  ctypes.c_int]
 pq.PQgetResult.restype = ctypes.c_void_p
 pq.PQgetResult.argtypes = [ctypes.c_void_p]
+pq.PQsendFlushRequest.restype = ctypes.c_int
+pq.PQsendFlushRequest.argtypes = [ctypes.c_void_p]
+pq.PQflush.restype = ctypes.c_int
+pq.PQflush.argtypes = [ctypes.c_void_p]
 
 
 def conninfo_value(value):
@@ -171,14 +175,41 @@ class Session:
             fail(step, "cannot exit pipeline mode")
         return values
 
+    def unsynced(self, step, sends):
+        """Send the calls in pipeline mode with a flush request instead of a Sync,
+        read their results and leave pipeline mode.  The server keeps the implicit
+        transaction of these messages open, so the next message joins it."""
+        if pq.PQenterPipelineMode(self.conn) != 1:
+            fail(step, "cannot enter pipeline mode")
+        for send in sends:
+            if send(self.conn) != 1:
+                fail(step, pq.PQerrorMessage(self.conn).decode(errors="replace").strip())
+        if pq.PQsendFlushRequest(self.conn) != 1 or pq.PQflush(self.conn) != 0:
+            fail(step, "flush request failed")
+        values = []
+        for _ in sends:
+            res = pq.PQgetResult(self.conn)
+            if not res:
+                fail(step, "a query returned no result")
+            values.append(self.check(step, res))
+            extra = pq.PQgetResult(self.conn)
+            if extra:
+                fail(step, "more than one result for a query: " + self.check(step, extra))
+        if pq.PQexitPipelineMode(self.conn) != 1:
+            fail(step, "cannot exit pipeline mode: " +
+                 pq.PQerrorMessage(self.conn).decode(errors="replace").strip())
+        return values
+
 
 def send_parse(name, sql, types):
     array = (Oid * len(types))(*types) if types else None
     return lambda conn: pq.PQsendPrepare(conn, name.encode(), sql.encode(), len(types), array)
 
 
-def send_prepared(name):
-    return lambda conn: pq.PQsendQueryPrepared(conn, name.encode(), 0, None, None, None, 0)
+def send_prepared(name, values=()):
+    array = (ctypes.c_char_p * len(values))(*[v.encode() for v in values]) if values else None
+    return lambda conn: pq.PQsendQueryPrepared(conn, name.encode(), len(values), array, None,
+                                               None, 0)
 
 
 def send_params(sql, values):
@@ -258,6 +289,51 @@ def in_transaction(session, row, statement):
     return "arm=%s take=%s" % (armed, token)
 
 
+NEXTVAL = "SELECT pg_catalog.nextval('txa_pl_seq')"
+EMPTY_BOUND = [send_parse("", "", [INETOID]), send_prepared("", ["192.0.2.1"])]
+
+
+def before_simple_begin(session, sends, warm, sync=False, first=None):
+    """TXA-30: extended-protocol messages read with a flush request leave their
+    transaction open, and a simple-protocol BEGIN that follows joins it.  With sync
+    the messages end with a Sync instead (control).  first="parse" skips the load
+    and the warm-up, so that these messages are the connection's first (for a
+    server with pg_txanchor in shared_preload_libraries)."""
+    request = "pl-libpq-before-simple-begin"
+    if first is None:
+        load(session)
+        # Warm this new backend's caches, so that no cold catalogue lookup writes
+        # WAL before arm and refuses it for another reason.
+        session.simple("warm", warm)
+    if sync:
+        session.pipeline("before begin", sends)
+    else:
+        session.unsynced("before begin", sends)
+    session.simple("begin", "BEGIN")
+    armed = session.simple("arm", "SELECT txanchor.arm('%s')" % request)
+    session.simple("rollback", "ROLLBACK")
+    taken = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+    return "arm=%s take=%s" % (armed, taken)
+
+
+def before_named_begin(session):
+    """TXA-30: nextval, a BEGIN from a named statement and arm in one pipeline
+    segment without a Sync between them."""
+    request = "pl-libpq-before-named-begin"
+    load(session)
+    session.simple("warm", NEXTVAL)
+    session.parse("parse begin", "pl_named_begin", "BEGIN", [])
+    values = session.pipeline("pipeline", [
+        send_params(NEXTVAL, []),
+        send_prepared("pl_named_begin"),
+        send_params("SELECT txanchor.arm($1)", [request]),
+    ])
+    session.simple("rollback", "ROLLBACK")
+    taken = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+    session.simple("deallocate", "DEALLOCATE pl_named_begin")
+    return "arm=%s take=%s" % (values[-1], taken)
+
+
 CASES = {
     "empty-before-begin": lambda s: before_begin(s, "", [INETOID]),
     "comment-before-begin": lambda s: before_begin(s, "/* only a comment */", [INETOID]),
@@ -270,6 +346,16 @@ CASES = {
     # For a one-off check on a server with pg_txanchor in shared_preload_libraries.
     "preload-empty-first": lambda s: before_begin(s, "", [INETOID], first="parse"),
     "preload-simple-first": lambda s: before_begin(s, "", [INETOID], first="simple"),
+    "nextval-before-simple-begin": lambda s: before_simple_begin(s, [send_params(NEXTVAL, [])],
+                                                                 NEXTVAL),
+    "empty-before-simple-begin": lambda s: before_simple_begin(
+        s, EMPTY_BOUND, "SELECT '192.0.2.1'::pg_catalog.inet"),
+    "synced-before-simple-begin": lambda s: before_simple_begin(s, [send_params(NEXTVAL, [])],
+                                                                NEXTVAL, sync=True),
+    "nextval-before-named-begin": before_named_begin,
+    # For a one-off check on a server with pg_txanchor in shared_preload_libraries.
+    "preload-empty-before-simple-begin": lambda s: before_simple_begin(s, EMPTY_BOUND, None,
+                                                                       first="parse"),
 }
 
 

@@ -217,6 +217,61 @@ SELECT :'pl_result' AS empty_in_transaction;
 SELECT :'pl_result' AS named_empty_in_transaction;
 SELECT id, op FROM txa_pl_libpq ORDER BY id;
 
+-- 12. Without a Sync, a statement before BEGIN runs in the transaction that
+--     BEGIN turns into a block, so arm() must refuse.  The sequence is used
+--     once first, so the nextval in the pipeline takes a value logged in
+--     advance: it writes no WAL and assigns no XID.  Vacuum first, as in
+--     case 10, so that catalogue lookups cannot write WAL before the arm.
+CREATE SEQUENCE txa_pl_seq;
+SELECT pg_catalog.nextval('txa_pl_seq') AS seq_primed;
+VACUUM (DISABLE_PAGE_SKIPPING);
+\startpipeline
+SELECT pg_catalog.nextval('txa_pl_seq') \bind \sendpipeline
+BEGIN \bind \sendpipeline
+SELECT txanchor.arm($1) \bind 'pl-pre-begin' \sendpipeline
+\endpipeline
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-pre-begin') AS pre_begin_take;
+
+-- 12b. The same with a transaction-level advisory lock, an effect that
+--      never writes WAL.
+\startpipeline
+SELECT pg_catalog.pg_advisory_xact_lock(30) \bind \sendpipeline
+BEGIN \bind \sendpipeline
+SELECT txanchor.arm($1) \bind 'pl-pre-begin-lock' \sendpipeline
+\endpipeline
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-pre-begin-lock') AS pre_begin_lock_take;
+
+-- 12c. A Sync before BEGIN ends the earlier statement's transaction, so the
+--      segment with BEGIN starts a new one and arm() is accepted.
+\startpipeline
+SELECT pg_catalog.nextval('txa_pl_seq') \bind \sendpipeline
+\syncpipeline
+\getresults
+BEGIN \bind \sendpipeline
+SELECT txanchor.arm($1) \bind 'pl-sync-before-begin' \sendpipeline
+\endpipeline
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-sync-before-begin') AS sync_before_begin_take;
+
+-- 13. libpq cases, each in a new backend.  Extended-protocol messages read
+--     with a flush request instead of a Sync leave their transaction open,
+--     and a simple-protocol BEGIN that follows joins it, so arm() must
+--     refuse.  13 runs nextval; 13b binds an empty statement with a declared
+--     inet parameter, which runs inet_in but reaches no hook.  13c is the
+--     control with a Sync.  13d puts the same nextval before a BEGIN from a
+--     named statement in one pipeline segment.
+\set pl_result `:pl_client nextval-before-simple-begin`
+SELECT :'pl_result' AS nextval_before_simple_begin;
+\set pl_result `:pl_client empty-before-simple-begin`
+SELECT :'pl_result' AS empty_before_simple_begin;
+\set pl_result `:pl_client synced-before-simple-begin`
+SELECT :'pl_result' AS synced_before_simple_begin;
+\set pl_result `:pl_client nextval-before-named-begin`
+SELECT :'pl_result' AS nextval_before_named_begin;
+
 SELECT id, op FROM txa_pl ORDER BY id;
 DROP TABLE txa_pl_deferred, txa_pl, txa_pl_libpq;
+DROP SEQUENCE txa_pl_seq;
 DROP EXTENSION pg_txanchor CASCADE;

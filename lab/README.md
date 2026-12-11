@@ -53,7 +53,11 @@ A client can pipeline `BEGIN` with `arm` and `COMMIT` with `take_commit_token`,
 one statement per Parse, so that capture adds no network exchange. If the
 `COMMIT` fails, the server skips the rest of that pipeline segment, so `take`
 does not run. Send a Sync before `BEGIN`, so that every segment with capture
-starts with `BEGIN` and no earlier statement joins the armed transaction.
+starts with `BEGIN`. Without a Sync, PostgreSQL runs the earlier statements of
+the segment in the transaction that `BEGIN` turns into a block, and `arm`
+returns `UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS`. This includes a Parse of a
+later statement sent ahead of `BEGIN`, and a simple-query `BEGIN` sent after
+extended-protocol messages that had no Sync.
 
 ```sql
 BEGIN;

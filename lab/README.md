@@ -34,7 +34,9 @@ On an operator-provisioned direct connection, preload the probe with a standalon
 simple-query `SELECT txanchor.probe_version()`. Send each command as a separate statement.
 Start the transaction with a simple-query `BEGIN`, or with an extended-protocol
 `BEGIN` when no protocol-level Parse has declared or inferred an unsupported
-parameter type since the backend's last simple-query statement. A backend that
+parameter type since the backend's last simple-query statement. Either `BEGIN`
+qualifies only while no named prepared statement has an unsupported parameter
+type. A backend that
 loaded the library through the extended protocol has not seen the earlier
 Parses, so it must run one simple-query statement first. The same applies to a
 load through `session_preload_libraries` or `local_preload_libraries`. A
@@ -43,7 +45,8 @@ statement needs nothing more. A Parse of an empty or comment-only statement
 counts as unproved, with or without parameters, because PostgreSQL keeps its
 declared parameter types without parse analysis and the extension cannot see
 them: it blocks an extended `BEGIN` until the next simple-query statement, and
-inside an armed transaction it makes the capture unsupported. A client that
+inside a transaction armed for application writes it makes the capture
+unsupported. A client that
 checks its connection with an empty extended-protocol statement must therefore
 run a simple-query statement before the next extended `BEGIN`. The probe
 supports bound parameters and cached DML plans when it can verify the original
@@ -61,7 +64,11 @@ later statement sent ahead of `BEGIN`, a Bind whose parameter input runs a
 function, such as the `CHECK` of a domain, even if a Close removes its
 statement before `BEGIN`, and a simple-query `BEGIN` sent after
 extended-protocol messages that had no Sync. A statement whose transaction a
-`COMMIT` or `ROLLBACK` ends before `BEGIN` does not count.
+`COMMIT` or `ROLLBACK` ends before `BEGIN` does not count. The refusal covers
+only what the extension observes. It misses an Execute of a cursor held from an
+earlier transaction, and the C input or receive function of a user-defined base
+type that a Bind runs for a statement that a Close removes before `BEGIN`. Only
+the Sync before `BEGIN` excludes them.
 
 ```sql
 BEGIN;

@@ -22,8 +22,14 @@ if [[ ${TXA3_VERIFY_RECORDS:-0} == 1 ]]; then
     DATA_OPTIONS+=(--verify-records)
 fi
 case "$ROOT" in (/*) ;; (*) printf 'TXA3_ROOT must be absolute\n' >&2; exit 2 ;; esac
-test "$(git -C "$TXA3_PG_SRC" rev-parse HEAD)" = 5c839a2a08b9b87a349be97371fac6c5a2873b10
-test "$(git -C "$TXA3_PG_SRC" rev-parse 'REL_19_0^{commit}')" = 5c839a2a08b9b87a349be97371fac6c5a2873b10
+PINNED_PG_COMMIT=5c839a2a08b9b87a349be97371fac6c5a2873b10
+if [[ -n ${TXA3_PG_COMMIT:-} ]]; then
+    # An early-warning run against a later PostgreSQL commit must name that commit.
+    test "$(git -C "$TXA3_PG_SRC" rev-parse HEAD)" = "$TXA3_PG_COMMIT"
+else
+    test "$(git -C "$TXA3_PG_SRC" rev-parse HEAD)" = "$PINNED_PG_COMMIT"
+    test "$(git -C "$TXA3_PG_SRC" rev-parse 'REL_19_0^{commit}')" = "$PINNED_PG_COMMIT"
+fi
 test -z "$(git -C "$TXA3_PG_SRC" status --porcelain)"
 test "$RUNS" -ge 20
 mkdir "$ROOT"

@@ -4,17 +4,37 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   build-test-pg19:
+    name: build-test-pg19 (${{ matrix.pg_ref }})
     runs-on: ubuntu-24.04
     timeout-minutes: 75
+    # REL_19_STABLE is an early warning for the next minor release and never release
+    # evidence: a release names only the tested REL_19_0 build. Its failure does not fail
+    # pushes or pull requests; it fails the weekly and manual runs, so GitHub reports it.
+    continue-on-error: ${{ matrix.early_warning && (github.event_name == 'push' || github.event_name == 'pull_request') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pg_ref: REL_19_0
+            pg_commit: 5c839a2a08b9b87a349be97371fac6c5a2873b10
+            early_warning: false
+            artifact_suffix: ""
+          - pg_ref: REL_19_STABLE
+            pg_commit: ""
+            early_warning: true
+            artifact_suffix: "-rel19-stable"
     env:
-      PG_TAG: REL_19_0
-      PG_SOURCE_COMMIT: 5c839a2a08b9b87a349be97371fac6c5a2873b10
+      PG_TAG: ${{ matrix.pg_ref }}
+      PG_SOURCE_COMMIT: ${{ matrix.pg_commit }}
       PRIMARY_PORT: "55491"
       STANDBY_PORT: "55492"
     steps:
@@ -39,10 +59,16 @@ jobs:
           python3 -m unittest discover -v -s test -p 'test_*.py'
           shellcheck lab/*.sh
 
-      - name: Build pinned PostgreSQL 19
+      - name: Build PostgreSQL 19
         run: |
           git clone --depth 1 --branch "$PG_TAG" https://github.com/postgres/postgres.git "$PG_SRC"
-          test "$(git -C "$PG_SRC" rev-parse HEAD)" = "$PG_SOURCE_COMMIT"
+          pg_head=$(git -C "$PG_SRC" rev-parse HEAD)
+          if [[ -n $PG_SOURCE_COMMIT ]]; then
+            test "$pg_head" = "$PG_SOURCE_COMMIT"
+          else
+            echo "TXA3_PG_COMMIT=$pg_head" >> "$GITHUB_ENV"
+            echo "PostgreSQL $PG_TAG at $pg_head: early warning, not release evidence" >> "$GITHUB_STEP_SUMMARY"
+          fi
           mkdir -p "$PG_BUILD"
           cd "$PG_BUILD"
           "$PG_SRC/configure" \
@@ -59,29 +85,30 @@ jobs:
           git -C "$PG_SRC" rev-parse HEAD
 
       - name: Start physical replication lab
+        id: lab
         run: |
           PG_CONFIG="$PG_PREFIX/bin/pg_config" ./lab/start_lab.sh
 
       - name: Run TXA-2 exact capture matrix
+        id: txa2
         run: |
           PG_CONFIG="$PG_PREFIX/bin/pg_config" \
             CLIENTS=32 TRANSACTIONS_PER_CLIENT=313 \
             ./lab/verify_exact_capture.sh
 
+      - name: Scan server logs after the TXA-2 matrix
+        if: always() && steps.txa2.outcome != 'skipped'
+        run: |
+          python3 lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json \
+            --pg-ref "$PG_TAG" --label "TXA-2 matrix" "$LAB_ROOT"
+
       - name: Run PGXS regression and physical replay proof
+        id: replay
         run: |
           PGHOST=127.0.0.1 PGPORT="$PRIMARY_PORT" \
             make installcheck PG_CONFIG="$PG_PREFIX/bin/pg_config" \
             |& tee "$LAB_ROOT/evidence/installcheck.log"
           PG_CONFIG="$PG_PREFIX/bin/pg_config" ./lab/verify_replay.sh
-
-      - name: Upload lab evidence
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: pg-txanchor-lab-evidence
-          path: ${{ env.LAB_ROOT }}/evidence
-          if-no-files-found: error
 
       - name: Stop physical replication lab
         if: always()
@@ -89,6 +116,20 @@ jobs:
           if [[ -x "$PG_PREFIX/bin/pg_ctl" ]]; then
             PG_CONFIG="$PG_PREFIX/bin/pg_config" ./lab/stop_lab.sh
           fi
+
+      - name: Scan server logs after the regression, replay proof and lab shutdown
+        if: always() && steps.lab.outcome != 'skipped'
+        run: |
+          python3 lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json \
+            --pg-ref "$PG_TAG" --label "PGXS regression, replay proof and lab shutdown" "$LAB_ROOT"
+
+      - name: Upload lab evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pg-txanchor-lab-evidence${{ matrix.artifact_suffix }}
+          path: ${{ env.LAB_ROOT }}/evidence
+          if-no-files-found: error
 
       - name: Run TXA-3 lineage matrix
         id: lineage
@@ -106,19 +147,26 @@ jobs:
           PG_CONFIG="$PG_PREFIX/bin/pg_config" TXA3_PG_SRC="$PG_SRC" ./lab/verify_lineage.sh
           sha256sum --strict --check --quiet "$TXA3_INPUT/source.sha256"
 
+      - name: Scan server logs after the TXA-3 lineage matrix
+        if: always() && steps.lineage.outcome != 'skipped'
+        run: |
+          python3 lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json \
+            --pg-ref "$PG_TAG" --label "TXA-3 lineage matrix" "$TXA3_ROOT"
+
       - name: Upload TXA-3 lineage evidence
-        if: always() && (steps.lineage.outcome == 'success' || steps.lineage.outcome == 'failure')
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always() && steps.lineage.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: pg-txanchor-lineage-evidence
+          name: pg-txanchor-lineage-evidence${{ matrix.artifact_suffix }}
           path: |
             ${{ env.TXA3_INPUT }}/
             ${{ env.TXA3_ROOT }}/build-identity.txt
             ${{ env.TXA3_ROOT }}/audit.json
             ${{ env.TXA3_ROOT }}/case-counts.tsv
+            ${{ env.TXA3_ROOT }}/matrix.log
             ${{ env.TXA3_ROOT }}/matrix/run-summary.json
             ${{ env.TXA3_ROOT }}/matrix/s*/*.jsonl
             !${{ env.TXA3_ROOT }}/matrix/s*/commands.jsonl
             !${{ env.TXA3_ROOT }}/matrix/s*/failure.jsonl
-            ${{ env.TXA3_ROOT }}/matrix/s*/gdb-*.log
+            ${{ env.TXA3_ROOT }}/matrix/s*/*.log
           if-no-files-found: error

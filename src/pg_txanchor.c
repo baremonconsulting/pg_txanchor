@@ -675,22 +675,30 @@ txa_fmgr(FmgrHookEventType event, FmgrInfo *function, Datum *arg)
  * HandleFunctionRequest reports the call as OAT_FUNCTION_EXECUTE before it
  * makes it.  Expressions, aggregates, CALL and the foreign-key fast path
  * report their functions the same way, but the message of a statement sets
- * debug_query_string before parse analysis, planning or execution, and
- * PostgresMain clears it after every message and in error recovery.  It does
- * not set it for a FunctionCall.  So in a regular backend an execution without
- * debug_query_string counts as a statement of its own.  The other executions
- * without it, a deferred check at the Sync that commits an implicit
- * transaction and a login event trigger, cannot run in an armed transaction,
- * and the transaction callback clears what they mark.
+ * debug_query_string before parse analysis, planning or execution, and the
+ * function that handles the message clears it at its end, as PostgresMain
+ * does in error recovery.  It does not set it for a FunctionCall.  So in a
+ * regular backend an execution without debug_query_string counts as a
+ * statement of its own.  The other executions without it, a deferred check
+ * at the Sync that commits an implicit transaction and a login event
+ * trigger, cannot run in an armed transaction, and the transaction callback
+ * clears what they mark.
  *
  * exec_bind_message runs the input function of every parameter before it
- * plans or starts anything, and a domain's CHECK reports its functions here
- * while debug_query_string is set.  The Bind of an empty or utility statement
- * reaches no other hook, and a Close can remove the statement before an
- * extended BEGIN checks the prepared statements.  Every statement hook
- * records its message before PostgreSQL reports the statement's functions, so
- * an execution reported before any hook in its message, or while the message
- * watch is not running, counts as a statement of its own too.
+ * plans or starts the bound statement, and a domain's CHECK reports its
+ * functions there while debug_query_string is set.  The Bind of an empty or
+ * utility statement, or of DML that reuses a generic plan, reaches no other
+ * hook, and a Close can remove the statement before an extended BEGIN checks
+ * the prepared statements.  Every statement hook records its message before
+ * PostgreSQL reports the statement's functions, so an execution reported
+ * before any hook in its message, or while the message watch is not running,
+ * counts as a statement of its own too.  A hook can still record the message
+ * first for another statement: a Bind replaces the unnamed portal, and the
+ * cleanup of the old portal can finish its executor.  Before BEGIN that hook
+ * counts a statement itself, and the protocol checks of application DML keep
+ * a domain-typed parameter out of a proved transaction block.  The 0.2.0 arm
+ * skips those checks, so after an extended-protocol arm it can miss such a
+ * CHECK.
  */
 static void
 txa_object_access(ObjectAccessType access, Oid class_id, Oid object_id,

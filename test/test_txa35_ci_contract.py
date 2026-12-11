@@ -34,6 +34,23 @@ class ServerLogScanWorkflowTests(unittest.TestCase):
         self.assertLess(self.ci.index("./lab/stop_lab.sh"), upload)
         self.assertLess(self.ci.index('--label "PGXS regression, replay proof and lab shutdown"'), upload)
 
+    def test_piped_steps_fail_when_any_command_fails(self):
+        # Without an explicit shell, a run step uses "bash -e" without pipefail, so a
+        # failure before "| tee" would leave the step green.
+        def script(step):
+            if "run: |" not in step:
+                return ""
+            lines = step.split("run: |", 1)[1].splitlines()
+            return "\n".join(line for line in lines if not line.lstrip().startswith("#"))
+
+        steps = re.split(r"(?m)^      - ", self.ci)[1:]
+        pipe = re.compile(r"(?m)(?:^[ \t]*|[^|\s][ \t]*)\|&?(?:[ \t]|$)")
+        piped = {step.splitlines()[0]: step for step in steps if pipe.search(script(step))}
+        self.assertIn("name: Run PGXS regression and physical replay proof", piped)
+        self.assertIn("name: Run TXA-3 lineage matrix", piped)
+        for name, step in piped.items():
+            self.assertRegex(step, r"(?m)^        shell: bash$", name)
+
     def test_txa3_evidence_is_scanned_and_uploaded_after_a_cancelled_matrix(self):
         # A hang that hits the job timeout cancels the step; its logs matter most then.
         condition = "if: always() && steps.lineage.outcome != 'skipped'"

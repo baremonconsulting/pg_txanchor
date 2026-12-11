@@ -104,6 +104,7 @@ jobs:
 
       - name: Run PGXS regression and physical replay proof
         id: replay
+        shell: bash
         run: |
           PGHOST=127.0.0.1 PGPORT="$PRIMARY_PORT" \
             make installcheck PG_CONFIG="$PG_PREFIX/bin/pg_config" \

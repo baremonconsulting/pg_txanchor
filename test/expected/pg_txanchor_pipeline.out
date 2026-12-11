@@ -560,6 +560,99 @@ SELECT :'pl_result' AS parse_before_named_begin;
  arm=UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS take=UNAVAILABLE:NO_TOKEN
 (1 row)
 
+-- 16. ROLLBACK or COMMIT of a failed block runs in the aborted transaction,
+--     and no transaction callback follows it.  The next BEGIN starts a new
+--     transaction, so arm() must be accepted.  In 16 nothing was armed; in
+--     16b the failed block was armed, and its ROLLBACK discarded the result;
+--     16c ends the failed block with COMMIT over the extended protocol.
+--     Vacuum first, as in case 12.
+VACUUM (DISABLE_PAGE_SKIPPING);
+BEGIN;
+SELECT 1/0;
+ERROR:  division by zero
+ROLLBACK;
+BEGIN;
+SELECT txanchor.arm('pl-after-failed-block');
+  arm  
+-------
+ ARMED
+(1 row)
+
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-after-failed-block') AS after_failed_block_take;
+ after_failed_block_take 
+-------------------------
+ UNAVAILABLE:ABORTED
+(1 row)
+
+BEGIN;
+SELECT txanchor.arm('pl-failed-armed');
+  arm  
+-------
+ ARMED
+(1 row)
+
+SELECT 1/0;
+ERROR:  division by zero
+ROLLBACK;
+BEGIN;
+SELECT txanchor.arm('pl-after-failed-armed');
+  arm  
+-------
+ ARMED
+(1 row)
+
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-after-failed-armed') AS after_failed_armed_take;
+ after_failed_armed_take 
+-------------------------
+ UNAVAILABLE:ABORTED
+(1 row)
+
+BEGIN \bind \g
+SELECT 1/0 \bind \g
+ERROR:  division by zero
+COMMIT \bind \g
+BEGIN \bind \g
+SELECT txanchor.arm($1) \bind 'pl-after-failed-commit' \g
+  arm  
+-------
+ ARMED
+(1 row)
+
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-after-failed-commit') AS after_failed_commit_take;
+ after_failed_commit_take 
+--------------------------
+ UNAVAILABLE:ABORTED
+(1 row)
+
+-- 17. Control: a COMMIT earlier in the segment ends its transaction, so the
+--     BEGIN after it starts a new one and arm() is accepted.
+\startpipeline
+BEGIN \bind \sendpipeline
+SELECT pg_catalog.pg_advisory_xact_lock(32) \bind \sendpipeline
+COMMIT \bind \sendpipeline
+BEGIN \bind \sendpipeline
+SELECT txanchor.arm($1) \bind 'pl-commit-before-begin' \sendpipeline
+\endpipeline
+ pg_advisory_xact_lock 
+-----------------------
+ 
+(1 row)
+
+  arm  
+-------
+ ARMED
+(1 row)
+
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-commit-before-begin') AS commit_before_begin_take;
+ commit_before_begin_take 
+--------------------------
+ UNAVAILABLE:ABORTED
+(1 row)
+
 SELECT id, op FROM txa_pl ORDER BY id;
  id |        op        
 ----+------------------

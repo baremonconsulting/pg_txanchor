@@ -304,6 +304,48 @@ SELECT :'pl_result' AS take_then_begin;
 \set pl_result `:pl_client parse-before-named-begin`
 SELECT :'pl_result' AS parse_before_named_begin;
 
+-- 16. ROLLBACK or COMMIT of a failed block runs in the aborted transaction,
+--     and no transaction callback follows it.  The next BEGIN starts a new
+--     transaction, so arm() must be accepted.  In 16 nothing was armed; in
+--     16b the failed block was armed, and its ROLLBACK discarded the result;
+--     16c ends the failed block with COMMIT over the extended protocol.
+--     Vacuum first, as in case 12.
+VACUUM (DISABLE_PAGE_SKIPPING);
+BEGIN;
+SELECT 1/0;
+ROLLBACK;
+BEGIN;
+SELECT txanchor.arm('pl-after-failed-block');
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-after-failed-block') AS after_failed_block_take;
+BEGIN;
+SELECT txanchor.arm('pl-failed-armed');
+SELECT 1/0;
+ROLLBACK;
+BEGIN;
+SELECT txanchor.arm('pl-after-failed-armed');
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-after-failed-armed') AS after_failed_armed_take;
+BEGIN \bind \g
+SELECT 1/0 \bind \g
+COMMIT \bind \g
+BEGIN \bind \g
+SELECT txanchor.arm($1) \bind 'pl-after-failed-commit' \g
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-after-failed-commit') AS after_failed_commit_take;
+
+-- 17. Control: a COMMIT earlier in the segment ends its transaction, so the
+--     BEGIN after it starts a new one and arm() is accepted.
+\startpipeline
+BEGIN \bind \sendpipeline
+SELECT pg_catalog.pg_advisory_xact_lock(32) \bind \sendpipeline
+COMMIT \bind \sendpipeline
+BEGIN \bind \sendpipeline
+SELECT txanchor.arm($1) \bind 'pl-commit-before-begin' \sendpipeline
+\endpipeline
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-commit-before-begin') AS commit_before_begin_take;
+
 SELECT id, op FROM txa_pl ORDER BY id;
 DROP TABLE txa_pl_deferred, txa_pl, txa_pl_libpq;
 DROP SEQUENCE txa_pl_seq;

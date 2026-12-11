@@ -222,12 +222,13 @@ txa_clear_result(void)
     memset(&result, 0, sizeof(result));
 }
 
+/* Before arm, an aborted block does not count: see txa_before_begin(). */
 static void
 txa_other_statement(void)
 {
     if (capture.armed)
         txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
-    else
+    else if (IsTransactionState())
         capture.prearm_effect_seen = true;
     txa_clear_result();
 }
@@ -247,11 +248,15 @@ txa_begin_statement(Node *node)
  * of them runs before the transaction is a block, where the checks that test
  * IsTransactionBlock() do not apply, so any hook activity before the explicit
  * BEGIN, other than BEGIN's own, counts as an effect before arm.
+ *
+ * The COMMIT or ROLLBACK that ends a failed block runs in the aborted
+ * transaction, and no transaction callback follows it to clear the capture,
+ * so it must not mark the next transaction.  It has no effect to count.
  */
 static void
 txa_before_begin(void)
 {
-    if (!capture.explicit_begin)
+    if (!capture.explicit_begin && IsTransactionState())
         capture.prearm_effect_seen = true;
 }
 

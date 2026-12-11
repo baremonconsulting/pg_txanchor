@@ -39,10 +39,13 @@ loaded the library through the extended protocol has not seen the earlier
 Parses, so it must run one simple-query statement first. The same applies to a
 load through `session_preload_libraries` or `local_preload_libraries`. A
 preload through `shared_preload_libraries` or a load by a simple-query
-statement needs nothing more. The extension cannot observe a Parse of an empty
-statement with declared parameter types, so a client must not send one. The
-probe supports bound parameters and cached DML plans when it can verify the
-original statement, the resolved parameter types and the executed target.
+statement needs nothing more. A Parse of an empty or comment-only statement
+counts as unproved, because PostgreSQL keeps its declared parameter types
+without parse analysis: it blocks an extended `BEGIN` until the next
+simple-query statement, and inside an armed transaction it makes the capture
+unsupported. The probe supports bound parameters and cached DML plans when it
+can verify the original statement, the resolved parameter types and the
+executed target.
 
 A client can pipeline `BEGIN` with `arm` and `COMMIT` with `take_commit_token`,
 one statement per Parse, so that capture adds no network exchange. If the

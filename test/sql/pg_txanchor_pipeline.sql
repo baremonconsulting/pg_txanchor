@@ -173,6 +173,35 @@ BEGIN \bind \g
 SELECT txanchor.arm($1) \bind 'pl-simple-load' \g
 ROLLBACK;
 
+-- 10. psql cannot declare parameter types in a Parse, so these cases call
+--     libpq from test/libpq_protocol_client.py, each in a new backend.  An
+--     empty or comment-only unnamed statement with a declared inet parameter
+--     is stored without parse analysis, so no hook sees its Parse.  It is
+--     still present when an extended BEGIN from a named statement runs, so
+--     that BEGIN stays unproved.  Case 11 writes to its own table, because
+--     txa_pl is now referenced by a deferred foreign key.  The earlier cases
+--     left dead catalogue tuples, and a new backend's first catalogue lookups
+--     could prune them and write WAL inside the armed transaction, so vacuum
+--     first.
+CREATE TABLE txa_pl_libpq(id integer PRIMARY KEY, op text NOT NULL);
+VACUUM (DISABLE_PAGE_SKIPPING);
+\set pl_result `python3 test/libpq_protocol_client.py :DBNAME empty-before-begin`
+SELECT :'pl_result' AS empty_before_begin;
+\set pl_result `python3 test/libpq_protocol_client.py :DBNAME comment-before-begin`
+SELECT :'pl_result' AS comment_before_begin;
+
+-- 10b. A simple-protocol statement after the empty Parse drops the unnamed
+--      statement, so the extended BEGIN from the named statement is proved.
+\set pl_result `python3 test/libpq_protocol_client.py :DBNAME empty-then-simple`
+SELECT :'pl_result' AS empty_then_simple;
+
+-- 11. Inside an armed transaction, an empty unnamed statement with a declared
+--     inet parameter is parsed and bound with a value, which runs inet_in
+--     outside any statement.  The commit must not produce an exact token.
+\set pl_result `python3 test/libpq_protocol_client.py :DBNAME empty-in-transaction`
+SELECT :'pl_result' AS empty_in_transaction;
+SELECT id, op FROM txa_pl_libpq ORDER BY id;
+
 SELECT id, op FROM txa_pl ORDER BY id;
-DROP TABLE txa_pl_deferred, txa_pl;
+DROP TABLE txa_pl_deferred, txa_pl, txa_pl_libpq;
 DROP EXTENSION pg_txanchor CASCADE;

@@ -28,6 +28,7 @@
 #include "utils/fmgroids.h"
 #include "utils/fmgrprotos.h"
 #include "utils/lsyscache.h"
+#include "utils/memutils.h"
 #include "utils/portal.h"
 #include "utils/rel.h"
 #include "utils/relcache.h"
@@ -132,7 +133,8 @@ static Oid executing_function;
 
 /*
  * Set when a protocol-level Parse declares a parameter type outside the
- * proved set.  pg_prepared_statements does not show the unnamed statement,
+ * proved set, or when a Parse reached no hook at all (see the message watch
+ * below).  pg_prepared_statements does not show the unnamed statement,
  * and exec_simple_query drops it, so only a top-level simple-protocol
  * statement clears this.  A backend that loaded us lazily has not seen the
  * Parses before the load, so it starts set unless the load happened inside a
@@ -140,6 +142,27 @@ static Oid executing_function;
  * only while it is clear.
  */
 static bool unproved_parse_since_simple;
+
+/*
+ * A Parse of an empty or comment-only statement skips parse analysis in
+ * PostgreSQL 19.0's exec_parse_message, so no hook sees it, yet the statement
+ * keeps its declared parameter types and a Bind runs their input functions.
+ * Its one lasting trace is the CachedPlanSource that SaveCachedPlan moves
+ * under CacheMemoryContext.  PostgresMain resets MessageContext before it
+ * reads each frontend message: the reset deletes MessageContext's children
+ * first and then runs MessageContext's own callbacks.  A callback on a child
+ * registers one on MessageContext, and that one creates the next child, so
+ * txa_message_end runs once after every message without registering a
+ * callback on a context during that context's own reset.  A message that
+ * saved a CachedPlanSource while none of our hooks ran was such a Parse.
+ */
+static bool preloaded;
+static bool message_watch_started;
+static bool message_watch_live;
+static bool message_observed;
+static MemoryContext plan_source_mark;
+static MemoryContextCallback message_child_callback;
+static MemoryContextCallback message_end_callback;
 static post_parse_analyze_hook_type previous_post_parse_analyze;
 static needs_fmgr_hook_type previous_needs_fmgr;
 static fmgr_hook_type previous_fmgr;
@@ -415,14 +438,136 @@ txa_observe_between_writes(void)
  * CALL or DO that rolled back released its cached plan.  Cursor portals carry
  * a name.
  */
+static bool
+txa_simple_protocol_portal(void)
+{
+    return ActivePortal != NULL && ActivePortal->cplan == NULL &&
+           ActivePortal->name != NULL && ActivePortal->name[0] == '\0' &&
+           ActivePortal->sourceText != NULL &&
+           ActivePortal->sourceText == debug_query_string;
+}
+
 static void
 txa_note_simple_protocol(void)
 {
-    if (ActivePortal != NULL && ActivePortal->cplan == NULL &&
-        ActivePortal->name != NULL && ActivePortal->name[0] == '\0' &&
-        ActivePortal->sourceText != NULL &&
-        ActivePortal->sourceText == debug_query_string)
+    if (txa_simple_protocol_portal())
         unproved_parse_since_simple = false;
+}
+
+/* Treat a Parse that no hook saw like one that declared an unproved type. */
+static void
+txa_unobserved_parse(void)
+{
+    unproved_parse_since_simple = true;
+    if (capture.explicit_begin)
+    {
+        capture.protocol_proved = false;
+        if (capture.application_dml)
+            txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
+    }
+}
+
+/* Whether any CachedPlanSource was saved since the previous call. */
+static bool
+txa_new_plan_source(void)
+{
+    MemoryContext context;
+    bool found = false;
+
+    for (context = CacheMemoryContext->firstchild; context != plan_source_mark;
+         context = context->nextchild)
+    {
+        if (context == NULL)
+        {
+            /* The mark is always a child; a lost mark is a change too. */
+            found = true;
+            break;
+        }
+        if (strcmp(context->name, "CachedPlanSource") == 0)
+            found = true;
+    }
+    /* New children go first, so move the mark to the front again. */
+    if (CacheMemoryContext->firstchild != plan_source_mark)
+    {
+        MemoryContextSetParent(plan_source_mark, NULL);
+        MemoryContextSetParent(plan_source_mark, CacheMemoryContext);
+    }
+    return found;
+}
+
+static void
+txa_watch_next_message(void)
+{
+    MemoryContext watch = AllocSetContextCreate(MessageContext,
+                                                "pg_txanchor message watch",
+                                                ALLOCSET_SMALL_SIZES);
+
+    MemoryContextRegisterResetCallback(watch, &message_child_callback);
+    message_watch_live = true;
+}
+
+/* Runs after a message, once MessageContext's children are gone. */
+static void
+txa_message_end(void *arg)
+{
+    message_watch_live = false;
+    if (txa_new_plan_source() && !message_observed)
+        txa_unobserved_parse();
+    message_observed = false;
+    txa_watch_next_message();
+}
+
+static void
+txa_message_child_deleted(void *arg)
+{
+    MemoryContextRegisterResetCallback(MessageContext, &message_end_callback);
+}
+
+/*
+ * Every hook calls this: it records that the current message reached a hook
+ * and, in a regular backend, makes sure the message watch is running.
+ */
+static void
+txa_observe_message(void)
+{
+    MemoryContext context;
+
+    message_observed = true;
+    if (message_watch_live || !AmRegularBackendProcess() ||
+        MessageContext == NULL || CacheMemoryContext == NULL)
+        return;
+
+    if (!message_watch_started)
+    {
+        /*
+         * A preloaded library has run its hooks since the backend started,
+         * so a CachedPlanSource that already exists came from a Parse no hook
+         * saw, or from work before the first message.  A lazy load is
+         * covered by unproved_parse_since_simple's initial value.
+         */
+        if (preloaded)
+        {
+            for (context = CacheMemoryContext->firstchild; context != NULL;
+                 context = context->nextchild)
+            {
+                if (strcmp(context->name, "CachedPlanSource") == 0)
+                    unproved_parse_since_simple = true;
+            }
+        }
+        plan_source_mark = AllocSetContextCreate(CacheMemoryContext,
+                                                 "pg_txanchor plan source mark",
+                                                 ALLOCSET_SMALL_SIZES);
+        message_child_callback.func = txa_message_child_deleted;
+        message_end_callback.func = txa_message_end;
+        message_watch_started = true;
+    }
+    else
+    {
+        /* The watch stopped (an error in txa_message_end); messages went unchecked. */
+        txa_unobserved_parse();
+        (void) txa_new_plan_source();
+    }
+    txa_watch_next_message();
 }
 
 static void
@@ -431,6 +576,7 @@ txa_post_parse_analyze(ParseState *pstate, Query *query, const JumbleState *jsta
     if (previous_post_parse_analyze)
         previous_post_parse_analyze(pstate, query, jstate);
 
+    txa_observe_message();
     if (txa_ri_query_allowed(query))
         return;
     /* Only a protocol-level Parse can leave a statement for a later Bind. */
@@ -488,6 +634,7 @@ static PlannedStmt *
 txa_planner(Query *query, const char *query_string, int cursor_options,
             ParamListInfo bound_params, ExplainState *es)
 {
+    txa_observe_message();
     if (!capture.writing && (IsTransactionBlock() || result.pending))
     {
         txa_observe_between_writes();
@@ -549,6 +696,7 @@ txa_executor_start(QueryDesc *desc, int eflags)
     PlannedStmt *stmt = desc->plannedstmt;
     TxaDmlState *state;
 
+    txa_observe_message();
     txa_note_simple_protocol();
     if (capture.writing)
     {
@@ -610,6 +758,7 @@ txa_executor_run(QueryDesc *desc, ScanDirection direction, uint64 count)
     TxaCall saved_call = executing_call;
     Oid saved_function = executing_function;
 
+    txa_observe_message();
     if (state != NULL)
     {
         if (state->ran || !ScanDirectionIsForward(direction) || count != 0 ||
@@ -678,6 +827,7 @@ txa_executor_finish(QueryDesc *desc)
 {
     TxaDmlState *state = txa_tracked_dml(desc);
 
+    txa_observe_message();
     if (state != NULL)
         state->finishing = true;
 
@@ -755,6 +905,7 @@ txa_process_utility(PlannedStmt *stmt, const char *query_string,
         (((TransactionStmt *) node)->kind == TRANS_STMT_BEGIN ||
          ((TransactionStmt *) node)->kind == TRANS_STMT_START);
 
+    txa_observe_message();
     txa_note_simple_protocol();
     txa_observe_between_writes();
     if (capture.armed && capture.application_dml &&
@@ -779,13 +930,15 @@ txa_process_utility(PlannedStmt *stmt, const char *query_string,
 
         capture.explicit_begin = true;
         /*
-         * A simple-protocol BEGIN has no cached plan and follows the drop of
-         * the unnamed statement.  An extended-protocol BEGIN qualifies only
-         * when no unproved protocol-level Parse has happened since the last
-         * simple-protocol statement, so the unnamed statement is proved too.
+         * A simple-protocol BEGIN follows the drop of the unnamed statement;
+         * it is recognised by the same test that clears the condition.  An
+         * extended-protocol BEGIN qualifies only when no unproved
+         * protocol-level Parse, seen by a hook or found after its message,
+         * has happened since the last simple-protocol statement, so the
+         * unnamed statement is proved too.
          */
         capture.protocol_proved = ActivePortal != NULL &&
-                                  (ActivePortal->cplan == NULL ||
+                                  (txa_simple_protocol_portal() ||
                                    !unproved_parse_since_simple) &&
                                   txa_dml_single_statement(query_string) &&
                                   txa_dml_prepared_parameters() &&
@@ -936,8 +1089,11 @@ _PG_init(void)
     /* A backend that loaded us mid-transaction must finish that transaction. */
     lifecycle_ready = !IsTransactionState();
     /* Parses before a lazy load were not observed; a preload sees them all. */
-    unproved_parse_since_simple = !process_shared_preload_libraries_in_progress;
+    preloaded = process_shared_preload_libraries_in_progress;
+    unproved_parse_since_simple = !preloaded;
     txa_note_simple_protocol();
+    /* A lazy load inside a backend watches messages from now on. */
+    txa_observe_message();
 
     previous_post_parse_analyze = post_parse_analyze_hook;
     post_parse_analyze_hook = txa_post_parse_analyze;

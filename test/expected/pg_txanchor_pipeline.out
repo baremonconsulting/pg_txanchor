@@ -509,6 +509,57 @@ SELECT :'pl_result' AS nextval_before_named_begin;
  arm=UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS take=UNAVAILABLE:NO_TOKEN
 (1 row)
 
+-- 14. A procedure that commits starts a new transaction during its CALL, and
+--     the rest of the procedure runs in it.  Without a Sync, BEGIN turns that
+--     transaction into a block, so arm() must refuse.  The procedure runs once
+--     first, so that the second call evaluates the advisory lock as a cached
+--     simple expression, which reaches no hook.
+CREATE PROCEDURE txa_pl_commit_then_lock() LANGUAGE plpgsql AS $$
+BEGIN
+    COMMIT;
+    IF pg_catalog.pg_try_advisory_xact_lock(31) THEN
+        NULL;
+    END IF;
+END $$;
+CALL txa_pl_commit_then_lock();
+\startpipeline
+CALL txa_pl_commit_then_lock() \bind \sendpipeline
+BEGIN \bind \sendpipeline
+SELECT txanchor.arm($1) \bind 'pl-call-commit' \sendpipeline
+\endpipeline
+                 arm                  
+--------------------------------------
+ UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS
+(1 row)
+
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-call-commit') AS call_commit_take;
+   call_commit_take   
+----------------------
+ UNAVAILABLE:NO_TOKEN
+(1 row)
+
+DROP PROCEDURE txa_pl_commit_then_lock();
+-- 15. libpq cases, each in a new backend.  15 sends COMMIT and take of one
+--     armed transaction and BEGIN and arm() of the next in one pipeline
+--     segment: take runs before BEGIN in the transaction that BEGIN turns into
+--     a block, so the second arm() must refuse.  15b sends a Parse of a later
+--     statement, without its Bind, ahead of a BEGIN from a named statement in
+--     one segment: parse analysis runs in that transaction too.
+\set pl_result `:pl_client take-then-begin`
+SELECT :'pl_result' AS take_then_begin;
+                                 take_then_begin                                  
+----------------------------------------------------------------------------------
+ first=ARMED,EXACT next=UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS,UNAVAILABLE:NO_TOKEN
+(1 row)
+
+\set pl_result `:pl_client parse-before-named-begin`
+SELECT :'pl_result' AS parse_before_named_begin;
+                      parse_before_named_begin                      
+--------------------------------------------------------------------
+ arm=UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS take=UNAVAILABLE:NO_TOKEN
+(1 row)
+
 SELECT id, op FROM txa_pl ORDER BY id;
  id |        op        
 ----+------------------

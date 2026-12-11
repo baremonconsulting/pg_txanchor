@@ -271,6 +271,39 @@ SELECT :'pl_result' AS synced_before_simple_begin;
 \set pl_result `:pl_client nextval-before-named-begin`
 SELECT :'pl_result' AS nextval_before_named_begin;
 
+-- 14. A procedure that commits starts a new transaction during its CALL, and
+--     the rest of the procedure runs in it.  Without a Sync, BEGIN turns that
+--     transaction into a block, so arm() must refuse.  The procedure runs once
+--     first, so that the second call evaluates the advisory lock as a cached
+--     simple expression, which reaches no hook.
+CREATE PROCEDURE txa_pl_commit_then_lock() LANGUAGE plpgsql AS $$
+BEGIN
+    COMMIT;
+    IF pg_catalog.pg_try_advisory_xact_lock(31) THEN
+        NULL;
+    END IF;
+END $$;
+CALL txa_pl_commit_then_lock();
+\startpipeline
+CALL txa_pl_commit_then_lock() \bind \sendpipeline
+BEGIN \bind \sendpipeline
+SELECT txanchor.arm($1) \bind 'pl-call-commit' \sendpipeline
+\endpipeline
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-call-commit') AS call_commit_take;
+DROP PROCEDURE txa_pl_commit_then_lock();
+
+-- 15. libpq cases, each in a new backend.  15 sends COMMIT and take of one
+--     armed transaction and BEGIN and arm() of the next in one pipeline
+--     segment: take runs before BEGIN in the transaction that BEGIN turns into
+--     a block, so the second arm() must refuse.  15b sends a Parse of a later
+--     statement, without its Bind, ahead of a BEGIN from a named statement in
+--     one segment: parse analysis runs in that transaction too.
+\set pl_result `:pl_client take-then-begin`
+SELECT :'pl_result' AS take_then_begin;
+\set pl_result `:pl_client parse-before-named-begin`
+SELECT :'pl_result' AS parse_before_named_begin;
+
 SELECT id, op FROM txa_pl ORDER BY id;
 DROP TABLE txa_pl_deferred, txa_pl, txa_pl_libpq;
 DROP SEQUENCE txa_pl_seq;

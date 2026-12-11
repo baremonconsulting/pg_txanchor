@@ -957,6 +957,14 @@ txa_process_utility(PlannedStmt *stmt, const char *query_string,
         standard_ProcessUtility(stmt, query_string, read_only_tree, context,
                                 params, query_env, dest, qc);
 
+    /*
+     * A procedure or DO block that commits continues in a new transaction,
+     * where a cached simple expression reaches no hook, so count the
+     * statement again in the transaction it ends in.
+     */
+    if (!begin)
+        txa_before_begin();
+
     if (begin && !capture.explicit_begin && context == PROCESS_UTILITY_TOPLEVEL &&
         IsTransactionBlock() && GetCurrentTransactionNestLevel() == 1)
     {
@@ -985,7 +993,9 @@ txa_process_utility(PlannedStmt *stmt, const char *query_string,
          * therefore qualifies only if its own message started the
          * transaction: no earlier message ended with the transaction open,
          * and the transaction started with this statement.  The second test
-         * covers a preloaded backend's messages before its first hook ran.
+         * covers the first messages of a backend that loaded the library at
+         * start (shared, session or local preload), which arrive before any
+         * hook has started the message watch.
          */
         if (txa_simple_protocol_portal() &&
             (capture.open_after_message ||

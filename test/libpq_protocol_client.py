@@ -334,6 +334,54 @@ def before_named_begin(session):
     return "arm=%s take=%s" % (values[-1], taken)
 
 
+def take_then_begin(session):
+    """TXA-30: COMMIT and take of one armed transaction, then BEGIN and arm of the
+    next, in one pipeline segment.  take runs before BEGIN in the transaction that
+    BEGIN turns into a block, so the second arm must refuse."""
+    first, second = "pl-libpq-take-first", "pl-libpq-after-take"
+    load(session)
+    # Warm this new backend's caches first, as in in_transaction.
+    session.simple("warm table", "SELECT count(*) FROM txa_pl_libpq")
+    armed = session.pipeline("first begin", [
+        send_params("BEGIN", []),
+        send_params("SELECT txanchor.arm($1)", [first]),
+    ])[-1]
+    session.pipeline("first insert", [
+        send_params("INSERT INTO txa_pl_libpq VALUES ($1, $2)", ["20", first]),
+    ])
+    values = session.pipeline("take and begin", [
+        send_params("COMMIT", []),
+        send_params("SELECT txanchor.take_commit_token($1)", [first]),
+        send_params("BEGIN", []),
+        send_params("SELECT txanchor.arm($1)", [second]),
+    ])
+    session.simple("rollback", "ROLLBACK")
+    taken = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % second)
+    token = values[1]
+    if token is not None and token.split(":")[2:3] == ["exact"]:
+        token = "EXACT"
+    return "first=%s,%s next=%s,%s" % (armed, token, values[-1], taken)
+
+
+def parse_before_named_begin(session):
+    """TXA-30: a Parse of a later statement, without its Bind, ahead of a BEGIN from
+    a named statement in one pipeline segment.  Parse analysis runs in the
+    transaction that BEGIN turns into a block."""
+    request = "pl-libpq-parse-before-begin"
+    load(session)
+    session.parse("parse begin", "pl_named_begin", "BEGIN", [])
+    values = session.pipeline("pipeline", [
+        send_parse("pl_later", "SELECT 1", []),
+        send_prepared("pl_named_begin"),
+        send_params("SELECT txanchor.arm($1)", [request]),
+    ])
+    session.simple("rollback", "ROLLBACK")
+    taken = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+    session.simple("deallocate later", "DEALLOCATE pl_later")
+    session.simple("deallocate begin", "DEALLOCATE pl_named_begin")
+    return "arm=%s take=%s" % (values[-1], taken)
+
+
 CASES = {
     "empty-before-begin": lambda s: before_begin(s, "", [INETOID]),
     "comment-before-begin": lambda s: before_begin(s, "/* only a comment */", [INETOID]),
@@ -353,6 +401,8 @@ CASES = {
     "synced-before-simple-begin": lambda s: before_simple_begin(s, [send_params(NEXTVAL, [])],
                                                                 NEXTVAL, sync=True),
     "nextval-before-named-begin": before_named_begin,
+    "take-then-begin": take_then_begin,
+    "parse-before-named-begin": parse_before_named_begin,
     # For a one-off check on a server with pg_txanchor in shared_preload_libraries.
     "preload-empty-before-simple-begin": lambda s: before_simple_begin(s, EMPTY_BOUND, None,
                                                                        first="parse"),

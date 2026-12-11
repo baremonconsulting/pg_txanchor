@@ -5,6 +5,7 @@
 #include "nodes/parsenodes.h"
 #include "parser/parse_node.h"
 
+extern void txa_dml_init(void);
 extern bool txa_dml_command(CmdType command);
 extern bool txa_dml_prepared_parameters(void);
 extern bool txa_dml_parse_parameters(ParseState *pstate);

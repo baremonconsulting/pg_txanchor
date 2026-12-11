@@ -116,6 +116,47 @@ SELECT count(*) AS receipts FROM txanchor.capture_receipts;
         0
 (1 row)
 
+-- A simple BEGIN establishes the protocol proof before the unnamed Parse.
+BEGIN;
+SELECT $1::pg_catalog.inet \parse ''
+SELECT txanchor.arm('app-wire-unproved');
+              arm              
+-------------------------------
+ UNSUPPORTED:PROTOCOL_UNPROVED
+(1 row)
+
+INSERT INTO txa_app VALUES (6, 'wire-parse');
+COMMIT;
+SELECT txanchor.take_commit_token('app-wire-unproved');
+  take_commit_token   
+----------------------
+ UNAVAILABLE:NO_TOKEN
+(1 row)
+
+SELECT op = 'wire-parse' AS unarmed_write FROM txa_app WHERE id = 6;
+ unarmed_write 
+---------------
+ t
+(1 row)
+
+BEGIN;
+SELECT $1::pg_catalog.int4 \parse ''
+SELECT txanchor.arm('app-wire-proved');
+  arm  
+-------
+ ARMED
+(1 row)
+
+INSERT INTO txa_app VALUES (7, 'wire-parse');
+COMMIT;
+SELECT txanchor.take_commit_token('app-wire-proved') AS wire_token \gset
+SELECT split_part(:'wire_token', ':', 2) = 'v2' AND
+       split_part(:'wire_token', ':', 3) = 'exact' AS wire_exact;
+ wire_exact 
+------------
+ t
+(1 row)
+
 CREATE TABLE txa_rules(id integer, op text);
 CREATE RULE txa_redirect AS ON INSERT TO txa_rules DO INSTEAD
     INSERT INTO txa_app VALUES (NEW.id, NEW.op);
@@ -249,6 +290,36 @@ SELECT split_part(:'ri_token', ':', 3) = 'exact' AS ri_parent_exact;
  ri_parent_exact 
 -----------------
  t
+(1 row)
+
+-- A tracked write that fails inside a savepoint leaves no tracking state once
+-- the savepoint is rolled back: the retried foreign-key writes commit, and the
+-- rolled-back subtransaction refuses the token.
+BEGIN;
+SELECT txanchor.arm('app-ri-savepoint');
+  arm  
+-------
+ ARMED
+(1 row)
+
+SAVEPOINT ri_retry;
+INSERT INTO txa_child VALUES (1, 20);
+ERROR:  duplicate key value violates unique constraint "txa_child_pkey"
+DETAIL:  Key (id)=(1) already exists.
+ROLLBACK TO SAVEPOINT ri_retry;
+INSERT INTO txa_child VALUES (2, 20);
+INSERT INTO txa_child VALUES (3, 20);
+COMMIT;
+SELECT txanchor.take_commit_token('app-ri-savepoint');
+     take_commit_token     
+---------------------------
+ UNAVAILABLE:SUBXACT_ABORT
+(1 row)
+
+SELECT count(*) AS ri_retried FROM txa_child WHERE id IN (2, 3);
+ ri_retried 
+------------
+          2
 (1 row)
 
 CREATE TABLE txa_deferred(id integer REFERENCES txa_parent DEFERRABLE INITIALLY DEFERRED);

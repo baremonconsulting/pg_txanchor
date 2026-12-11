@@ -1,5 +1,6 @@
 """Prove the B4 application DML scope using committed data and decoded WAL."""
 
+import argparse
 import io
 import os
 import re
@@ -379,13 +380,33 @@ def fixture_controls(lab, writer, observer, schema):
             "UNAVAILABLE:SUBXACT_ABORT")
     positive(lab, writer, observer, "after-subabort")
 
+    def recover_after_statement_error(attempt):
+        query(writer, "SAVEPOINT failed_statement")
+        try:
+            query(writer, "INSERT INTO control VALUES (%s)", "conflict")
+        except psycopg2.errors.UniqueViolation:
+            attempt.note = "SQLSTATE=23505"
+        else:
+            raise RuntimeError("expected a uniqueness violation in the savepoint")
+        query(writer, "ROLLBACK TO failed_statement")
+        require(query(writer, "INSERT INTO control VALUES (%s)", attempt.operation) == 1,
+                "transaction did not accept a write after rolling back the savepoint")
+        query(writer, "RELEASE SAVEPOINT failed_statement")
+
+    attempt, _, _ = capture(lab, writer, observer, "B4-T04-executor-error", "app-error-subabort",
+                            recover_after_statement_error, "UNAVAILABLE:SUBXACT_ABORT")
+    require(value(observer, "SELECT op FROM control WHERE op=%s", attempt.operation) == attempt.operation,
+            "write after the savepoint rollback did not survive commit")
+    positive(lab, writer, observer, "after-error-subabort")
+
     def zero_rows(_attempt):
         require(query(writer, "UPDATE control SET op = 'impossible' WHERE op = 'unseen'") == 0,
                 "zero-row fixture unexpectedly modified a row")
 
     capture(lab, writer, observer, "B4-T03", "app-zero", zero_rows, NO_WRITE)
     positive(lab, writer, observer, "after-zero")
-    lab.evidence.status("B4-special-refusals", cases=["2PC", "sync-off", "subabort", "zero-row"])
+    lab.evidence.status("B4-special-refusals",
+                        cases=["2PC", "sync-off", "subabort", "executor-error-subabort", "zero-row"])
 
 
 def prove_foreign_keys(lab, writer, observer):
@@ -529,12 +550,28 @@ def verify_wal_cost(lab, writer, observer):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--relcache-fk", action="store_true",
+                        help="run the FK controls with cache discarding on the writer")
+    arguments = parser.parse_args()
     lab = main_lab(Evidence(os.environ["TXA2_RUN_DIR"]))
-    schema = fixture_schema(lab, "cases")
+    schema = fixture_schema(lab, "relcache" if arguments.relcache_fk else "cases")
     with lab.connect() as writer, lab.connect() as observer:
         lab.warm(writer)
         use_schema(writer, schema)
         use_schema(observer, schema)
+        if arguments.relcache_fk:
+            # The refusal controls record an adjacent write in this table.
+            query(writer, "CREATE TABLE control(op text PRIMARY KEY)")
+            settle_catalogs(writer)
+            query(writer, "SET debug_discard_caches = 1")
+            level = value(writer, "SELECT current_setting('debug_discard_caches')::integer")
+            require(level == 1, "FK diagnostic did not enable cache discarding")
+            lab.evidence.status("B4-FK-relcache-settings", debug_discard_caches=level)
+            prove_foreign_keys(lab, writer, observer)
+            lab.evidence.status("B4-FK-relcache-controls", debug_discard_caches=level)
+            print(f"Application DML FK controls validated in {lab.evidence.path}")
+            return
         fixture_controls(lab, writer, observer, schema)
         prove_foreign_keys(lab, writer, observer)
         prove_toast(lab, writer, observer)

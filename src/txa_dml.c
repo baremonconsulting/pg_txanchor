@@ -1,5 +1,9 @@
 #include "postgres.h"
 
+#if PG_VERSION_NUM != 190000
+#error "TXAnchor requires PostgreSQL 19.0 for parameter proof"
+#endif
+
 #include "access/genam.h"
 #include "access/relation.h"
 #include "access/transam.h"
@@ -15,17 +19,49 @@
 #include "funcapi.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/readfuncs.h"
+#include "parser/parse_param.h"
 #include "parser/parser.h"
 #include "parser/parsetree.h"
 #include "tcop/tcopprot.h"
 #include "utils/array.h"
 #include "utils/fmgroids.h"
+#include "utils/guc.h"
 #include "utils/lsyscache.h"
+#include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/syscache.h"
 #include "utils/tuplestore.h"
 
 #include "txa_dml.h"
+
+static ParseParamRefHook core_fixed_paramref;
+static ParseParamRefHook core_variable_paramref;
+static CoerceParamHook core_variable_coerce;
+
+void
+txa_dml_init(void)
+{
+    const char *version = GetConfigOption("server_version_num", true, false);
+    ParseState *pstate;
+    Oid *types = NULL;
+    int count = 0;
+
+    if (version == NULL || strcmp(version, CppAsString2(PG_VERSION_NUM)) != 0)
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("TXAnchor requires PostgreSQL 19.0 for parameter proof")));
+
+    /* The setup functions expose the identities of the core static callbacks. */
+    pstate = make_parsestate(NULL);
+    setup_parse_fixed_parameters(pstate, NULL, 0);
+    core_fixed_paramref = pstate->p_paramref_hook;
+    pfree(pstate->p_ref_hook_state);
+    setup_parse_variable_parameters(pstate, &types, &count);
+    core_variable_paramref = pstate->p_paramref_hook;
+    core_variable_coerce = pstate->p_coerce_param_hook;
+    pfree(pstate->p_ref_hook_state);
+    free_parsestate(pstate);
+}
 
 bool
 txa_dml_command(CmdType command)
@@ -68,9 +104,23 @@ txa_type(Oid type)
     return false;
 }
 
+static bool
+txa_declared_types(const Oid *types, int count)
+{
+    if (count < 0 || (Size) count > MaxAllocSize / sizeof(Oid) ||
+        (count > 0 && types == NULL))
+        return false;
+    for (int i = 0; i < count; i++)
+    {
+        if (!txa_type(types[i]))
+            return false;
+    }
+    return true;
+}
+
 /*
- * The PG19 wire Parse path installs this private layout in parse_param.c.
- * Read it only on the client's original source during variable-param
+ * The PG19.0 wire Parse path installs VarParamState in parse_param.c.
+ * Read it only on the client's original source during core variable-param
  * analysis. The fixed-param path reuses already checked declarations.
  */
 bool
@@ -82,26 +132,56 @@ txa_dml_parse_parameters(ParseState *pstate)
         int *count;
     } declared;
 
-    if (pstate->p_coerce_param_hook == NULL)
-        return true;
-    if (pstate->p_sourcetext != debug_query_string ||
-        pstate->parentParseState != NULL || pstate->p_paramref_hook == NULL ||
-        pstate->p_ref_hook_state == NULL || pstate->p_pre_columnref_hook != NULL ||
+    if (pstate->parentParseState != NULL || pstate->p_pre_columnref_hook != NULL ||
         pstate->p_post_columnref_hook != NULL)
         return false;
+    if (pstate->p_paramref_hook == NULL && pstate->p_coerce_param_hook == NULL)
+        return pstate->p_ref_hook_state == NULL;
+    if (pstate->p_paramref_hook == core_fixed_paramref &&
+        pstate->p_coerce_param_hook == NULL)
+        return pstate->p_ref_hook_state != NULL;
+    if (pstate->p_paramref_hook != core_variable_paramref ||
+        pstate->p_coerce_param_hook != core_variable_coerce ||
+        pstate->p_sourcetext == NULL || pstate->p_sourcetext != debug_query_string ||
+        pstate->p_ref_hook_state == NULL)
+        return false;
+
     memcpy(&declared, pstate->p_ref_hook_state, sizeof(declared));
-    for (int i = 0; i < *declared.count; i++)
-    {
-        if (!txa_type((*declared.types)[i]))
-            return false;
-    }
-    return true;
+    if (declared.types == NULL || declared.count == NULL)
+        return false;
+    return txa_declared_types(*declared.types, *declared.count);
+}
+
+static bool
+txa_prepared_parameter_array(const ArrayType *types)
+{
+    Size size = ARR_SIZE(types);
+    Size header_size = ARR_OVERHEAD_NONULLS(1);
+    Size data_size;
+    int count;
+
+    if (size < sizeof(ArrayType) || ARR_ELEMTYPE(types) != REGTYPEOID ||
+        ARR_HASNULL(types))
+        return false;
+    if (ARR_NDIM(types) == 0)
+        return size == sizeof(ArrayType);
+    if (ARR_NDIM(types) != 1 || size < header_size || ARR_LBOUND(types)[0] != 1)
+        return false;
+
+    count = ARR_DIMS(types)[0];
+    data_size = size - header_size;
+    if (count <= 0 || data_size % sizeof(Oid) != 0 ||
+        (Size) count != data_size / sizeof(Oid))
+        return false;
+    return txa_declared_types((const Oid *) ARR_DATA_PTR(types), count);
 }
 
 /*
- * Simple BEGIN drops PostgreSQL's unnamed statement. A client can still bind
- * a named statement without executing it, so check existing declarations,
- * including unused parameters, before any application effects can qualify.
+ * A simple BEGIN drops PostgreSQL's unnamed statement; an extended BEGIN
+ * relies on pg_txanchor.c's unproved_parse_since_simple for it.  A client can
+ * still bind a named statement without executing it, so check existing
+ * declarations, including unused parameters, before any application effects
+ * can qualify.
  */
 bool
 txa_dml_prepared_parameters(void)
@@ -110,15 +190,25 @@ txa_dml_prepared_parameters(void)
     FmgrInfo info;
     ReturnSetInfo result = {0};
     TupleTableSlot *slot;
-    bool valid = true;
+    Form_pg_attribute attr;
+    bool valid = false;
 
     result.type = T_ReturnSetInfo;
     result.econtext = CreateStandaloneExprContext();
     result.allowedModes = SFRM_Materialize;
     fmgr_info(F_PG_PREPARED_STATEMENT, &info);
     InitFunctionCallInfoData(*call, &info, 0, InvalidOid, NULL, (Node *) &result);
-    FunctionCallInvoke(call);
+    (void) FunctionCallInvoke(call);
+    if (call->isnull || result.returnMode != SFRM_Materialize ||
+        result.setResult == NULL || result.setDesc == NULL || result.setDesc->natts < 4)
+        goto cleanup;
+    attr = TupleDescAttr(result.setDesc, 3);
+    if (attr->attisdropped || attr->atttypid != REGTYPEARRAYOID ||
+        strcmp(NameStr(attr->attname), "parameter_types") != 0)
+        goto cleanup;
+
     slot = MakeSingleTupleTableSlot(result.setDesc, &TTSOpsMinimalTuple);
+    valid = true;
     while (valid && tuplestore_gettupleslot(result.setResult, true, false, slot))
     {
         bool isnull;
@@ -129,22 +219,19 @@ txa_dml_prepared_parameters(void)
         else
         {
             ArrayType *types = DatumGetArrayTypeP(datum);
-            int count = ArrayGetNItems(ARR_NDIM(types), ARR_DIMS(types));
-            Oid *ids = (Oid *) ARR_DATA_PTR(types);
 
-            for (int i = 0; i < count; i++)
-            {
-                if (!txa_type(ids[i]))
-                {
-                    valid = false;
-                    break;
-                }
-            }
+            valid = txa_prepared_parameter_array(types);
+            if ((Pointer) types != DatumGetPointer(datum))
+                pfree(types);
         }
         ExecClearTuple(slot);
     }
     ExecDropSingleTupleTableSlot(slot);
-    tuplestore_end(result.setResult);
+cleanup:
+    if (result.setResult != NULL)
+        tuplestore_end(result.setResult);
+    if (result.setDesc != NULL)
+        FreeTupleDesc(result.setDesc);
     FreeExprContext(result.econtext, true);
     return valid;
 }
@@ -463,6 +550,9 @@ static Oid
 txa_fk_peer(Relation relation, const Trigger *trigger)
 {
     Oid peer = InvalidOid;
+    Oid constraint_oid;
+    Oid constraint_index;
+    Oid constraint_relation;
     HeapTuple tuple;
     Form_pg_constraint constraint;
     int event;
@@ -506,7 +596,17 @@ txa_fk_peer(Relation relation, const Trigger *trigger)
     if (!TRIGGER_TYPE_MATCHES(trigger->tgtype, TRIGGER_TYPE_ROW,
                               TRIGGER_TYPE_AFTER, event))
         return InvalidOid;
-    tuple = SearchSysCache1(CONSTROID, ObjectIdGetDatum(trigger->tgconstraint));
+
+    /*
+     * The catalogue access below can accept invalidation messages and rebuild
+     * the relcache entry, which frees the TriggerDesc that "trigger" points
+     * into.  Copy the fields still needed and do not use "trigger" after this.
+     */
+    constraint_oid = trigger->tgconstraint;
+    constraint_index = trigger->tgconstrindid;
+    constraint_relation = trigger->tgconstrrelid;
+
+    tuple = SearchSysCache1(CONSTROID, ObjectIdGetDatum(constraint_oid));
     if (!HeapTupleIsValid(tuple))
         return InvalidOid;
     constraint = (Form_pg_constraint) GETSTRUCT(tuple);
@@ -518,18 +618,18 @@ txa_fk_peer(Relation relation, const Trigger *trigger)
         txa_fk_action(constraint->confdeltype) &&
         (constraint->confmatchtype == FKCONSTR_MATCH_SIMPLE ||
          constraint->confmatchtype == FKCONSTR_MATCH_FULL) &&
-        trigger->tgconstrindid == constraint->conindid &&
+        constraint_index == constraint->conindid &&
         RelationGetRelid(relation) == (referencing ? constraint->conrelid :
                                                     constraint->confrelid) &&
-        trigger->tgconstrrelid == (referencing ? constraint->confrelid :
-                                                constraint->conrelid) &&
+        constraint_relation == (referencing ? constraint->confrelid :
+                                             constraint->conrelid) &&
         (referencing || action == (event == TRIGGER_TYPE_UPDATE ?
                                     constraint->confupdtype : constraint->confdeltype)) &&
         txa_fk_operators(tuple, Anum_pg_constraint_conpfeqop) &&
         txa_fk_operators(tuple, Anum_pg_constraint_conppeqop) &&
         txa_fk_operators(tuple, Anum_pg_constraint_conffeqop))
     {
-        Relation other = relation_open(trigger->tgconstrrelid, AccessShareLock);
+        Relation other = relation_open(constraint_relation, AccessShareLock);
         Relation key_index = index_open(constraint->conindid, AccessShareLock);
 
         if (txa_heap(other) && txa_columns(other, CMD_DELETE) &&

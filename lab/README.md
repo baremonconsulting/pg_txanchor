@@ -31,10 +31,44 @@ Preserve the raw files in `final/` and `failures/`, along with archives, logs, a
 ## Exact capture protocol
 
 On an operator-provisioned direct connection, preload the probe with a standalone
-`SELECT txanchor.probe_version()`. Send each command as a separate statement.
-Start the transaction with a simple-query `BEGIN`. The probe supports bound
-parameters and cached DML plans when it can verify the original statement,
-the resolved parameter types and the executed target.
+simple-query `SELECT txanchor.probe_version()`. Send each command as a separate statement.
+Start the transaction with a simple-query `BEGIN`, or with an extended-protocol
+`BEGIN` when no protocol-level Parse has declared or inferred an unsupported
+parameter type since the backend's last simple-query statement. Either `BEGIN`
+qualifies only while no named prepared statement has an unsupported parameter
+type. A backend that
+loaded the library through the extended protocol has not seen the earlier
+Parses, so it must run one simple-query statement first. The same applies to a
+load through `session_preload_libraries` or `local_preload_libraries`. A
+preload through `shared_preload_libraries` or a load by a simple-query
+statement needs nothing more. A Parse of an empty or comment-only statement
+counts as unproved, with or without parameters, because PostgreSQL keeps its
+declared parameter types without parse analysis and the extension cannot see
+them: it blocks an extended `BEGIN` until the next simple-query statement, and
+inside a transaction armed for application writes it makes the capture
+unsupported. A client that
+checks its connection with an empty extended-protocol statement must therefore
+run a simple-query statement before the next extended `BEGIN`. The probe
+supports bound parameters and cached DML plans when it can verify the original
+statement, the resolved parameter types and the executed target.
+
+A client can pipeline `BEGIN` with `arm` and `COMMIT` with `take_commit_token`,
+one statement per Parse, so that capture adds no network exchange. If the
+`COMMIT` fails, the server skips the rest of that pipeline segment, so `take`
+does not run. Send a Sync before `BEGIN`, so that every segment with capture
+starts with `BEGIN`. Without a Sync, statements before `BEGIN` in the segment
+run in the transaction that `BEGIN` turns into a block, and `arm` returns
+`UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS`. This includes the `take` of the
+previous transaction, the rest of a procedure after its `COMMIT`, a Parse of a
+later statement sent ahead of `BEGIN`, a Bind whose parameter value passes the
+`CHECK` of a domain, even if a Close removes its statement before `BEGIN`, and
+a simple-query `BEGIN` sent after extended-protocol messages that had no Sync.
+A statement whose transaction a `COMMIT` or `ROLLBACK` ends before `BEGIN`
+does not count. The refusal covers only what the extension observes. It misses
+an Execute of a cursor held from an earlier transaction, and C code that a
+superuser installed for a parameter type, such as the input or receive
+function of a base type, when a Bind runs it for a statement that a Close
+removes before `BEGIN`. Only the Sync before `BEGIN` excludes them.
 
 ```sql
 BEGIN;
@@ -55,7 +89,13 @@ Foreign-key checks qualify for the separately verified immediate,
 nondeferrable `NO ACTION` and `RESTRICT` scope. Capture invalidates the
 request on unproved effects, including rewrite rules, user triggers,
 partitioning, sequence access and writes to temporary, unlogged or foreign
-tables.
+tables. A function call through the fastpath interface, such as libpq's
+`PQfn` or its large-object functions (`lo_open`, `lo_read`, `lo_write` and the
+others), counts as a statement of its own: inside the armed transaction it
+makes the capture unsupported, and earlier in the same transaction it makes
+`arm` return `UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS`. This applies to the API
+functions and to `pg_current_xact_id_if_assigned()` as well, so call them as
+SQL statements.
 
 Savepoint creation and release and changes to `synchronous_commit` remain
 eligible. Use standalone `SELECT pg_current_xact_id_if_assigned()` to observe

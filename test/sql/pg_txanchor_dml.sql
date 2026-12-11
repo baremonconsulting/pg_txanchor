@@ -131,6 +131,20 @@ COMMIT;
 SELECT txanchor.take_commit_token('app-ri-parent') AS ri_token \gset
 SELECT split_part(:'ri_token', ':', 3) = 'exact' AS ri_parent_exact;
 
+-- A tracked write that fails inside a savepoint leaves no tracking state once
+-- the savepoint is rolled back: the retried foreign-key writes commit, and the
+-- rolled-back subtransaction refuses the token.
+BEGIN;
+SELECT txanchor.arm('app-ri-savepoint');
+SAVEPOINT ri_retry;
+INSERT INTO txa_child VALUES (1, 20);
+ROLLBACK TO SAVEPOINT ri_retry;
+INSERT INTO txa_child VALUES (2, 20);
+INSERT INTO txa_child VALUES (3, 20);
+COMMIT;
+SELECT txanchor.take_commit_token('app-ri-savepoint');
+SELECT count(*) AS ri_retried FROM txa_child WHERE id IN (2, 3);
+
 CREATE TABLE txa_deferred(id integer REFERENCES txa_parent DEFERRABLE INITIALLY DEFERRED);
 BEGIN;
 SELECT txanchor.arm('app-deferred');

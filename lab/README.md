@@ -28,6 +28,17 @@ Use a neutral root such as `/var/tmp/pg_txanchor/<ticket>-<run-id>` for each new
 
 Preserve the raw files in `final/` and `failures/`, along with archives, logs, and `source.sha256`. Each source manifest identifies the tree validated in that run. Add a dated Amendments line to changes in a narrative file such as `result.md` and regenerate that directory's `SHA256SUMS`. The repository test checks new home-directory paths against the frozen baseline list in `test/evidence_path_exemptions.txt`.
 
+## Continuous integration
+
+The GitHub workflow runs the build, the TXA-2 matrix, PGXS regression, the replay proof and the TXA-3 matrix in two jobs. The `REL_19_0` job builds the pinned source above. Only this job is evidence for a release. The `REL_19_STABLE` job builds the current head of the PostgreSQL 19 maintenance branch as an early warning for the next minor release. Its results are not release evidence. The workflow also runs every Monday and can be started manually. A failed `REL_19_STABLE` job does not fail the workflow for a push or pull request, but it fails the weekly and manual runs, so GitHub reports it. When the maintenance branch reports 19.1, the job will fail at the extension build until the extension is qualified for that release, because the extension accepts only PostgreSQL 19.0.
+
+CI runs `lab/scan_server_logs.py` after the TXA-2 matrix, after the regression and replay proof once the lab servers have stopped, and after the TXA-3 matrix. Each scan reads every `*.log` file below the lab or TXA-3 root, so a line can be reported by more than one scan. A line that starts with `TRAP:` (a failed assertion) or has severity `PANIC` fails the step. `lab/known_server_log_issues.json` lists known PostgreSQL defects, the refs on which each one is accepted, and a link to the upstream fix. A line that matches an entry's pattern is reported as a warning instead. The only entry is the PostgreSQL 19.0 assertion at the end of recovery that upstream fixed in `REL_19_STABLE` commit `5fb0166`. It matches only that assertion's site, `procarray.c` line 2071, and only on `REL_19_0`, so the maintenance-branch job fails if it appears there. A directory or log file that cannot be read also fails the step. The TXA-3 artifact includes the server logs of every node.
+
+```bash
+python3 lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json \
+    --pg-ref REL_19_0 "$LAB_ROOT" "$TXA3_ROOT"
+```
+
 ## Exact capture protocol
 
 On an operator-provisioned direct connection, preload the probe with a standalone

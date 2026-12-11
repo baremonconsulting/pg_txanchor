@@ -19,6 +19,8 @@ python3 -B lab/audit_lineage.py "$TXA3_ROOT/matrix" --case-counts "$TXA3_ROOT/ca
 
 Choose a fresh root with room for the clusters. The runner checks that its block of 24 sequential loopback ports per seed is available and lies outside Linux's ephemeral client port range. The test topology has one primary and up to two active standbys. Alternate promotion branches and unsupported controls use isolated data directories. The scripts stop their own servers and preserve the case records and diagnostics.
 
+The runner requires the pinned `REL_19_0` commit. An early-warning run on a later PostgreSQL 19 commit sets `TXA3_PG_COMMIT` to the checked-out commit, as the workflow's `REL_19_STABLE` job does. Such a run is not release evidence.
+
 The GitHub workflow sets `TXA3_PRUNE_SUCCESSFUL_FIXTURES=1` to release each seed's physical scratch files after the servers stop, the seed audit passes, and the final sealed archive files match their recorded hashes. The workflow retains evidence and startup diagnostics for failed seeds. Local runs keep their stopped clusters and WAL copies by default.
 
 The matrix prepares an independently archived original WAL stream and a bounded prefix. It creates the prefix before the marker COMMIT is written and zeros the tail after the inherited record. The lossy promotion server receives its backup and prefix from that isolated archive. The other archive retains the old marker and lost writes for the oracle. The ordinary and lossy scenarios include at least 100 tracked exact tokens. T27 also measures distinct conservative watermark positions against the surviving receipts.

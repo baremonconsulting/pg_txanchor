@@ -1,0 +1,17 @@
+{
+  "issues": [
+    {
+      "id": "pg19.0-end-of-recovery-snapshot-assert",
+      "pattern": "^TRAP: failed Assert\\(\"TransactionIdPrecedesOrEquals\\(TransactionXmin, RecentXmin\\)\"\\), File: \"(?:[^\"]*/)?procarray\\.c\", Line: 2071, PID: [0-9]+$",
+      "pg_refs": [
+        "REL_19_0"
+      ],
+      "summary": "PostgreSQL 19.0 race at the end of recovery: GetSnapshotDataReuse() could reuse a cached snapshot after snapshot construction switched to the process array, so a backend connected during promotion could fail this assertion. The same assertion elsewhere is not this issue.",
+      "upstream_fix": "https://github.com/postgres/postgres/commit/5fb01666854eca0af6b689b2149e9a03b0c437e6",
+      "fixed_in": "REL_19_STABLE on 2026-12-09; expected in PostgreSQL 19.1",
+      "examples": [
+        "TRAP: failed Assert(\"TransactionIdPrecedesOrEquals(TransactionXmin, RecentXmin)\"), File: \"/build/postgresql-19/src/backend/storage/ipc/procarray.c\", Line: 2071, PID: 2032304"
+      ]
+    }
+  ]
+}

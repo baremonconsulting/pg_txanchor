@@ -39,14 +39,16 @@ loaded the library through the extended protocol has not seen the earlier
 Parses, so it must run one simple-query statement first. The same applies to a
 load through `session_preload_libraries` or `local_preload_libraries`. A
 preload through `shared_preload_libraries` or a load by a simple-query
-statement needs nothing more. The probe supports bound
-parameters and cached DML plans when it can verify the original statement,
-the resolved parameter types and the executed target.
+statement needs nothing more. The extension cannot observe a Parse of an empty
+statement with declared parameter types, so a client must not send one. The
+probe supports bound parameters and cached DML plans when it can verify the
+original statement, the resolved parameter types and the executed target.
 
 A client can pipeline `BEGIN` with `arm` and `COMMIT` with `take_commit_token`,
 one statement per Parse, so that capture adds no network exchange. If the
 `COMMIT` fails, the server skips the rest of that pipeline segment, so `take`
-does not run.
+does not run. Send a Sync before `BEGIN`, so that every segment with capture
+starts with `BEGIN` and no earlier statement joins the armed transaction.
 
 ```sql
 BEGIN;

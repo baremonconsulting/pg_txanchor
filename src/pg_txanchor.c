@@ -682,6 +682,15 @@ txa_fmgr(FmgrHookEventType event, FmgrInfo *function, Datum *arg)
  * without it, a deferred check at the Sync that commits an implicit
  * transaction and a login event trigger, cannot run in an armed transaction,
  * and the transaction callback clears what they mark.
+ *
+ * exec_bind_message runs the input function of every parameter before it
+ * plans or starts anything, and a domain's CHECK reports its functions here
+ * while debug_query_string is set.  The Bind of an empty or utility statement
+ * reaches no other hook, and a Close can remove the statement before an
+ * extended BEGIN checks the prepared statements.  Every statement hook
+ * records its message before PostgreSQL reports the statement's functions, so
+ * an execution reported before any hook in its message, or while the message
+ * watch is not running, counts as a statement of its own too.
  */
 static void
 txa_object_access(ObjectAccessType access, Oid class_id, Oid object_id,
@@ -689,8 +698,8 @@ txa_object_access(ObjectAccessType access, Oid class_id, Oid object_id,
 {
     if (previous_object_access)
         previous_object_access(access, class_id, object_id, sub_id, arg);
-    if (access == OAT_FUNCTION_EXECUTE && debug_query_string == NULL &&
-        AmRegularBackendProcess())
+    if (access == OAT_FUNCTION_EXECUTE && AmRegularBackendProcess() &&
+        (debug_query_string == NULL || !message_observed || !message_watch_live))
     {
         txa_observe_message();
         txa_other_statement();

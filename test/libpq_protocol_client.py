@@ -101,6 +101,8 @@ pq.PQsendQueryPrepared.restype = ctypes.c_int
 pq.PQsendQueryPrepared.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, CharPP,
                                    ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
                                    ctypes.c_int]
+pq.PQsendClosePrepared.restype = ctypes.c_int
+pq.PQsendClosePrepared.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
 pq.PQsendQueryParams.restype = ctypes.c_int
 pq.PQsendQueryParams.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(Oid),
                                  CharPP, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
@@ -280,6 +282,10 @@ def send_prepared(name, values=()):
     array = (ctypes.c_char_p * len(values))(*[v.encode() for v in values]) if values else None
     return lambda conn: pq.PQsendQueryPrepared(conn, name.encode(), len(values), array, None,
                                                None, 0)
+
+
+def send_close(name):
+    return lambda conn: pq.PQsendClosePrepared(conn, name.encode())
 
 
 def send_params(sql, values):
@@ -537,6 +543,34 @@ def parse_before_named_begin(session):
     return "arm=%s take=%s" % (values[-1], taken)
 
 
+def domain_bind_before_begin(session, sync=False):
+    """TXA-8: a Bind runs the input functions of its parameters before any hook,
+    and the CHECK of a domain parameter can take an advisory lock there.  A named
+    empty statement with such a parameter, which a simple-protocol statement no
+    longer counts as unproved, is bound and closed, and BEGIN and arm follow in
+    one pipeline segment.  With sync, a Sync ends the transaction of the Bind
+    first (control)."""
+    request = "pl-libpq-domain-bind-synced" if sync else "pl-libpq-domain-bind"
+    load(session)
+    domain = int(session.simple("domain oid",
+                                "SELECT 'txa_pl_lock_d'::pg_catalog.regtype::pg_catalog.oid"))
+    # Warm this new backend's caches, so that no cold catalogue lookup writes
+    # WAL before arm and refuses it for another reason.
+    session.simple("warm", "SELECT '32'::txa_pl_lock_d")
+    session.parse("parse empty", "pl_domain_empty", "", [domain])
+    session.simple("simple statement", "SELECT 1")
+    bind = [send_prepared("pl_domain_empty", ["32"]), send_close("pl_domain_empty")]
+    begin = [send_params("BEGIN", []), send_params("SELECT txanchor.arm($1)", [request])]
+    if sync:
+        session.pipeline("bind and close", bind)
+        values = session.pipeline("begin", begin)
+    else:
+        values = session.pipeline("bind, close and begin", bind + begin)
+    session.simple("rollback", "ROLLBACK")
+    taken = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+    return "arm=%s take=%s" % (values[-1], taken)
+
+
 LOID = 31031
 
 
@@ -730,6 +764,8 @@ CASES = {
     "nextval-before-named-begin": before_named_begin,
     "take-then-begin": take_then_begin,
     "parse-before-named-begin": parse_before_named_begin,
+    "domain-bind-before-begin": domain_bind_before_begin,
+    "domain-bind-synced-control": lambda s: domain_bind_before_begin(s, sync=True),
     # For a one-off check on a server with pg_txanchor in shared_preload_libraries.
     "preload-empty-before-simple-begin": lambda s: before_simple_begin(s, EMPTY_BOUND, None,
                                                                        first="parse"),

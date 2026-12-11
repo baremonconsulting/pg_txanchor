@@ -560,6 +560,28 @@ SELECT :'pl_result' AS parse_before_named_begin;
  arm=UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS take=UNAVAILABLE:NO_TOKEN
 (1 row)
 
+-- 15c. A Bind runs the input functions of its parameters before any hook, and
+--      a domain CHECK can call a function there.  A named empty statement
+--      with a parameter of this domain is bound and closed, and BEGIN and
+--      arm() follow in the same segment, so arm() must refuse.  The control
+--      sends a Sync before BEGIN.
+CREATE DOMAIN txa_pl_lock_d AS integer
+    CHECK (pg_catalog.pg_try_advisory_xact_lock(VALUE::bigint));
+\set pl_result `:pl_client domain-bind-before-begin`
+SELECT :'pl_result' AS domain_bind_before_begin;
+                      domain_bind_before_begin                      
+--------------------------------------------------------------------
+ arm=UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS take=UNAVAILABLE:NO_TOKEN
+(1 row)
+
+\set pl_result `:pl_client domain-bind-synced-control`
+SELECT :'pl_result' AS domain_bind_synced_control;
+     domain_bind_synced_control     
+------------------------------------
+ arm=ARMED take=UNAVAILABLE:ABORTED
+(1 row)
+
+DROP DOMAIN txa_pl_lock_d;
 -- 16. ROLLBACK or COMMIT of a failed block runs in the aborted transaction,
 --     and no transaction callback follows it.  The next BEGIN starts a new
 --     transaction, so arm() must be accepted.  In 16 nothing was armed; in

@@ -4,15 +4,17 @@
 Every regular *.log file below each ROOT is read line by line; symbolic links are not
 followed. A line is a finding when it starts with "TRAP: " (a failed assertion), when its
 severity field is PANIC, or when it is the LOG message in which the postmaster reports
-that a server process "was terminated by signal" (a crash, for example SIGSEGV, after
-which PostgreSQL restarts and a test can still pass). A failed assertion aborts its
-process, so a termination by signal 6 (SIGABRT) that follows a TRAP of the same process
-in the same file belongs to that TRAP and is not a finding of its own. Once the server
-reinitializes, shuts down or starts again, a TRAP explains no later termination, because
-a new process can reuse the PID. A finding that
-matches the "pattern" regular expression of an entry in the known-issues file, while
-the PostgreSQL ref is listed in that entry's "pg_refs", is reported as known. Every
-other finding fails the scan.
+that a server process "was terminated by signal" or "exited with exit code" other than 0.
+For most processes that is a crash, for example SIGSEGV, after which PostgreSQL restarts
+all server processes and a test can still pass. Exit code 1 of a background worker is no
+finding: it asks the postmaster to restart the worker, and the logical replication
+launcher exits with it at every shutdown. A failed assertion aborts its process, so a
+termination by signal 6 (SIGABRT) that follows a TRAP of the same process in the same
+file belongs to that TRAP and is not a finding of its own. Once the server reinitializes,
+shuts down or starts again, a TRAP explains no later termination, because a new process
+can reuse the PID. A finding that matches the "pattern" regular expression of an entry in
+the known-issues file, while the PostgreSQL ref is listed in that entry's "pg_refs", is
+reported as known. Every other finding fails the scan.
 
 Exit status: 0 when no unknown finding exists, 1 when at least one exists, and 2 for a
 missing root, an unreadable directory or log file, an invalid known-issues file, or when
@@ -41,6 +43,12 @@ SQLSTATE = re.compile(r"[0-9A-Z]{5}: ")
 # "statement: ..." that only quotes this text.
 TERMINATED = re.compile(r'(?P<process>background worker ".*"|[^:"]+) \(PID (?P<pid>[0-9]+)\) '
                         r"was terminated by signal (?P<signal>[0-9]+)\b")
+# Apart from exit code 1 of a background worker, the postmaster logs a non-zero exit code
+# at LOG level only when it treats the exit as a crash (a client backend exits with code 2
+# after SIGQUIT), when the logger exits, or when a child process that it does not track
+# exits with code 1.
+EXITED = re.compile(r'(?P<process>background worker ".*"|[^:"]+) \(PID (?P<pid>[0-9]+)\) '
+                    r"exited with exit code (?P<code>[0-9]+)\b")
 # After these messages no process of the earlier server is left, so a later process with
 # the same PID is a different process.
 RESTARTED = re.compile(r"all server processes terminated; reinitializing$|database system is shut down$"
@@ -58,6 +66,13 @@ def log_files(root):
             path = Path(directory, name)
             if name.endswith(".log") and not path.is_symlink() and path.is_file():
                 yield path
+
+
+def error_exit(exited):
+    if exited is None:
+        return False
+    code = int(exited["code"])
+    return code > 1 or code == 1 and not exited["process"].startswith("background worker ")
 
 
 def findings(path):
@@ -89,6 +104,8 @@ def findings(path):
                     continue
                 crash = TERMINATED.match(line, start)
                 if crash is None:
+                    if error_exit(EXITED.match(line, start)):
+                        found.append((number, line, []))
                     continue
                 trap = traps.pop(crash["pid"], None) if int(crash["signal"]) == SIGABRT else None
                 if trap is None:
@@ -185,7 +202,7 @@ def main(argv=None):
     aborts = sum(len(finding[4]) for finding in known + unknown)
     summary = (
         f"{args.label}: scanned {scanned} log file(s) from PostgreSQL {ref}; "
-        f"{len(known)} known, {len(unknown)} unknown TRAP, PANIC or signal termination line(s); "
+        f"{len(known)} known, {len(unknown)} unknown TRAP, PANIC, signal termination or exit code line(s); "
         f"{aborts} SIGABRT termination(s) attributed to their TRAP"
     )
     print(summary)

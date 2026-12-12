@@ -120,17 +120,42 @@ class LabScriptPortTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
 
-    def fake_postgres(self):
-        """pg_config, pg_ctl and initdb stand-ins that record what start_lab.sh runs."""
+    def fake_postgres(self, primary, running=False):
+        """Stand-ins for the PostgreSQL programs and make that record what start_lab.sh runs."""
         bin_dir = self.root / "bin"
-        bin_dir.mkdir()
+        bin_dir.mkdir(exist_ok=True)
         calls = self.root / "calls.log"
+        lab = self.root / "lab"
         scripts = {
             "pg_config": f'#!/bin/sh\necho "pg_config $*" >> "{calls}"\n'
                          f'[ "$1" = --bindir ] && echo "{bin_dir}"\nexit 0\n',
-            # No lab server runs: "pg_ctl status" reports a stopped server.
-            "pg_ctl": f'#!/bin/sh\necho "pg_ctl $*" >> "{calls}"\n[ "$3" = status ] && exit 3\nexit 0\n',
+            # "pg_ctl status" reports a stopped server, or a running one for a running lab.
+            "pg_ctl": f'#!/bin/sh\necho "pg_ctl $*" >> "{calls}"\n'
+                      f'[ "$3" = status ] && exit {0 if running else 3}\nexit 0\n',
             "initdb": f'#!/bin/sh\necho "initdb $*" >> "{calls}"\nexit 0\n',
+            "pg_basebackup": f'#!/bin/sh\necho "pg_basebackup $*" >> "{calls}"\nexit 0\n',
+            "make": f'#!/bin/sh\necho "make $*" >> "{calls}"\nexit 0\n',
+            "postgres": f'#!/bin/sh\necho "postgres $*" >> "{calls}"\necho "postgres (PostgreSQL) 19.0"\n',
+            # psql answers the queries with which start_lab.sh identifies a running server.
+            "psql": f'''#!/bin/sh
+echo "psql $*" >> "{calls}"
+port=
+sql=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -p) port=$2; shift ;;
+    -c) sql=$2; shift ;;
+  esac
+  shift
+done
+[ -n "$sql" ] || {{ cat > /dev/null; exit 0; }}
+case "$sql" in
+  "SHOW data_directory;") if [ "$port" = {primary} ]; then echo "{lab}/primary"; else echo "{lab}/standby"; fi ;;
+  "SHOW port;") echo "$port" ;;
+  "SELECT pg_is_in_recovery();") if [ "$port" = {primary} ]; then echo f; else echo t; fi ;;
+esac
+exit 0
+''',
         }
         for name, text in scripts.items():
             path = bin_dir / name
@@ -138,12 +163,12 @@ class LabScriptPortTests(unittest.TestCase):
             path.chmod(0o755)
         return bin_dir / "pg_config", calls
 
-    def start_lab(self, primary, standby):
-        pg_config, calls = self.fake_postgres()
+    def start_lab(self, primary, standby, running=False):
+        pg_config, calls = self.fake_postgres(primary, running)
         env = dict(os.environ, LAB_ROOT=str(self.root / "lab"), PG_CONFIG=str(pg_config),
                    PRIMARY_PORT=str(primary), STANDBY_PORT=str(standby), PYTHON=sys.executable)
         result = subprocess.run([str(LAB / "start_lab.sh")], env=env, capture_output=True, text=True,
-                                check=False)
+                                stdin=subprocess.DEVNULL, check=False)
         commands = calls.read_text(encoding="utf-8") if calls.exists() else ""
         return result, commands
 
@@ -164,6 +189,73 @@ class LabScriptPortTests(unittest.TestCase):
         self.assertIn(f"BLOCKED: lab port {low} lies in the Linux ephemeral port range {low}-{high}",
                       result.stderr)
         self.assertNotIn("initdb", commands)
+
+    def test_a_refused_start_does_not_record_its_ports(self):
+        # A run refused for a busy port must not write lab.conf; otherwise the rerun with
+        # another port would be refused because it differs from that lab.conf.
+        first = free_block(3)
+        with outgoing_connection_from(first + 1):
+            result, _ = self.start_lab(first, first + 1)
+        self.assertEqual(2, result.returncode, result.stdout + result.stderr)
+        self.assertFalse((self.root / "lab" / "lab.conf").exists())
+        result, commands = self.start_lab(first, first + 2)
+        self.assertNotIn("differs from existing lab", result.stderr)
+        self.assertIn("initdb", commands)
+
+    def test_start_lab_refuses_a_derived_port_in_the_ephemeral_range(self):
+        # The durability controls listen on PRIMARY_PORT + 20 and + 21, the boundary
+        # controls on PRIMARY_PORT + 30 to + 32; start_lab.sh checks them before any cluster exists.
+        low, high = ephemeral_range()
+        primary = low - 31
+        if primary < 1024:
+            self.skipTest("the ephemeral port range starts too low for this test")
+        result, commands = self.start_lab(primary, primary + 1)
+        self.assertEqual(2, result.returncode, result.stdout + result.stderr)
+        self.assertIn(f"BLOCKED: lab port {low} lies in the Linux ephemeral port range {low}-{high}",
+                      result.stderr)
+        self.assertNotIn("initdb", commands)
+        self.assertFalse((self.root / "lab" / "lab.conf").exists())
+
+    def test_start_lab_refuses_a_port_that_is_not_a_number(self):
+        first = free_block(1)
+        result, commands = self.start_lab(f"{first}x", first + 1)
+        self.assertEqual(2, result.returncode, result.stdout + result.stderr)
+        self.assertIn("REFUSE: PRIMARY_PORT and STANDBY_PORT must be port numbers", result.stderr)
+        self.assertNotIn("initdb", commands)
+        self.assertFalse((self.root / "lab" / "lab.conf").exists())
+
+    def test_start_lab_checks_the_ports_of_the_txa2_controls(self):
+        offsets = set()
+        for name in ("capture_durability.py", "capture_boundaries.py"):
+            text = (LAB / name).read_text(encoding="utf-8")
+            base = int(re.search(r'int\(os\.environ\["PRIMARY_PORT"\]\) \+ ([0-9]+)', text).group(1))
+            checked = re.search(r"check_ports\(\((port(?:, port \+ [0-9]+)*)\)\)", text).group(1)
+            offsets.update(base + int(extra or 0) for extra in re.findall(r"port(?: \+ ([0-9]+))?", checked))
+        start_lab = (LAB / "start_lab.sh").read_text(encoding="utf-8")
+        self.assertEqual({20, 21, 30, 31, 32}, offsets)
+        self.assertEqual(offsets, set(map(int, re.findall(r"\$\(\(PRIMARY_PORT \+ ([0-9]+)\)\)", start_lab))))
+
+    def test_start_lab_accepts_a_running_lab_that_holds_its_ports(self):
+        first = free_block(2)
+        lab = self.root / "lab"
+        for cluster in ("primary", "standby"):
+            (lab / cluster).mkdir(parents=True)
+            (lab / cluster / "PG_VERSION").write_text("19\n", encoding="utf-8")
+        pg_config = Path(os.path.realpath(self.root)) / "bin" / "pg_config"
+        (lab / "lab.conf").write_text(f"pg_config={pg_config}\nprimary_port={first}\nstandby_port={first + 1}\n",
+                                      encoding="utf-8")
+        with contextlib.ExitStack() as servers:
+            for port in (first, first + 1):
+                server = servers.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+                server.bind(("127.0.0.1", port))
+                server.listen(1)
+            result, commands = self.start_lab(first, first + 1, running=True)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertIn(f"TXAnchor PG19 lab ready: primary={first} standby={first + 1}", result.stdout)
+        self.assertIn(f"pg_ctl -D {lab}/primary status", commands)
+        self.assertIn(f"pg_ctl -D {lab}/standby status", commands)
+        for program in ("initdb", " start", "pg_basebackup"):
+            self.assertNotIn(program, commands)
 
     def run_control(self, script, primary):
         env = dict(os.environ, PRIMARY_PORT=str(primary), LAB_ROOT=str(self.root / "lab"),

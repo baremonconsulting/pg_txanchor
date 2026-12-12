@@ -33,6 +33,12 @@ SIGSEGV = (
     "2026-12-11 17:00:01.000 UTC [4200] DETAIL:  Failed process was running: SELECT 1\n"
     "2026-12-11 17:00:01.000 UTC [4200] LOG:  terminating any other active server processes\n"
 )
+# A client backend that received SIGQUIT exits with code 2, as PostgreSQL 19.0 logs it.
+EXIT_CODE_2 = (
+    "2026-12-12 12:57:59.513 UTC [2707257] LOG:  client backend (PID 2707290) exited with exit code 2\n"
+    "2026-12-12 12:57:59.513 UTC [2707257] DETAIL:  Failed process was running: SELECT pg_sleep(60)\n"
+    "2026-12-12 12:57:59.513 UTC [2707257] LOG:  terminating any other active server processes\n"
+)
 # A deliberate immediate shutdown and restart (the T06 durability control), as PostgreSQL
 # 19.0 logs it, followed by a connection that pg_terminate_backend() ended on purpose.
 DELIBERATE_STOPS = (
@@ -271,6 +277,55 @@ class ScanServerLogsTests(unittest.TestCase):
         self.assertIn(f'{log}:3: UNKNOWN: 2026-12-11 17:00:01.000 UTC [4200] LOG:  background worker "acme: sync" '
                       "(PID 4247) was terminated by signal 11: Segmentation fault", result.stdout)
         self.assertIn("0 known, 1 unknown", result.stdout)
+
+    def test_exit_with_an_error_code_fails_with_its_location(self):
+        log = self.write("evidence/primary.log", CLEAN + EXIT_CODE_2)
+        result = self.scan()
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn(f"{log}:3: UNKNOWN: 2026-12-12 12:57:59.513 UTC [2707257] LOG:  client backend "
+                      "(PID 2707290) exited with exit code 2", result.stdout)
+        self.assertIn("0 known, 1 unknown TRAP, PANIC, signal termination or exit code line(s)", result.stdout)
+
+    def test_exit_code_1_is_a_finding_except_for_a_background_worker(self):
+        # A background worker exits with code 1 to be restarted, and the logical replication
+        # launcher does at every shutdown; for other processes the postmaster logs it as a crash.
+        log = self.write(
+            "standby.log",
+            CLEAN
+            + '2026-12-12 13:00:01.000 UTC [4200] LOG:  background worker "logical replication launcher" '
+              "(PID 4301) exited with exit code 1\n"
+            + "2026-12-12 13:00:02.000 UTC [4200] LOG:  startup process (PID 4302) exited with exit code 1\n"
+            + "2026-12-12 13:00:02.000 UTC [4200] LOG:  terminating any other active server processes\n"
+            + '2026-12-12 13:00:03.000 UTC [4400] LOG:  background worker "acme: sync" (PID 4303) exited with '
+              "exit code 2\n",
+        )
+        result = self.scan()
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        unknown = [line for line in result.stdout.splitlines() if ": UNKNOWN: " in line]
+        self.assertEqual([
+            f"{log}:4: UNKNOWN: 2026-12-12 13:00:02.000 UTC [4200] LOG:  startup process (PID 4302) exited with "
+            "exit code 1",
+            f'{log}:6: UNKNOWN: 2026-12-12 13:00:03.000 UTC [4400] LOG:  background worker "acme: sync" '
+            "(PID 4303) exited with exit code 2",
+        ], unknown)
+
+    def test_exit_codes_are_found_only_in_log_messages_of_the_postmaster(self):
+        log = self.write(
+            "primary.log",
+            CLEAN
+            # PostgreSQL logs a normal exit below LOG level.
+            + "2026-12-12 13:00:01.000 UTC [4200] DEBUG:  server process (PID 4304) exited with exit code 1\n"
+            + "2026-12-12 13:00:02.000 UTC [4305] LOG:  statement: SELECT 'client backend (PID 1) exited with "
+              "exit code 2'\n"
+            # log_error_verbosity = verbose puts the SQLSTATE between the severity and the message.
+            + "2026-12-12 13:00:03.000 UTC [4200] LOG:  00000: client backend (PID 4306) exited with exit code 2\n"
+            + "2026-12-12 13:00:03.000 UTC [4200] LOCATION:  LogChildExit, postmaster.c:2878\n",
+        )
+        result = self.scan()
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        unknown = [line for line in result.stdout.splitlines() if ": UNKNOWN: " in line]
+        self.assertEqual([f"{log}:5: UNKNOWN: 2026-12-12 13:00:03.000 UTC [4200] LOG:  00000: client backend "
+                          "(PID 4306) exited with exit code 2"], unknown)
 
     def test_debug_lines_have_a_severity_field(self):
         # PostgreSQL labels every debug level "DEBUG"; text after that label is the message.

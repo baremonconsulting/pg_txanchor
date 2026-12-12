@@ -28,25 +28,34 @@ if [[ -f "$LAB_CONFIG" ]]; then
   grep -Fxq "standby_port=$STANDBY_PORT" "$LAB_CONFIG" || refuse "STANDBY_PORT differs from existing lab"
 elif [[ -f "$PRIMARY/PG_VERSION" || -f "$STANDBY/PG_VERSION" ]]; then
   refuse "existing clusters lack lab.conf; use a fresh LAB_ROOT"
-else
-  {
-    printf 'pg_config=%s\n' "$PG_CONFIG"
-    printf 'primary_port=%s\n' "$PRIMARY_PORT"
-    printf 'standby_port=%s\n' "$STANDBY_PORT"
-  } > "$LAB_CONFIG"
-  chmod 600 "$LAB_CONFIG"
 fi
 
 # Lab servers listen on fixed ports outside the Linux ephemeral port range: a client
 # connection can take such a port while its server is stopped. Check the ports before
-# any cluster is created, and check that the port of each server this run starts is free.
-"$PYTHON" "$REPO_ROOT/lab/loopback_ports.py" --range-only "$PRIMARY_PORT" "$STANDBY_PORT" ||
+# lab.conf or any cluster is created, and check that the port of each server this run
+# starts is free. The durability controls listen on PRIMARY_PORT + 20 and + 21 and the
+# boundary controls on PRIMARY_PORT + 30 to + 32; they check that their ports are free
+# when they start.
+[[ $PRIMARY_PORT =~ ^[1-9][0-9]*$ && $STANDBY_PORT =~ ^[1-9][0-9]*$ ]] ||
+  refuse "PRIMARY_PORT and STANDBY_PORT must be port numbers"
+"$PYTHON" "$REPO_ROOT/lab/loopback_ports.py" --range-only "$PRIMARY_PORT" "$STANDBY_PORT" \
+  $((PRIMARY_PORT + 20)) $((PRIMARY_PORT + 21)) \
+  $((PRIMARY_PORT + 30)) $((PRIMARY_PORT + 31)) $((PRIMARY_PORT + 32)) ||
   refuse "lab ports must lie outside the Linux ephemeral port range"
 stopped_ports=()
 pg_ctl -D "$PRIMARY" status >/dev/null 2>&1 || stopped_ports+=("$PRIMARY_PORT")
 pg_ctl -D "$STANDBY" status >/dev/null 2>&1 || stopped_ports+=("$STANDBY_PORT")
 if ((${#stopped_ports[@]} > 0)); then
   "$PYTHON" "$REPO_ROOT/lab/loopback_ports.py" "${stopped_ports[@]}" || refuse "a lab port is in use"
+fi
+
+if [[ ! -f "$LAB_CONFIG" ]]; then
+  {
+    printf 'pg_config=%s\n' "$PG_CONFIG"
+    printf 'primary_port=%s\n' "$PRIMARY_PORT"
+    printf 'standby_port=%s\n' "$STANDBY_PORT"
+  } > "$LAB_CONFIG"
+  chmod 600 "$LAB_CONFIG"
 fi
 
 assert_server() {

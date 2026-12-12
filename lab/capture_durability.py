@@ -7,6 +7,7 @@ from pathlib import Path
 from capture_boundaries import Programs, new_cluster
 from capture_oracle import INSERT_SQL, FLUSH_SQL, Evidence, Lab, connect, query, require, settle_catalogs, value, xid
 from capture_matrix import DURABILITY, NO_TOKEN
+from loopback_ports import check_ports
 
 
 def prepare(evidence, port, data, fsync, application):
@@ -122,9 +123,10 @@ def immediate_restart(programs, evidence, data, port, application):
 
 
 def main(application=False):
+    port = int(os.environ["PRIMARY_PORT"]) + 20
+    check_ports((port, port + 1))
     evidence = Evidence(os.environ["TXA2_RUN_DIR"])
     programs = Programs(evidence)
-    port = int(os.environ["PRIMARY_PORT"]) + 20
     root = Path(tempfile.mkdtemp(prefix="txa2-durability.", dir=os.environ["LAB_ROOT"]))
     data = new_cluster(programs, root, port, "fsync-off",
                        fsync="off", synchronous_commit="on", max_wal_senders=2)

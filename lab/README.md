@@ -10,7 +10,7 @@ export TXA_BUILD_ROOT="$(mktemp -d /var/tmp/pg_txanchor-build.XXXXXX)"
 LAB_ROOT="$TXA_BUILD_ROOT" ./lab/build_pg19.sh
 export PG_CONFIG="$TXA_BUILD_ROOT/pg/REL_19_0/bin/pg_config"
 export LAB_ROOT="$(mktemp -d /var/tmp/pg_txanchor-lab.XXXXXX)"
-export PRIMARY_PORT=55491 STANDBY_PORT=55492
+export PRIMARY_PORT=15491 STANDBY_PORT=15492
 ./lab/start_lab.sh
 ./lab/verify_exact_capture.sh
 PGHOST=127.0.0.1 PGPORT="$PRIMARY_PORT" make installcheck PG_CONFIG="$PG_CONFIG"
@@ -21,6 +21,8 @@ PGHOST=127.0.0.1 PGPORT="$PRIMARY_PORT" make installcheck PG_CONFIG="$PG_CONFIG"
 The build checks that `REL_19_0` resolves to `5c839a2a08b9b87a349be97371fac6c5a2873b10`. It installs `pg_walinspect`, enables assertions, debug symbols, OpenSSL and TAP support, and writes the resolved source and build options to `$TXA_BUILD_ROOT/pg19-build-identity.txt`. The matrix uses Python 3.11 or newer with psycopg2.
 
 The first successful start stores the `pg_config` path and port assignments in `$LAB_ROOT/lab.conf`. Use a fresh `LAB_ROOT` for TXA-2 because the fixture enables prepared transactions. The boundary and durability scripts run independently with the same environment variables once the extension is installed. The fixture reserves `PRIMARY_PORT + 20`, `+ 21`, and `+ 30` through `+ 32`. Test cleanup stops the instances and preserves their data directories, logs and synthetic receipts.
+
+Every lab port must lie outside the Linux ephemeral port range (`net.ipv4.ip_local_port_range`, 32768–60999 by default). Linux takes the local port of an outgoing connection from that range, so a client connection could hold a lab port while its server is stopped. `lab/loopback_ports.py` checks the ports before a script creates or starts a server. A port in the range, or one that another socket holds, stops the script with `BLOCKED` before it touches a cluster. A lab created with other ports needs a fresh `LAB_ROOT`.
 
 ## Evidence
 

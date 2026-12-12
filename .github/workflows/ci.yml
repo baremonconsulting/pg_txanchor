@@ -84,6 +84,11 @@ jobs:
           printf 'pg_config=%s\n' "$PG_PREFIX/bin/pg_config"
           git -C "$PG_SRC" rev-parse HEAD
 
+      - name: Check that the server log scan reports deliberate crashes
+        run: |
+          CANARY_ROOT="$RUNNER_TEMP/log-scan-canary" PG_CONFIG="$PG_PREFIX/bin/pg_config" \
+            ./lab/verify_log_scan.sh
+
       - name: Start physical replication lab
         id: lab
         run: |

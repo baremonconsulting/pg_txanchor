@@ -41,6 +41,12 @@ python3 lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json 
     --pg-ref REL_19_0 "$LAB_ROOT" "$TXA3_ROOT"
 ```
 
+Before the lab starts, CI runs `lab/verify_log_scan.sh`. It starts a throwaway server outside the lab and TXA-3 roots, on port 15541 by default (`CANARY_PORT`), and crashes two client backends on purpose: one with `SIGSEGV` and one with `SIGQUIT`, after which a backend exits with code 2. The step fails unless the scan reports exactly these two crashes. So every tested ref shows that PostgreSQL still logs a crash in the words the scan looks for. The script refuses a `CANARY_ROOT` that is not empty and a port that is in use, invalid or in the ephemeral range.
+
+```bash
+PG_CONFIG=/path/to/pg_config CANARY_ROOT=/tmp/log-scan-canary ./lab/verify_log_scan.sh
+```
+
 ## Exact capture protocol
 
 On an operator-provisioned direct connection, preload the probe with a standalone

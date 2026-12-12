@@ -27,6 +27,32 @@ PANIC = (
     "2026-12-11 17:00:00.000 UTC [4244] PANIC:  could not write to file "
     '"pg_wal/xlogtemp.4244": No space left on device\n'
 )
+SIGSEGV = (
+    "2026-12-11 17:00:01.000 UTC [4200] LOG:  client backend (PID 4245) was terminated by signal 11: "
+    "Segmentation fault\n"
+    "2026-12-11 17:00:01.000 UTC [4200] DETAIL:  Failed process was running: SELECT 1\n"
+    "2026-12-11 17:00:01.000 UTC [4200] LOG:  terminating any other active server processes\n"
+)
+# A deliberate immediate shutdown and restart (the T06 durability control), as PostgreSQL
+# 19.0 logs it, followed by a connection that pg_terminate_backend() ended on purpose.
+DELIBERATE_STOPS = (
+    "2026-12-11 20:02:44.985 UTC [2117199] LOG:  received immediate shutdown request\n"
+    "2026-12-11 20:02:44.994 UTC [2117199] LOG:  database system is shut down\n"
+    "2026-12-11 20:02:45.134 UTC [2117223] LOG:  database system was interrupted; last known up at "
+    "2026-12-11 20:02:44 UTC\n"
+    "2026-12-11 20:02:45.166 UTC [2117223] LOG:  database system was not properly shut down; "
+    "automatic recovery in progress\n"
+    "2026-12-11 20:02:45.248 UTC [2117218] LOG:  database system is ready to accept connections\n"
+    "2026-12-11 20:02:45.300 UTC [2117240] FATAL:  terminating connection due to administrator command\n"
+    "2026-12-11 20:02:45.329 UTC [2117218] LOG:  received fast shutdown request\n"
+    '2026-12-11 20:02:45.332 UTC [2117218] LOG:  background worker "logical replication launcher" '
+    "(PID 2117225) exited with exit code 1\n"
+    "2026-12-11 20:02:45.350 UTC [2117218] LOG:  database system is shut down\n"
+)
+
+
+def sigabrt(pid):
+    return f"2026-12-11 17:00:01.000 UTC [4200] LOG:  client backend (PID {pid}) was terminated by signal 6: Aborted\n"
 
 
 class ScanServerLogsTests(unittest.TestCase):
@@ -118,10 +144,146 @@ class ScanServerLogsTests(unittest.TestCase):
             "primary.log",
             CLEAN
             + "2026-12-11 17:00:00.000 UTC [7] STATEMENT:  SELECT 'TRAP: failed Assert(\"x\")'\n"
-            + "2026-12-11 17:00:00.000 UTC [7] LOG:  a message that mentions PANIC: once\n",
+            + "2026-12-11 17:00:00.000 UTC [7] LOG:  a message that mentions PANIC: once\n"
+            + "2026-12-11 17:00:00.000 UTC [7] LOG:  statement: SELECT 'client backend (PID 1) was "
+            + "terminated by signal 11: Segmentation fault'\n"
+            + "2026-12-11 17:00:00.000 UTC [7] STATEMENT:  SELECT 'client backend (PID 1) was terminated "
+            + "by signal 11'\n",
         )
         result = self.scan()
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
+    def test_panic_counts_only_in_the_severity_field(self):
+        self.write(
+            "primary.log",
+            CLEAN
+            + "2026-12-11 17:00:00.000 UTC [7] LOG:  a message that mentions PANIC:  with two spaces\n"
+            + "2026-12-11 17:00:00.000 UTC [7] ERROR:  syntax error at or near \"PANIC\"\n"
+            + "2026-12-11 17:00:00.000 UTC [7] STATEMENT:  SELECT 'x' AS \" PANIC:  \"\n",
+        )
+        result = self.scan()
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertIn("0 known, 0 unknown", result.stdout)
+
+    def test_termination_by_signal_fails_with_its_location(self):
+        log = self.write("evidence/primary.log", CLEAN + SIGSEGV)
+        result = self.scan()
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn(f"{log}:3: UNKNOWN: 2026-12-11 17:00:01.000 UTC [4200] LOG:  client backend (PID 4245) "
+                      "was terminated by signal 11: Segmentation fault", result.stdout)
+        self.assertIn("0 known, 1 unknown", result.stdout)
+
+    def test_sigabrt_after_a_trap_of_the_same_process_belongs_to_that_trap(self):
+        log = self.write("matrix/s1/writer.log", CLEAN + OTHER_TRAP + sigabrt(4243))
+        result = self.scan()
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn(f"{log}:3: UNKNOWN: TRAP: failed Assert", result.stdout)
+        self.assertIn(f"{log}:4: SIGABRT after the TRAP at line 3: ", result.stdout)
+        self.assertIn("0 known, 1 unknown", result.stdout)
+        self.assertIn("1 SIGABRT termination(s) attributed to their TRAP", result.stdout)
+
+    def test_known_trap_and_its_sigabrt_pass_on_rel_19_0(self):
+        log = self.write("matrix/s41033/identical-writer.log", CLEAN + KNOWN_TRAP + sigabrt(4242))
+        result = self.scan(pg_ref="REL_19_0")
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertIn(f"{log}:4: SIGABRT after the TRAP at line 3: ", result.stdout)
+        self.assertIn("1 known, 0 unknown", result.stdout)
+
+    def test_sigabrt_of_another_process_is_a_finding(self):
+        self.write("matrix/s41033/identical-writer.log", CLEAN + KNOWN_TRAP + sigabrt(4250))
+        result = self.scan(pg_ref="REL_19_0")
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn("1 known, 1 unknown", result.stdout)
+        self.assertIn("0 SIGABRT termination(s) attributed", result.stdout)
+
+    def test_a_trap_explains_only_one_sigabrt(self):
+        self.write("writer.log", OTHER_TRAP + sigabrt(4243) + sigabrt(4243))
+        result = self.scan()
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn("0 known, 2 unknown", result.stdout)
+
+    def test_deliberate_stops_and_restarts_are_not_findings_but_a_later_crash_is(self):
+        log = self.write("txa2-durability/after-immediate-stop.log", CLEAN + DELIBERATE_STOPS + SIGSEGV)
+        result = self.scan()
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        unknown = [line for line in result.stdout.splitlines() if ": UNKNOWN: " in line]
+        self.assertEqual([f"{log}:12: UNKNOWN: 2026-12-11 17:00:01.000 UTC [4200] LOG:  client backend "
+                          "(PID 4245) was terminated by signal 11: Segmentation fault"], unknown)
+
+    def test_a_trap_does_not_explain_a_sigabrt_after_the_server_restarted(self):
+        # After a restart a new process can reuse the PID of a process whose TRAP had no SIGABRT line.
+        second_trap = KNOWN_TRAP.replace("PID: 4242", "PID: 4243")
+        boundaries = {
+            "reinitialized": "2026-12-11 17:00:01.100 UTC [4200] LOG:  all server processes terminated; "
+                             "reinitializing\n",
+            "shut down and started": "2026-12-11 17:00:01.100 UTC [4200] LOG:  database system is shut down\n"
+                                     "2026-12-11 17:00:01.200 UTC [4300] LOG:  starting PostgreSQL 19.0 on "
+                                     "x86_64-pc-linux-gnu, compiled by gcc, 64-bit\n",
+            "started after the postmaster died": "2026-12-11 17:00:01.200 UTC [4300] LOG:  starting PostgreSQL "
+                                                 "19.0 on x86_64-pc-linux-gnu, compiled by gcc, 64-bit\n",
+        }
+        for name, boundary in boundaries.items():
+            with self.subTest(name):
+                log = self.write(f"{name}/identical-writer.log",
+                                 CLEAN + KNOWN_TRAP + second_trap + sigabrt(4242) + boundary
+                                 + "free(): invalid pointer\n" + sigabrt(4243))
+                number = 7 + boundary.count("\n")
+                result = self.scan(log.parent, pg_ref="REL_19_0")
+                self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+                self.assertIn(f"{log}:{number}: UNKNOWN: 2026-12-11 17:00:01.000 UTC [4200] LOG:  client backend "
+                              "(PID 4243) was terminated by signal 6: Aborted", result.stdout)
+                self.assertIn("2 known, 1 unknown", result.stdout)
+                self.assertIn("1 SIGABRT termination(s) attributed", result.stdout)
+
+    def test_terminations_are_found_with_verbose_error_fields(self):
+        # log_error_verbosity = verbose puts the SQLSTATE between the severity and the message.
+        log = self.write(
+            "primary.log",
+            CLEAN
+            + OTHER_TRAP
+            + "2026-12-11 17:00:01.000 UTC [4200] LOG:  00000: client backend (PID 4243) was terminated by "
+              "signal 6: Aborted\n"
+            + "2026-12-11 17:00:01.000 UTC [4200] LOCATION:  LogChildExit, postmaster.c:2900\n"
+            + "2026-12-11 17:00:02.000 UTC [4200] LOG:  00000: client backend (PID 4245) was terminated by "
+              "signal 11: Segmentation fault\n"
+            + "2026-12-11 17:00:03.000 UTC [4246] LOG:  00000: statement: SELECT 'client backend (PID 1) was "
+              "terminated by signal 11'\n",
+        )
+        result = self.scan()
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn(f"{log}:4: SIGABRT after the TRAP at line 3: ", result.stdout)
+        self.assertIn(f"{log}:6: UNKNOWN: 2026-12-11 17:00:02.000 UTC [4200] LOG:  00000: client backend "
+                      "(PID 4245) was terminated by signal 11: Segmentation fault", result.stdout)
+        self.assertIn("0 known, 2 unknown", result.stdout)
+        self.assertIn("1 SIGABRT termination(s) attributed", result.stdout)
+
+    def test_a_background_worker_with_a_colon_in_its_type_is_found(self):
+        log = self.write(
+            "primary.log",
+            CLEAN
+            + '2026-12-11 17:00:01.000 UTC [4200] LOG:  background worker "acme: sync" (PID 4247) was '
+              "terminated by signal 11: Segmentation fault\n"
+            + "2026-12-11 17:00:03.000 UTC [4246] LOG:  statement: SELECT 'background worker \"a: b\" (PID 1) "
+              "was terminated by signal 11'\n",
+        )
+        result = self.scan()
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn(f'{log}:3: UNKNOWN: 2026-12-11 17:00:01.000 UTC [4200] LOG:  background worker "acme: sync" '
+                      "(PID 4247) was terminated by signal 11: Segmentation fault", result.stdout)
+        self.assertIn("0 known, 1 unknown", result.stdout)
+
+    def test_debug_lines_have_a_severity_field(self):
+        # PostgreSQL labels every debug level "DEBUG"; text after that label is the message.
+        self.write(
+            "primary.log",
+            CLEAN
+            + "2026-12-11 17:00:00.000 UTC [7] DEBUG:  a debug message that mentions PANIC:  with two spaces\n"
+            + "2026-12-11 17:00:00.000 UTC [7] DEBUG:  a debug message that quotes LOG:  client backend "
+              "(PID 1) was terminated by signal 11: Segmentation fault\n",
+        )
+        result = self.scan()
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertIn("0 known, 0 unknown", result.stdout)
 
     def test_only_log_files_are_scanned(self):
         self.write("primary.log", CLEAN)
@@ -214,6 +376,22 @@ class ScanServerLogsTests(unittest.TestCase):
         text = summary.read_text(encoding="utf-8")
         self.assertIn("1 known, 1 unknown", text)
         self.assertIn("pg19.0-end-of-recovery-snapshot-assert", text)
+
+    def test_github_annotation_properties_and_messages_are_escaped(self):
+        trap = 'TRAP: failed Assert("n % 2 == 0"), File: "a.c", Line: 7, PID: 9\n'
+        log = self.write("run:1,a%b.log", trap + sigabrt(9))
+        summary = self.root / "summary.md"
+        env = dict(self.env, GITHUB_ACTIONS="true", GITHUB_STEP_SUMMARY=str(summary))
+        result = self.scan(env=env)
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        escaped = str(log).replace("%", "%25").replace(":", "%3A").replace(",", "%2C")
+        self.assertIn(
+            f"::error file={escaped},line=1,title=PostgreSQL server log failure::"
+            'TRAP: failed Assert("n %25 2 == 0"), File: "a.c", Line: 7, PID: 9\n',
+            result.stdout + "\n",
+        )
+        self.assertEqual(1, result.stdout.count("::error "))
+        self.assertIn(f"SIGABRT at `{log}:2` attributed to this TRAP", summary.read_text(encoding="utf-8"))
 
 
 class KnownServerLogIssuesTests(unittest.TestCase):

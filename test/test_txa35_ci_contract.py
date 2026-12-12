@@ -85,6 +85,63 @@ class ServerLogScanWorkflowTests(unittest.TestCase):
         self.assertIn("artifact_suffix", self.ci)
 
 
+class BuildStepSourceCommitTests(unittest.TestCase):
+    """The build step checks the pinned commit or names the commit of an early-warning build."""
+
+    def branch(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        step = ci.split("      - name: Build PostgreSQL 19\n", 1)[1].split("\n      - name: ", 1)[0]
+        lines = [line[10:] for line in step.split("        run: |\n", 1)[1].splitlines()]
+        start = next(i for i, line in enumerate(lines) if line.startswith("pg_head="))
+        return "\n".join(lines[start:lines.index("fi", start) + 1]) + "\n"
+
+    def run_branch(self, pg_source_commit):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            source = tmp / "postgresql-19"
+            source.mkdir()
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", "-C", str(source), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                     "-c", "commit.gpgsign=false", *args],
+                    check=True, capture_output=True, text=True,
+                ).stdout.strip()
+
+            git("init", "-q")
+            (source / "README").write_text("fixture\n", encoding="utf-8")
+            git("add", "README")
+            git("commit", "-q", "-m", "fixture")
+            head = git("rev-parse", "HEAD")
+            github_env, summary = tmp / "github-env", tmp / "summary.md"
+            github_env.touch()
+            summary.touch()
+            env = dict(os.environ, PG_SRC=str(source), PG_TAG="REL_19_STABLE", GITHUB_ENV=str(github_env),
+                       GITHUB_STEP_SUMMARY=str(summary),
+                       PG_SOURCE_COMMIT=head if pg_source_commit == "HEAD" else pg_source_commit)
+            # A run step without an explicit shell runs as "bash -e".
+            result = subprocess.run(["bash", "-e", "-c", self.branch()], env=env, capture_output=True,
+                                    text=True, check=False)
+            return result, head, github_env.read_text(encoding="utf-8"), summary.read_text(encoding="utf-8")
+
+    def test_pinned_build_fails_on_another_commit(self):
+        result, _, github_env, _ = self.run_branch("0" * 40)
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual("", github_env)
+
+    def test_pinned_build_at_its_commit_names_no_early_warning_commit(self):
+        result, _, github_env, summary = self.run_branch("HEAD")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual("", github_env)
+        self.assertEqual("", summary)
+
+    def test_early_warning_build_names_its_commit_for_the_txa3_matrix(self):
+        result, head, github_env, summary = self.run_branch("")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(f"TXA3_PG_COMMIT={head}\n", github_env)
+        self.assertIn(f"PostgreSQL REL_19_STABLE at {head}: early warning, not release evidence", summary)
+
+
 class LineagePinTests(unittest.TestCase):
     def start(self, override):
         with tempfile.TemporaryDirectory() as directory:

@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
-"""Scan PostgreSQL server logs for failed assertions (TRAP) and PANIC messages.
+"""Scan PostgreSQL server logs for failed assertions, PANIC messages and crashed processes.
 
 Every regular *.log file below each ROOT is read line by line; symbolic links are not
-followed. A line that starts with "TRAP: " or whose severity is PANIC is a finding. A
-finding that matches the "pattern" regular expression of an entry in the known-issues
-file, while the PostgreSQL ref is listed in that entry's "pg_refs", is reported as known.
-Every other finding fails the scan.
+followed. A line is a finding when it starts with "TRAP: " (a failed assertion), when its
+severity field is PANIC, or when it is the LOG message in which the postmaster reports
+that a server process "was terminated by signal" (a crash, for example SIGSEGV, after
+which PostgreSQL restarts and a test can still pass). A failed assertion aborts its
+process, so a termination by signal 6 (SIGABRT) that follows a TRAP of the same process
+in the same file belongs to that TRAP and is not a finding of its own. Once the server
+reinitializes, shuts down or starts again, a TRAP explains no later termination, because
+a new process can reuse the PID. A finding that
+matches the "pattern" regular expression of an entry in the known-issues file, while
+the PostgreSQL ref is listed in that entry's "pg_refs", is reported as known. Every
+other finding fails the scan.
 
 Exit status: 0 when no unknown finding exists, 1 when at least one exists, and 2 for a
 missing root, an unreadable directory or log file, an invalid known-issues file, or when
@@ -21,7 +28,24 @@ from pathlib import Path
 
 
 TRAP = re.compile(r"^TRAP: ")
-PANIC = re.compile(r"(?:^|\s)PANIC:  ")
+TRAP_PID = re.compile(r", PID: ([0-9]+)$")
+# PostgreSQL writes "<log_line_prefix><severity>:  <message>". The first such field on a
+# line is its severity; DETAIL, STATEMENT and the other detail fields start lines of their own.
+# Every debug level is labelled "DEBUG".
+SEVERITY = re.compile(r"(?:^|\s)(DEBUG[1-5]?|LOG|INFO|NOTICE|WARNING|ERROR|FATAL|PANIC"
+                      r"|DETAIL|HINT|QUERY|CONTEXT|LOCATION|STATEMENT):  ")
+# With log_error_verbosity = verbose the SQLSTATE comes before the message.
+SQLSTATE = re.compile(r"[0-9A-Z]{5}: ")
+# The process is named as in "client backend" or 'background worker "type"', where the
+# type may contain any character. Any other colon before "(PID" means a message such as
+# "statement: ..." that only quotes this text.
+TERMINATED = re.compile(r'(?P<process>background worker ".*"|[^:"]+) \(PID (?P<pid>[0-9]+)\) '
+                        r"was terminated by signal (?P<signal>[0-9]+)\b")
+# After these messages no process of the earlier server is left, so a later process with
+# the same PID is a different process.
+RESTARTED = re.compile(r"all server processes terminated; reinitializing$|database system is shut down$"
+                       r"|starting PostgreSQL ")
+SIGABRT = 6
 
 
 def log_files(root):
@@ -37,11 +61,41 @@ def log_files(root):
 
 
 def findings(path):
+    """Return (line number, line, attributed SIGABRT lines) for each finding in a log."""
+    found = []
+    traps = {}  # PID -> SIGABRT list of the last TRAP of that process that has none yet
     with open(path, encoding="utf-8", errors="replace") as log:
         for number, line in enumerate(log, 1):
             line = line.rstrip("\r\n")
-            if TRAP.match(line) or PANIC.search(line):
-                yield number, line
+            if TRAP.match(line):
+                attributed = []
+                found.append((number, line, attributed))
+                pid = TRAP_PID.search(line)
+                if pid:
+                    traps[pid.group(1)] = attributed
+                continue
+            severity = SEVERITY.search(line)
+            if severity is None:
+                continue
+            if severity.group(1) == "PANIC":
+                found.append((number, line, []))
+            elif severity.group(1) == "LOG":
+                start = severity.end()
+                code = SQLSTATE.match(line, start)
+                if code:
+                    start = code.end()
+                if RESTARTED.match(line, start):
+                    traps.clear()
+                    continue
+                crash = TERMINATED.match(line, start)
+                if crash is None:
+                    continue
+                trap = traps.pop(crash["pid"], None) if int(crash["signal"]) == SIGABRT else None
+                if trap is None:
+                    found.append((number, line, []))
+                else:
+                    trap.append((number, line))
+    return found
 
 
 def load_known_issues(path, pg_ref):
@@ -99,9 +153,9 @@ def main(argv=None):
         for root in args.roots:
             for path in log_files(root):
                 scanned += 1
-                for number, line in findings(path):
+                for number, line, attributed in findings(path):
                     issue = next((issue for issue in known_issues if issue["regex"].search(line)), None)
-                    (known if issue else unknown).append((path, number, line, issue))
+                    (known if issue else unknown).append((path, number, line, issue, attributed))
     except OSError as error:
         print(f"scan_server_logs: cannot read {error.filename or ''}: {error.strerror or error}", file=sys.stderr)
         return 2
@@ -111,32 +165,42 @@ def main(argv=None):
         return 2
 
     github = os.environ.get("GITHUB_ACTIONS") == "true"
-    for path, number, line, issue in known:
+    for path, number, line, issue, attributed in known:
         print(f"{path}:{number}: KNOWN {issue['id']}: {line} (fixed upstream: {issue['upstream_fix']})")
         if github:
             title = escape_property(f"Known PostgreSQL issue {issue['id']}")
             message = escape_data(f"{line} {issue['summary']} Fixed upstream: {issue['upstream_fix']}")
             print(f"::warning file={escape_property(str(path))},line={number},title={title}::{message}")
-    for path, number, line, _ in unknown:
+        for abort_number, abort_line in attributed:
+            print(f"{path}:{abort_number}: SIGABRT after the TRAP at line {number}: {abort_line}")
+    for path, number, line, _, attributed in unknown:
         print(f"{path}:{number}: UNKNOWN: {line}")
         if github:
             title = escape_property("PostgreSQL server log failure")
             print(f"::error file={escape_property(str(path))},line={number},title={title}::{escape_data(line)}")
+        for abort_number, abort_line in attributed:
+            print(f"{path}:{abort_number}: SIGABRT after the TRAP at line {number}: {abort_line}")
 
     ref = args.pg_ref or "unspecified"
+    aborts = sum(len(finding[4]) for finding in known + unknown)
     summary = (
         f"{args.label}: scanned {scanned} log file(s) from PostgreSQL {ref}; "
-        f"{len(known)} known, {len(unknown)} unknown TRAP or PANIC line(s)"
+        f"{len(known)} known, {len(unknown)} unknown TRAP, PANIC or signal termination line(s); "
+        f"{aborts} SIGABRT termination(s) attributed to their TRAP"
     )
     print(summary)
     step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if step_summary:
         with open(step_summary, "a", encoding="utf-8") as report:
             report.write(f"### Server log scan: {args.label}\n\n{summary}\n\n")
-            for path, number, line, issue in known:
+            for path, number, line, issue, attributed in known:
                 report.write(f"- known `{issue['id']}` at `{path}:{number}`, fixed upstream: {issue['upstream_fix']}\n")
-            for path, number, line, _ in unknown:
+                for abort_number, _ in attributed:
+                    report.write(f"  - SIGABRT at `{path}:{abort_number}` attributed to this TRAP\n")
+            for path, number, line, _, attributed in unknown:
                 report.write(f"- **unknown** at `{path}:{number}`: `{line}`\n")
+                for abort_number, _ in attributed:
+                    report.write(f"  - SIGABRT at `{path}:{abort_number}` attributed to this TRAP\n")
             report.write("\n")
     return 1 if unknown else 0
 

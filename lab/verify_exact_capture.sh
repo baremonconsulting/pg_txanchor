@@ -4,7 +4,7 @@ set -euo pipefail
 LAB_DIR=$(cd "$(dirname "$0")" && pwd)
 export LAB_ROOT=${LAB_ROOT:-"$HOME/.local/pg_txanchor/lab"}
 export PG_CONFIG=${PG_CONFIG:-"$HOME/.local/pg_txanchor/pg/REL_19_0/bin/pg_config"}
-export PRIMARY_PORT=${PRIMARY_PORT:-55491}
+export PRIMARY_PORT=${PRIMARY_PORT:-15491}
 export PYTHON=${PYTHON:-/usr/bin/python3}
 PG_CONFIG=$(realpath -e "$PG_CONFIG")
 mkdir -p "$LAB_ROOT/evidence"

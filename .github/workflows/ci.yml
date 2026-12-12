@@ -35,8 +35,8 @@ jobs:
     env:
       PG_TAG: ${{ matrix.pg_ref }}
       PG_SOURCE_COMMIT: ${{ matrix.pg_commit }}
-      PRIMARY_PORT: "55491"
-      STANDBY_PORT: "55492"
+      PRIMARY_PORT: "15491"
+      STANDBY_PORT: "15492"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 

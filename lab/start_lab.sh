@@ -4,8 +4,9 @@ set -euo pipefail
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 LAB_ROOT=${LAB_ROOT:-"$HOME/.local/pg_txanchor/lab"}
 PG_CONFIG=${PG_CONFIG:-"$HOME/.local/pg_txanchor/pg/REL_19_0/bin/pg_config"}
-PRIMARY_PORT=${PRIMARY_PORT:-55491}
-STANDBY_PORT=${STANDBY_PORT:-55492}
+PRIMARY_PORT=${PRIMARY_PORT:-15491}
+STANDBY_PORT=${STANDBY_PORT:-15492}
+PYTHON=${PYTHON:-/usr/bin/python3}
 PG_CONFIG=$(realpath -e "$PG_CONFIG")
 PRIMARY="$LAB_ROOT/primary"
 STANDBY="$LAB_ROOT/standby"
@@ -34,6 +35,18 @@ else
     printf 'standby_port=%s\n' "$STANDBY_PORT"
   } > "$LAB_CONFIG"
   chmod 600 "$LAB_CONFIG"
+fi
+
+# Lab servers listen on fixed ports outside the Linux ephemeral port range: a client
+# connection can take such a port while its server is stopped. Check the ports before
+# any cluster is created, and check that the port of each server this run starts is free.
+"$PYTHON" "$REPO_ROOT/lab/loopback_ports.py" --range-only "$PRIMARY_PORT" "$STANDBY_PORT" ||
+  refuse "lab ports must lie outside the Linux ephemeral port range"
+stopped_ports=()
+pg_ctl -D "$PRIMARY" status >/dev/null 2>&1 || stopped_ports+=("$PRIMARY_PORT")
+pg_ctl -D "$STANDBY" status >/dev/null 2>&1 || stopped_ports+=("$STANDBY_PORT")
+if ((${#stopped_ports[@]} > 0)); then
+  "$PYTHON" "$REPO_ROOT/lab/loopback_ports.py" "${stopped_ports[@]}" || refuse "a lab port is in use"
 fi
 
 assert_server() {

@@ -17,6 +17,7 @@ import psycopg2
 from capture_oracle import (
     INSERT_SQL, LOW_XID, Evidence, Lab, connect, lsn, lsn_text, need_oracle, query, require, settle_catalogs, value, xid,
 )
+from loopback_ports import check_ports
 
 
 class Programs:
@@ -257,9 +258,11 @@ def prove_recovery(programs, lab, root, base, archive, port, case, attempt, comm
 
 
 def main(application=False):
+    port = int(os.environ["PRIMARY_PORT"]) + 30
+    # The writer listens on port; the T12a and T12b recoveries on port + 1 and port + 2.
+    check_ports((port, port + 1, port + 2))
     evidence = Evidence(os.environ["TXA2_RUN_DIR"])
     programs = Programs(evidence)
-    port = int(os.environ["PRIMARY_PORT"]) + 30
     root = Path(tempfile.mkdtemp(prefix="txa2-boundary.", dir=os.environ["LAB_ROOT"]))
     data = new_cluster(programs, root, port, "writer", fsync="on",
                        synchronous_commit="on", max_wal_senders=3)

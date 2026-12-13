@@ -48,6 +48,9 @@ jobs:
           echo "LAB_ROOT=$RUNNER_TEMP/pg-txanchor-lab" >> "$GITHUB_ENV"
           echo "TXA3_ROOT=$RUNNER_TEMP/txa3-lineage" >> "$GITHUB_ENV"
           echo "TXA3_INPUT=$RUNNER_TEMP/txa3-lineage-input" >> "$GITHUB_ENV"
+          echo "UNQUALIFIED_SRC=$RUNNER_TEMP/postgresql-19-1" >> "$GITHUB_ENV"
+          echo "UNQUALIFIED_BUILD=$RUNNER_TEMP/postgresql-19-1-build" >> "$GITHUB_ENV"
+          echo "UNQUALIFIED_PREFIX=$RUNNER_TEMP/postgresql-19-1-prefix" >> "$GITHUB_ENV"
 
       - name: Install PostgreSQL build dependencies
         run: |
@@ -136,6 +139,34 @@ jobs:
           name: pg-txanchor-lab-evidence${{ matrix.artifact_suffix }}
           path: ${{ env.LAB_ROOT }}/evidence
           if-no-files-found: error
+
+      - name: Build PostgreSQL 19 that reports release 19.1
+        if: ${{ !matrix.early_warning }}
+        run: |
+          # The pinned source, stamped as the next minor release: a server of a release
+          # that the extension build is not qualified for.
+          cp -a "$PG_SRC" "$UNQUALIFIED_SRC"
+          sed -i -e "s/^PACKAGE_VERSION='19\.0'\$/PACKAGE_VERSION='19.1'/" \
+            -e "s/^PACKAGE_STRING='PostgreSQL 19\.0'\$/PACKAGE_STRING='PostgreSQL 19.1'/" \
+            "$UNQUALIFIED_SRC/configure"
+          test "$(grep -cx -e "PACKAGE_VERSION='19.1'" -e "PACKAGE_STRING='PostgreSQL 19.1'" "$UNQUALIFIED_SRC/configure")" = 2
+          mkdir -p "$UNQUALIFIED_BUILD"
+          cd "$UNQUALIFIED_BUILD"
+          "$UNQUALIFIED_SRC/configure" \
+            --prefix="$UNQUALIFIED_PREFIX" \
+            --enable-debug \
+            --enable-cassert \
+            --with-openssl
+          make -j"$(nproc)"
+          make install
+          "$UNQUALIFIED_PREFIX/bin/postgres" --version
+
+      - name: Check that PostgreSQL 19.1 starts with pg_txanchor preloaded and refuses capture
+        if: ${{ !matrix.early_warning }}
+        run: |
+          UNQUALIFIED_ROOT="$RUNNER_TEMP/unqualified-server" PG_CONFIG="$UNQUALIFIED_PREFIX/bin/pg_config" \
+            QUALIFIED_PG_CONFIG="$PG_PREFIX/bin/pg_config" UNQUALIFIED_GDB_PREFIX="sudo -n timeout -k 5s 60s" \
+            ./lab/verify_unqualified_server.sh
 
       - name: Run TXA-3 lineage matrix
         id: lineage

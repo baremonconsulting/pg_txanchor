@@ -126,6 +126,9 @@ typedef struct TxaResult
     char ancestry[TXA_ANCESTRY_HEX_LEN + 1];
 } TxaResult;
 
+/* False on a release this build is not qualified for: see _PG_init(). */
+static bool server_qualified;
+
 /* A result lives only until the next standalone API call on this backend. */
 static bool lifecycle_ready;
 static TxaCapture capture;
@@ -1196,6 +1199,26 @@ txa_subxact_callback(SubXactEvent event, SubTransactionId my_subid,
 void
 _PG_init(void)
 {
+    const char *server_version;
+
+    /*
+     * On another release, load without hooks or callbacks, so that the server starts and
+     * every arm call refuses.
+     */
+    if (!txa_dml_server_qualified(&server_version))
+    {
+        ereport(WARNING,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("TXAnchor capture is disabled on this PostgreSQL release"),
+                 errdetail("This TXAnchor build is qualified for PostgreSQL %s, server_version_num %s; "
+                           "the server reports server_version_num %s.",
+                           PG_VERSION, CppAsString2(PG_VERSION_NUM),
+                           server_version ? server_version : "(none)"),
+                 errhint("Arm calls return UNSUPPORTED:SERVER_VERSION_UNQUALIFIED until a build "
+                         "qualified for this release is installed.")));
+        return;
+    }
+    server_qualified = true;
     txa_dml_init();
 
     /* A backend that loaded us mid-transaction must finish that transaction. */
@@ -1240,6 +1263,8 @@ txa_arm(FunctionCallInfo fcinfo, bool application_dml, bool token_v2)
 {
     char *id = txa_request_id(PG_GETARG_DATUM(0));
 
+    if (!server_qualified)
+        PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:SERVER_VERSION_UNQUALIFIED"));
     if (!lifecycle_ready)
         PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:LATE_LOAD"));
     if (!capture.explicit_begin || !IsTransactionBlock() ||

@@ -38,18 +38,29 @@ static ParseParamRefHook core_fixed_paramref;
 static ParseParamRefHook core_variable_paramref;
 static CoerceParamHook core_variable_coerce;
 
+/*
+ * Whether the server reports the server_version_num of the release this build is for.
+ * Capture relies on internals of that release: VarParamState and the node shapes that the
+ * D5 checks read, the memory contexts of a message and of a saved plan, where a
+ * transaction takes its start time and when a function call reaches object_access_hook.
+ * The read functions rely on the order in which recovery publishes replay positions. Each
+ * of them is reviewed again for a new minor release. On another release _PG_init()
+ * installs no hook and arm(), validate() and history() refuse.
+ */
+bool
+txa_dml_server_qualified(const char **server_version)
+{
+    *server_version = GetConfigOption("server_version_num", true, false);
+    return *server_version != NULL && strcmp(*server_version, CppAsString2(PG_VERSION_NUM)) == 0;
+}
+
+/* Call only after txa_dml_server_qualified() returned true. */
 void
 txa_dml_init(void)
 {
-    const char *version = GetConfigOption("server_version_num", true, false);
     ParseState *pstate;
     Oid *types = NULL;
     int count = 0;
-
-    if (version == NULL || strcmp(version, CppAsString2(PG_VERSION_NUM)) != 0)
-        ereport(ERROR,
-                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                 errmsg("TXAnchor requires PostgreSQL 19.0 for parameter proof")));
 
     /* The setup functions expose the identities of the core static callbacks. */
     pstate = make_parsestate(NULL);

@@ -1,6 +1,6 @@
 # TXAnchor architecture
 
-Use a small C extension built with PGXS and a Python reference client. Keep the lab, TAP or integration tests and the bounded model alongside the source. Record the PostgreSQL 19 release tag, source revision, build options and configuration in the test notes. Verify internal interfaces against that build. [PostgreSQL 19 PGXS](https://www.postgresql.org/docs/19/extend-pgxs.html)
+Use a small C extension built with PGXS and a Python reference client. Keep the lab, TAP or integration tests and the bounded model alongside the source. Record the PostgreSQL 19 release tag, source revision, build options and configuration in the test notes. Verify internal interfaces against that build. Capture and protected reads run only on a server that reports the `server_version_num` of that build. On another minor release of PostgreSQL 19 the library loads without hooks, `arm` returns `UNSUPPORTED:SERVER_VERSION_UNQUALIFIED`, `validate` returns `UNSUPPORTED` and `history` returns `HISTORY_UNKNOWN`. A server that preloads the library can therefore still start after a minor update, and it refuses capture and protected reads until a build for its release is installed. [PostgreSQL 19 PGXS](https://www.postgresql.org/docs/19/extend-pgxs.html)
 
 ## Commit capture
 

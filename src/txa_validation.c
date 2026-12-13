@@ -13,6 +13,7 @@
 #include "utils/pg_lsn.h"
 #include "utils/timestamp.h"
 
+#include "txa_dml.h"
 #include "txa_history.h"
 
 #define TXA_TOKEN_V2_MAX 232
@@ -241,23 +242,39 @@ result_row(FunctionCallInfo fcinfo, Datum *values, bool *nulls, int columns)
     return HeapTupleGetDatum(heap_form_tuple(BlessTupleDesc(desc), values, nulls));
 }
 
+/*
+ * The replay and history reads rely on recovery behaviour that was verified only on the
+ * release this build is for, so on another release validate() and history() refuse, as
+ * arm() does.
+ */
+static bool
+release_qualified(void)
+{
+    const char *server_version;
+
+    return txa_dml_server_qualified(&server_version);
+}
+
 Datum
 pg_txanchor_validate(PG_FUNCTION_ARGS)
 {
     Datum values[12] = {0};
     bool nulls[12] = {false};
+    bool qualified = release_qualified();
     uint64 system = GetSystemIdentifier();
     bool recovery = RecoveryInProgress();
     TxaReplay replay = {0};
     TxaHistory history = {0};
-    bool known_history = recovery && read_recovery_history(&replay, &history);
+    bool known_history = qualified && recovery && read_recovery_history(&replay, &history);
     TxaAnchor anchor;
     char token[TXA_TOKEN_V2_MAX + 1];
     const char *outcome = PG_ARGISNULL(0) ? NULL :
         parse_token(PG_GETARG_DATUM(0), token, &anchor);
 
     recovery = recovery && RecoveryInProgress();
-    if (!outcome)
+    if (!qualified)
+        outcome = "UNSUPPORTED";
+    else if (!outcome)
     {
         if (!PG_ARGISNULL(0) && (anchor.system != system || anchor.database != MyDatabaseId))
             outcome = "CLUSTER_MISMATCH";
@@ -277,7 +294,7 @@ pg_txanchor_validate(PG_FUNCTION_ARGS)
     values[3] = Int32GetDatum(MyProcPid);
     values[4] = TimestampTzGetDatum(MyStartTimestamp);
     values[5] = BoolGetDatum(recovery);
-    if (recovery)
+    if (recovery && qualified)
     {
         values[6] = LSNGetDatum(replay.completed);
         values[7] = Int64GetDatum(replay.completed_tli);
@@ -304,11 +321,12 @@ pg_txanchor_history(PG_FUNCTION_ARGS)
 {
     Datum values[3] = {0};
     bool nulls[3] = {false};
+    bool qualified = release_qualified();
     bool recovery = RecoveryInProgress();
     TxaHistory history = {0};
     TxaReplay replay;
-    bool known = recovery ? read_recovery_history(&replay, &history) :
-        txa_history_read(GetWALInsertionTimeLine(), &history);
+    bool known = qualified && (recovery ? read_recovery_history(&replay, &history) :
+        txa_history_read(GetWALInsertionTimeLine(), &history));
 
     if (recovery && !RecoveryInProgress())
         known = false;

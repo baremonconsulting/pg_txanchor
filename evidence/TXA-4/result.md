@@ -1,6 +1,6 @@
-# TXA-4 direct protocol · Human Review
+# TXA-4 direct physical protocol proof
 
-The direct PostgreSQL 19.0 proof passed on Azure. The same frozen source was used for the stock, promotion and replay-barrier runs. The independent audit checked **46 named cases and 1,032 protected-read attempts** with zero false `SATISFIED`, zero false `DIVERGED` and zero cross-request token disclosures. [Audit](audit.json) · [Frozen source manifest](source.sha256)
+The direct PostgreSQL 19.0 laboratory proof passed on one frozen source snapshot. It covered the stock, promotion and replay-barrier groups. The independent audit checked **46 named cases and 1,032 protected-read attempts** with zero false `SATISFIED`, zero false `DIVERGED` and zero cross-request token disclosures. [Audit](audit.json) · [Frozen source manifest](source.sha256)
 
 ## Evidence
 
@@ -10,7 +10,7 @@ The direct PostgreSQL 19.0 proof passed on Azure. The same frozen source was use
 | Promotion | 5 | 4 | Promotion during WAIT, after successful WAIT, before history observation and during the snapshot. T22a also records the successful-WAIT control. |
 | Replay barrier | 7 | 7 | Authority change, T35 started/completed split, inherited and child positives, and the original-branch lost COMMIT. |
 
-The transport test matched 1,000 exact tokens against independently decoded writer WAL across four writer sessions. The standby read 500 receipts at READ COMMITTED and 500 at REPEATABLE READ. The ordinary and replay-barrier runs recorded 1,012 `SATISFIED`, 15 `TOPOLOGY_CHANGED`, two `CANCELLED`, one `TIMEOUT`, one `INVALID_TOKEN` and one independently proved `DIVERGED`. [Stock result](stock-result.json) · [Replay-barrier result](replay-barrier-result.json)
+The 1,032 attempts comprise 1,000 token transport cycles and one protected read in each of 32 other cases. Thirteen named cases end before a protected read. The transport test matched 1,000 exact tokens against independently decoded writer WAL across four writer sessions. The standby read 500 receipts at READ COMMITTED and 500 at REPEATABLE READ. The ordinary and replay-barrier runs recorded 1,012 `SATISFIED`, 15 `TOPOLOGY_CHANGED`, two `CANCELLED`, one `TIMEOUT`, one `INVALID_TOKEN` and one independently proved `DIVERGED`. [Stock result](stock-result.json) · [Replay-barrier result](replay-barrier-result.json)
 
 In T35 the protected snapshot contained the inherited receipt and the visible marker while completed replay was at the fork, `0/00B007A8` on timeline 1. The latest started record ended at `0/00B007D0` on timeline 1. The completed-only, numeric, strict-timeline and local-ancestry comparisons accepted the case. The candidate withheld the receipt and returned `TOPOLOGY_CHANGED`. On the eligible timeline-2 standby, independent receipt and WAL observations proved the inherited and child positives and the absence of the lost marker. [T35 audit](audit.json)
 
@@ -24,7 +24,37 @@ The proof is the direct physical CHOBOT reference profile with TXA v2 tokens. Th
 
 ## Reproduce
 
-The prototype is based on `6b87ed7ab48d66f26259f0f294f9e875792adb1f`. The SHA-256 of the 200-file source manifest is `43e12807ca804ef952f841db1cc4286c64d05ed04013fac63f212e2b42a28a25`. Run from its source directory and verify the manifest before and after the matrix. Both PostgreSQL builds use `REL_19_0` at `5c839a2a08b9b87a349be97371fac6c5a2873b10`. The barrier build adds `--enable-injection-points` and the checked-in replay-barrier patch. The C and SQL build inputs were verified byte-for-byte identical to the inputs used for both installed extension builds. The audit records the actual server and extension hashes. [Replay-barrier patch](../../lab/txa4-replay-barrier.patch) · [Build hashes](audit.json)
+The recorded matrix used a frozen source snapshot based on `6b87ed7ab48d66f26259f0f294f9e875792adb1f`. Its 200-file source manifest has SHA-256 `43e12807ca804ef952f841db1cc4286c64d05ed04013fac63f212e2b42a28a25`. Use the source snapshot that matches all manifest entries. The later candidate commit includes publication edits to README and the decisions document. Both PostgreSQL builds used `REL_19_0` at `5c839a2a08b9b87a349be97371fac6c5a2873b10`. The barrier build adds `--enable-injection-points` and the checked-in patch. The audit records the server and extension binary hashes. [Replay-barrier patch](../../lab/txa4-replay-barrier.patch) · [Build hashes](audit.json)
+
+### Reconstruct the frozen source
+
+Create a detached worktree at the reviewed candidate and restore the two documents to their pre-publication bytes. Verify all 200 entries before using this source for reproduction.
+
+```bash
+repo=$(git rev-parse --show-toplevel)
+proof=$(mktemp -d)
+candidate=ae56125f1244f90bd4e787760c40361c720dffda
+base=6b87ed7ab48d66f26259f0f294f9e875792adb1f
+git -C "$repo" fetch origin "$candidate" "$base"
+git -C "$repo" worktree add --detach "$proof/source" "$candidate"
+python3 - "$proof/source/README.md" <<'PY_TXA4'
+import re
+import sys
+from pathlib import Path
+
+readme = Path(sys.argv[1])
+pattern = rb"(?m)^TXA-4 passed the direct PostgreSQL 19\.0 proof[^\r\n]*\n\n"
+frozen, count = re.subn(pattern, b"", readme.read_bytes())
+if count != 1:
+    raise SystemExit("The expected publication paragraph was unavailable")
+readme.write_bytes(frozen)
+PY_TXA4
+git -C "$repo" show "$base:docs/decisions.md" > "$proof/source/docs/decisions.md"
+export TXA4_SOURCE_MANIFEST="$repo/evidence/TXA-4/source.sha256"
+(cd "$proof/source" && sha256sum --quiet -c "$TXA4_SOURCE_MANIFEST")
+```
+
+### Run the matrix
 
 Set `TXA4_PROOF_ROOT` to an existing writeable run parent and `TXA4_SOURCE_MANIFEST` to the verified manifest. Build and install the extension into each isolated PostgreSQL prefix using its own `pg_config`. Set `TXA4_STOCK_PG_CONFIG`, `TXA4_BARRIER_PG_CONFIG` and `TXA4_PGBOUNCER` accordingly. The run used Python 3.12 with psycopg2 and PgBouncer 1.22.0. Select free blocks of loopback ports outside the ephemeral range.
 
@@ -48,12 +78,10 @@ PG_CONFIG="$TXA4_STOCK_PG_CONFIG" python3 -B lab/verify_record_verification.py \
 sha256sum --quiet -c "$TXA4_SOURCE_MANIFEST"
 ```
 
-The Azure evidence root is `/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/txa4-proof.0l7FCa/candidate.cXqYH4`. Its source manifest, binary checksums, raw JSONL observations, verified backups, logs and earlier failed runs are retained in the lab. The earlier recovery evidence is under the sibling `validation.Ok9rbl`, `recovery-trial.VvUct9` and `candidate.fgreqV` directories.
+The published evidence contains the audit, run summaries, the source manifest and checksums. The raw observations and frozen snapshot are retained separately. Verify the published bundle with `(cd evidence/TXA-4 && sha256sum --quiet -c SHA256SUMS)` from the repository root.
 
 ## Review
 
-Implementation and tests are complete for the stated TXA-4 lab scope. Confluence documentation has been published and verified. Jan Suchánek accepted the TXA-4 direct PostgreSQL 19.0 laboratory proof at Human Review on 5 December 2026. TXA-4 remains an uncommitted candidate on `txa-4/direct-transport-protected-read`.
+Jan Suchánek accepted the direct physical laboratory proof on 5 December 2026. PR #9 merged the reviewed source tree into `main` at `dbd37abea0db310786c1846a94dfa23037ac2832`. The hosted CI passed its repository tests, PGXS and physical replay checks and the capture and lineage matrices. The 46-case direct protocol matrix ran separately on the frozen laboratory source. [Merged pull request](https://github.com/baremonconsulting/pg_txanchor/pull/9) · [CI on main](https://github.com/baremonconsulting/pg_txanchor/actions/runs/47563913698)
 
-**Amendment (2026-12-05).** Published and verified the seven approved Confluence bodies. The publication follow-up aligns the local roadmap mirror and status prose in `README.md` and `docs/decisions.md`. The source manifest identifies the exact pre-publication snapshot used by the Azure matrix. [pg_txanchor v4](https://baremon.atlassian.net/wiki/spaces/BAREMON/pages/12910593) · [01 Scope and Decisions v4](https://baremon.atlassian.net/wiki/spaces/BAREMON/pages/12943361) · [03 Architecture v4](https://baremon.atlassian.net/wiki/spaces/BAREMON/pages/13008897) · [04 Validation Plan v3](https://baremon.atlassian.net/wiki/spaces/BAREMON/pages/13041665) · [06 Jira Backlog v3](https://baremon.atlassian.net/wiki/spaces/BAREMON/pages/13107201) · [07 Release Notes and Lessons Learned v3](https://baremon.atlassian.net/wiki/spaces/BAREMON/pages/13139969) · [08 Long-term CHOBOT Roadmap v3](https://baremon.atlassian.net/wiki/spaces/BAREMON/pages/15532033)
-
-**Amendment (2026-12-05).** The project conversation records Human Review acceptance for the frozen TXA-4 evidence identified by the source manifest above.
+**Amendment (2026-12-15).** Reconciled the publication and CI status, clarified the 1,032-attempt count, and replaced private evidence references. The recorded outcomes and frozen-source manifest are unchanged.

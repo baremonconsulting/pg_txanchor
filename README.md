@@ -1,38 +1,116 @@
 # pg_txanchor
 
-TXAnchor explores failover-aware read-your-writes validation for PostgreSQL physical replication. The initial scope is PostgreSQL 19 on Linux x86-64, direct PostgreSQL connections, one database, and one operator-designated authoritative writer lineage.
+[![CI](https://github.com/baremonconsulting/pg_txanchor/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/baremonconsulting/pg_txanchor/actions/workflows/ci.yml)
 
-## Validation status
+**Laboratory prototype.** `pg_txanchor` (TXAnchor) is a PostgreSQL extension and validation suite. It explores how a client can prove that a physical replica has replayed a specific commit before it returns a read result, including after a supported promotion.
 
-TXA-1 established the PostgreSQL 19 PGXS and physical replay lab. TXA-2 proved exact commit capture for the approved D5 application DML and receipt-only cohorts on PostgreSQL 19.0. The v2 matrix matched 10,016 application commits and 10,016 receipt commits against independent WAL and writer history. [TXA-2 evidence](evidence/TXA-2/result.md)
+Version 0.5.0 on `main` is an unreleased development candidate. It is qualified only for PostgreSQL 19.0 on Linux x86-64 and is not intended for production use. No release has been published.
 
-TXA-3 proves lineage and authority rules at the model level. Exclusion of clones and snapshot-restored nodes relies on the operator's endpoint designation. [TXA-3 evidence](evidence/TXA-3/result.md) · [Lineage lab guide](lab/TXA-3.md)
+## The problem
 
-TXA-4 passed the direct PostgreSQL 19.0 proof for 46 cases and 1,032 protected-read attempts, with zero false `SATISFIED` and zero false `DIVERGED` results. Jan accepted the laboratory proof at Human Review on 5 December 2026. [TXA-4 evidence](evidence/TXA-4/result.md)
+After a failover, a physical replica can reach a higher log position (LSN) than a commit and still be missing that commit. A branch of history that forked before the commit can advance past its LSN without ever containing it. A successful `WAIT FOR LSN` alone therefore cannot prove that the replica followed the right history. In the lineage evidence, a comparison by LSN alone accepted 1,395 observations of lost writes. [Lineage evidence](evidence/TXA-3/result.md)
+
+## How it works
+
+1. **Anchor the write.** On a direct connection to the writer, the application arms a top-level transaction with `txanchor.arm()`, commits, and takes a one-use token with `txanchor.take_commit_token()`. The token (`TXA1:v2:exact:…`) names the system, the database, the timeline, the transaction ID and the exact COMMIT record, and carries a digest of the writer's timeline history.
+2. **Check the replica.** On a direct connection to the standby, `txanchor.validate()` compares the token with the local timeline history and the completed replay position. The reference client also checks the operator's declaration of the authoritative writer and the eligible endpoints.
+3. **Wait if the replica is behind.** For a compatible standby the client can issue a bounded `WAIT FOR LSN` outside a transaction block. It then repeats the checks.
+4. **Read from a fresh snapshot** on the same physical connection, and hold the result.
+5. **Check again before release.** The client verifies that replay through the latest started WAL record still belongs to the authoritative history. Only then does it return the result as `SATISFIED`. Otherwise it returns a typed refusal such as `BEHIND`, `DIVERGED`, `TOPOLOGY_CHANGED` or `HISTORY_UNKNOWN`.
+
+`COVERED` and `SATISFIED` are different statements. `txanchor.validate()` returns the local outcome `COVERED` when the complete COMMIT record of the token lies within the standby's completed replay. `SATISFIED` is the outcome of the whole protocol in the reference client: covering replay before the snapshot, the same physical connection throughout, and the final check of authority and started replay. A local `COVERED` alone does not justify returning a read.
+
+The full contract and all outcomes are in the [consistency contract](docs/consistency-contract.md). The token format is in the [lab guide](lab/README.md#exact-token-v2).
+
+## Example
+
+Capture on the writer. Send each command as a separate statement.
+
+```sql
+BEGIN;
+SELECT txanchor.arm('request-1');
+INSERT INTO app_widget (id, label) VALUES (10, 'new');
+UPDATE app_widget SET label = 'ready' WHERE id = 10;
+COMMIT;
+SELECT txanchor.take_commit_token('request-1');
+```
+
+`arm` returns `ARMED` when capture can start. The rules for the connection and the statements that capture accepts are in the [capture protocol](lab/README.md#exact-capture-protocol). The role grants, the Python reference client and a protected-read example are in the [direct read section](lab/README.md#direct-read-candidate) of the lab guide.
+
+## What is verified
+
+Each result applies to the source revision named in its evidence. To reproduce one, check out that revision, verify the tree against the source manifest in the evidence directory and run the recorded commands.
+
+| Area | Result | Recorded for | In CI |
+| --- | --- | --- | --- |
+| Exact commit capture | 10,016 application commits and 10,016 receipt commits, from 32 concurrent sessions each, matched independently decoded WAL and writer history. Excluded cases returned no exact anchor. [Evidence](evidence/TXA-2/result.md) | Token v2 candidate, [#7](https://github.com/baremonconsulting/pg_txanchor/pull/7) | Yes |
+| Lineage and authority, Python model | 20 seeds and 2,530 exact anchors with zero false `SATISFIED` and zero false `DIVERGED`. Exclusion of clones and snapshot-restored nodes relies on the operator's endpoint designation. [Evidence](evidence/TXA-3/result.md) | Archive v1 at `599194c`, archive v2 at `dbd37ab` | Yes |
+| Direct protocol | 46 named cases and 1,032 protected-read attempts with zero false `SATISFIED` and zero false `DIVERGED`. [Evidence](evidence/TXA-4/result.md) | [Frozen source and manifest](evidence/TXA-4/result.md#reproduce) | No |
+| 0.5.0 candidate: C validator, reference client and bounded TLA+ model | 20 seeds and 33,037 outcomes with zero false `SATISFIED`, zero false `DIVERGED` and zero eligible anchors refused. TLC explored 412 reachable states with all five invariants holding. [Evidence](evidence/TXA-7/result.md) | Commit `b1071e5` | No |
+
+The CI workflow runs the repository tests, the exact capture matrix, the PGXS regression suites, the physical replay check and the lineage matrix on every push to `main` and on every pull request. The direct-protocol and candidate suites are laboratory runs. Later changes on `main` (pipelined capture and stricter refusals in [#13](https://github.com/baremonconsulting/pg_txanchor/pull/13), another PostgreSQL 19 minor release in [#17](https://github.com/baremonconsulting/pg_txanchor/pull/17)) are covered by the CI workflow; this repository records no later run of the laboratory suites. [Testing](TESTING.md)
+
+## Scope and limitations
+
+- **PostgreSQL build.** The extension builds only against PostgreSQL 19.0 and is tested on the `REL_19_0` source. On another PostgreSQL 19 minor release the library loads without hooks and refuses capture and protected reads. A server of another major release rejects the library.
+- **Topology.** Physical replication, one database, one authoritative writer lineage designated by the operator, and direct connections only. Connection poolers, logical replication, multi-primary operation, two-phase commit and cross-database transactions are out of scope. VM or storage snapshot restore and independent clones are unsupported; their exclusion relies on the operator's endpoint designation.
+- **Capture.** Explicitly armed top-level transactions with `INSERT ... VALUES` or `DEFAULT VALUES`, single-table `UPDATE` and single-table `DELETE` on ordinary permanent heap tables. Rewrite rules, user triggers, partitioning, sequence access and writes to temporary, unlogged or foreign tables invalidate the request. Foreign keys qualify only as immediate, non-deferrable `NO ACTION` or `RESTRICT`.
+- **Laboratory receipt.** The evidence for protected reads uses the extension's synthetic receipt table, `txanchor.capture_receipts`. Protected reads of application tables are not part of the evidence.
+- **Token origin.** The candidate assumes that tokens come from trusted service clients. Tokens are not authenticated. Possession of a token does not grant SQL access.
+- **One owner per session.** A token belongs to one request and one physical backend. The protocol assumes a single owner of the connection from `arm` to `take_commit_token`, and from validation to the release of the result.
+- **Three version identifiers.** The extension version (`0.5.0`), the capture build (`txanchor.probe_version()`) and the validator profile (`txanchor.capabilities()`) are separate. No negotiation between client and server is defined.
+- **Capture overhead.** The target, less than 10% TPS loss for a micro-transaction with a single SQL statement, is not met yet. Other transaction shapes have not been measured. [Benchmark and acceptance](docs/validation.md#benchmark-and-candidate-acceptance)
+- **Reference client.** The Python client in `lab/` is laboratory code. It is not a packaged library and its interface is not stable.
+- **Capture internals.** [#13](https://github.com/baremonconsulting/pg_txanchor/pull/13) lists further known limitations of the capture path.
+
+The complete scope is in [docs/scope.md](docs/scope.md).
 
 ## Build and test
 
+The lab builds PostgreSQL 19.0 from source and runs disposable clusters on loopback ports. On Debian or Ubuntu:
+
 ```bash
+sudo apt-get install bison flex libicu-dev libipc-run-perl libreadline-dev libssl-dev zlib1g-dev python3-psycopg2 shellcheck
 export TXA_BUILD_ROOT="$(mktemp -d /var/tmp/pg_txanchor-build.XXXXXX)"
 LAB_ROOT="$TXA_BUILD_ROOT" ./lab/build_pg19.sh
 export PG_CONFIG="$TXA_BUILD_ROOT/pg/REL_19_0/bin/pg_config"
 export LAB_ROOT="$(mktemp -d /var/tmp/pg_txanchor-lab.XXXXXX)"
+export PRIMARY_PORT=15491 STANDBY_PORT=15492
 ./lab/start_lab.sh
+./lab/verify_exact_capture.sh
+PGHOST=127.0.0.1 PGPORT="$PRIMARY_PORT" make installcheck PG_CONFIG="$PG_CONFIG"
 ./lab/verify_replay.sh
 ./lab/stop_lab.sh
 ```
 
-See [the lab guide](lab/README.md) and [TXA-1 evidence](evidence/TXA-1/result.md).
+[TESTING.md](TESTING.md) describes every test layer. The [lab guide](lab/README.md) has the details.
 
-## Project documents
+## Documentation
 
 - [Scope](docs/scope.md)
 - [Consistency contract](docs/consistency-contract.md)
 - [Architecture](docs/architecture.md)
 - [Validation plan](docs/validation.md)
+- [Decisions](docs/decisions.md)
+- [Lab guide](lab/README.md) and [lineage lab](lab/TXA-3.md)
+- [Bounded TLA+ model](model/README.md)
+- [Testing](TESTING.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
 
-Jan Suchánek is the sole merge and release authority. No release is created automatically from CI.
+## Names used in this repository
 
-## License
+| Name | Meaning |
+| --- | --- |
+| TXAnchor, `pg_txanchor`, `txanchor` | The project, the extension and its SQL schema. |
+| TXA v2 | The current token format, `TXA1:v2:exact:…`. |
+| `TXA-1`, `TXA-2`, … | Work item identifiers used in evidence, tests and pull requests. The tracker is not public. |
+| `T01`–`T36`, `G1-C1`–`G1-C6` | Test scenarios and feasibility criteria in the [validation plan](docs/validation.md). |
+| `D1`–`D7` | Decisions in [docs/decisions.md](docs/decisions.md). |
+| CHOBOT | The end-to-end protocol for carrying a commit dependency to a protected read. Direct physical replication is its first reference profile. Further topology adapters require their own proofs. |
 
-PostgreSQL License (SPDX identifier `PostgreSQL`). [License text](LICENSE)
+## Project status
+
+Jan Suchánek is the sole merge and release authority. No release is created automatically from CI. The project makes no support or response-time commitment. For questions, use the [Baremon contact page](https://www.baremon.eu/contact/). Report suspected vulnerabilities as described in the [security policy](SECURITY.md).
+
+## Licence
+
+PostgreSQL License (SPDX identifier `PostgreSQL`). Copyright (c) 2026, Baremon s.r.o. [Licence text](LICENSE)

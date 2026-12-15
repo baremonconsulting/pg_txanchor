@@ -1,0 +1,64 @@
+# Testing
+
+`pg_txanchor` has four test layers. The first needs little setup. The others need the PostgreSQL 19.0 lab from the [lab guide](lab/README.md).
+
+## 1. Repository tests
+
+```bash
+python3 -m unittest discover -v -s test -p 'test_*.py'
+shellcheck lab/*.sh
+```
+
+The Python tests check the repository layout, the CI workflow, the lab scripts and the server log scan, among others. They need Python 3.11 or newer, Bash and Git. Tests that need `psycopg2` are skipped without it.
+
+## 2. PGXS regression
+
+```bash
+PGHOST=127.0.0.1 PGPORT="$PRIMARY_PORT" make installcheck PG_CONFIG="$PG_CONFIG"
+```
+
+The schedule in `test/serial_schedule` runs five suites one at a time: `pg_txanchor`, `pg_txanchor_capture`, `pg_txanchor_dml`, `pg_txanchor_relcache` and `pg_txanchor_pipeline`. They need the running lab primary, so run `./lab/start_lab.sh` first.
+
+## 3. Lab checks that also run in CI
+
+Run them in this order, with the environment from the lab guide.
+
+| Check | Command |
+| --- | --- |
+| The server log scan reports deliberate crashes | `./lab/verify_log_scan.sh` |
+| Start the primary and the streaming standby | `./lab/start_lab.sh` |
+| Exact capture matrix | `./lab/verify_exact_capture.sh` |
+| PGXS regression | `make installcheck` as above |
+| Physical replay | `./lab/verify_replay.sh` |
+| Stop the lab | `./lab/stop_lab.sh` |
+| Another PostgreSQL 19 minor release refuses capture and protected reads | `./lab/verify_unqualified_server.sh` |
+| Lineage matrix | `./lab/verify_lineage.sh` |
+| Server log scan, after each matrix | `python3 lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json --pg-ref REL_19_0 "$LAB_ROOT"` |
+
+CI runs the capture matrix with `CLIENTS=32 TRANSACTIONS_PER_CLIENT=313`. The lineage matrix attaches GDB to the lab's own server processes, and the minor-release check can do so. The lab guide and the [lineage lab](lab/TXA-3.md) describe the environment variables.
+
+## 4. Laboratory suites outside CI
+
+| Suite | Entry point | Extra requirements |
+| --- | --- | --- |
+| Candidate installation, privileges and history | `lab/verify_candidate.py` | — |
+| Direct protocol, stock | `lab/verify_direct_protocol.py --mode stock` | PgBouncer |
+| Direct protocol, replay barrier | `lab/verify_direct_protocol.py --mode replay-barrier` | A PostgreSQL build with `--enable-injection-points` and `lab/txa4-replay-barrier.patch` |
+| Audit of the direct protocol | `lab/audit_direct_protocol.py` | — |
+| Seeded candidate matrix | `lab/verify_candidate_matrix.py`, then `lab/audit_candidate_matrix.py` | GDB |
+| Runtime under load | `lab/verify_candidate_runtime.py` | A build without assertions, with `pg_walinspect` and `pgbench` |
+| Bounded TLA+ model | `lab/verify_model.py` | TLA+ tools v1.7.4 and Java 17 |
+| Optional target WAL verification | `lab/verify_record_verification.py` | — |
+
+The lab guide gives the commands. The exact commands of the recorded runs are in the evidence: [TXA-4](evidence/TXA-4/result.md) and [TXA-7](evidence/TXA-7/result.md).
+
+## CI jobs
+
+The workflow in `.github/workflows/ci.yml` runs on pushes to `main`, on pull requests, every Monday and on manual start. It has two jobs.
+
+- `build-test-pg19 (REL_19_0)` builds the pinned PostgreSQL 19.0 source. Only this job counts as evidence for a release.
+- `build-test-pg19 (REL_19_STABLE)` builds the head of the PostgreSQL 19 maintenance branch as an early warning. Its failure does not fail a push or a pull request, but it fails the weekly and manual runs. When that branch reports 19.1, the job will fail at the extension build until the extension is qualified for that release.
+
+## Evidence
+
+Results are recorded under `evidence/` with their commands, source manifests and checksums. The rules for new evidence, including neutral paths and what must stay out of published files, are in the [lab guide](lab/README.md#evidence).

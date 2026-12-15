@@ -1,6 +1,6 @@
 # TXA-03 WAL lineage and authority proof
 
-The B6 standby WAL spike has a separate [Human Review report](b6/result.md).
+B6 is an optional standby WAL diagnostic. Its focused tests and base regression ran on PostgreSQL 19.0 using a separate frozen source manifest. The direct protocol and candidate validation do not require this privileged diagnostic. [B6 evidence](b6/result.md)
 
 **G1-C2 and G1-C3 passed at model level on PostgreSQL 19.0.** The Python lineage model uses privileged `pg_stat_recovery` observations. The harness supplies the operator's authority declaration and the anchor's originating branch history and COMMIT start LSN. The WAL oracle independently joins each captured anchor to its original COMMIT record and receipt.
 
@@ -44,8 +44,41 @@ The 80 separate limitation witnesses cover T17c and T34b. With those endpoints d
 
 - The lineage step in GitHub Actions took 83 seconds using pinned PostgreSQL `REL_19_0` at `5c839a2a08b9b87a349be97371fac6c5a2873b10`. Both debugger gates reached their approved breakpoint in all 20 seeds. The runner verified 380 final archive file hashes before releasing the stopped fixtures. [Build identity](build-identity.txt) · [GitHub Actions](https://github.com/baremonconsulting/pg_txanchor/actions/runs/47357155627)
 - The GitHub checkout `4c0879d262926f230fe80908c04bcffa548cb581` had the same tree as the tested PR head `599194cff9c882b2d5a7b1aec9c4d5b996b68c12`. All 124 entries in the source manifest matched that tree. Repository unit tests, ShellCheck, the TXA-2 matrix, PGXS regression, and physical replay also passed in the same workflow. [Source manifest](source.sha256) · [Run metadata](github-actions.json)
-- Extract `github-actions-proof.zip` into an isolated directory and run `python3 -B lab/audit_lineage.py <extracted-directory>/txa3-lineage/matrix --case-counts case-counts.tsv` from the repository. The archive holds the original case records, source manifest, debugger logs, and audit. [Proof archive](github-actions-proof.zip) · [Run instructions](../../lab/TXA-3.md)
+- The [v1 archive](github-actions-proof.zip) contains the original case records, source manifest, debugger logs and audit. Reproduce it with the auditor at `599194cff9c882b2d5a7b1aec9c4d5b996b68c12` and compare the regenerated JSON and case table.
+- The v2 archive is the `pg-txanchor-lineage-evidence` artefact `15951044166` from [run 47563913698](https://github.com/baremonconsulting/pg_txanchor/actions/runs/47563913698). Its source revision is `dbd37abea0db310786c1846a94dfa23037ac2832`. Verify its own source manifest and use the auditor at that revision. [Run instructions](#reproduce-the-archived-audits)
 - The first hosted attempt stopped at a PostgreSQL startup failure. The second recorded three listener collisions. The final workflow audits each completed seed before releasing its scratch files and checks the availability of the listener block outside the Linux ephemeral range before the matrix. [First failed run](failed-run-47351021514.tar.gz) · [Second failed run](failed-run-47353851391.tar.gz)
+
+### Reproduce the archived audits
+
+From the repository, use the public v1 archive and its exact source revision. This replays the audit of recorded observations.
+
+```bash
+repo=$(git rev-parse --show-toplevel)
+proof=$(mktemp -d)
+revision=599194cff9c882b2d5a7b1aec9c4d5b996b68c12
+git -C "$repo" fetch origin "$revision"
+git -C "$repo" worktree add --detach "$proof/source" "$revision"
+unzip -q "$repo/evidence/TXA-3/github-actions-proof.zip" -d "$proof/archive"
+(
+  cd "$proof/source"
+  sha256sum --quiet -c "$proof/archive/txa3-lineage-input/source.sha256"
+  python3 -B lab/audit_lineage.py "$proof/archive/txa3-lineage/matrix" \
+    --case-counts "$proof/case-counts.tsv" > "$proof/audit.json"
+)
+cmp "$proof/audit.json" "$proof/archive/txa3-lineage/audit.json"
+cmp "$proof/case-counts.tsv" "$proof/archive/txa3-lineage/case-counts.tsv"
+```
+
+For v2, use `revision=dbd37abea0db310786c1846a94dfa23037ac2832` in a fresh `proof` directory and replace the `unzip` command with the following download.
+
+```bash
+gh run download 47563913698 --repo baremonconsulting/pg_txanchor \
+  --name pg-txanchor-lineage-evidence --dir "$proof/archive"
+```
+
+Verify the downloaded v2 manifest and compare both outputs in the same way.
+
+Both auditors reproduced the archived audit JSON and case tables byte for byte. [Live lineage lab](../../lab/TXA-3.md)
 
 ## Carried-over acceptance
 
@@ -54,3 +87,5 @@ TXA-4 covers the initial coverage decision, authority declarations and changes, 
 **Amendments (2026-12-04).** Replaced the evidence from commit `72f7dc4` with the hosted B3 run, scoped the claims to the Python model, and recorded both unsuccessful hosted attempts. [Previous evidence](https://github.com/baremonconsulting/pg_txanchor/blob/72f7dc424115e60bd01ae661eff68319dfb48a96/evidence/TXA-3/result.md)
 
 **Amendment (2026-12-05).** Linked the B6 focused test results and matching source manifest. [B6 evidence](b6/result.md)
+
+**Amendment (2026-12-15).** Pinned the two archive reproductions to their verified source revisions and clarified the optional B6 diagnostic. The archive evidence remains separate from the direct protected-read qualification.

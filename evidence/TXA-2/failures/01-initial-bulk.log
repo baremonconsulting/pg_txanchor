@@ -13,7 +13,7 @@ transactions_per_client=313
 expected_commits=10016
 start_lsn=0/030621F0
 pgbench (19.0)
-transaction type: /home/azureuser/txa2-codex.5C7RfC/initial-clusters/evidence/txa2-20261204T085934Z-138199/pgbench-capture.sql
+transaction type: /var/tmp/pg_txanchor/capture-5C7RfC/initial-clusters/evidence/txa2-20261204T085934Z-138199/pgbench-capture.sql
 scaling factor: 1
 query mode: simple
 number of clients: 32

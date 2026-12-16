@@ -12,7 +12,7 @@ pkg=$(mktemp -d "$run/evidence-package.XXXXXX")
 mkdir -p "$pkg/final/capture" "$pkg/failures"
 cp archive.sha256 "$pkg/final/input-archive.sha256"
 cp source.sha256 "$pkg/source.sha256"
-cp run-azure.sh "$pkg/final/run-azure.sh.txt"
+cp run-lab.sh "$pkg/final/run-lab.sh.txt"
 cp -a records/. "$pkg/final/"
 gzip -nc command.trace > "$pkg/final/command.trace.gz"
 for f in "$evidence"/*; do

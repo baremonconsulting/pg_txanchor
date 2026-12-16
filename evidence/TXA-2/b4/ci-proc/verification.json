@@ -27,8 +27,8 @@
   },
   "repository_tests_passed": 11,
   "result": "PASS",
-  "retained_azure_run": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/full.SZQ9vK",
-  "retained_capture_directory": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/full.SZQ9vK/lab/evidence/txa2-20261204T172911Z.ioFj6x",
+  "retained_azure_run": "/var/tmp/pg_txanchor/preflight-TDQd0e/full.SZQ9vK",
+  "retained_capture_directory": "/var/tmp/pg_txanchor/preflight-TDQd0e/full.SZQ9vK/lab/evidence/txa2-20261204T172911Z.ioFj6x",
   "retained_log_sha256": {
     "build-identity.txt": "4ff86394bfbaebaa3038554b0b8543ffadb79aa8e8dae48214b8f381aa864f6c",
     "capture.log": "0834665e210217e673e564231c3a9308a0cfbf40cebc44d6a991df10930cbbb8",

@@ -36,7 +36,9 @@ Every lab port must lie outside the Linux ephemeral port range (`net.ipv4.ip_loc
 
 Use a neutral root such as `/var/tmp/pg_txanchor/<ticket>-<run-id>` for each new build and lab. GitHub-hosted runner paths under `/home/runner/` are acceptable. Keep secrets, hostnames, IP addresses, and email addresses out of published evidence. Keep raw WAL outside Git and keep each committed archive under 2 MB.
 
-Preserve the raw files in `final/` and `failures/`, along with archives, logs, and `source.sha256`. Each source manifest identifies the tree validated in that run. Add a dated Amendments line to changes in a narrative file such as `result.md` and regenerate that directory's `SHA256SUMS`. The repository test checks new home-directory paths against the frozen baseline list in `test/evidence_path_exemptions.txt`.
+Keep the original logs and archives in private evidence storage. Use neutral paths and identifiers in the published copies under `final/` and `failures/`, and record what was normalized when repacking an archive. Each `source.sha256` identifies the tree validated in that run. Add a dated Amendments line when changing a narrative file such as `result.md`, and regenerate the applicable publication checksums in `SHA256SUMS`.
+
+Stage the public copies and run `python3 test/check_public_evidence.py`. The check reads staged evidence, including compressed files and archive members. Its findings identify the file or archive member and the category for review. See the [publication check](../TESTING.md#evidence) for checking release materials.
 
 ## Continuous integration
 

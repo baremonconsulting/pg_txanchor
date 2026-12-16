@@ -89,3 +89,5 @@ TXA-4 covers the initial coverage decision, authority declarations and changes, 
 **Amendment (2026-12-05).** Linked the B6 focused test results and matching source manifest. [B6 evidence](b6/result.md)
 
 **Amendment (2026-12-15).** Pinned the two archive reproductions to their verified source revisions and clarified the optional B6 diagnostic. The archive evidence remains separate from the direct protected-read qualification.
+
+**Amendment (2026-12-16).** The published setup diagnostics and focused-test report use neutral lab paths and review labels. The recorded lineage outcomes and source manifests are preserved.

@@ -26,16 +26,16 @@
   "promotion_source_relation": "Same C, SQL and Python inputs as the final matrix",
   "repository_tests_passed": 13,
   "result": "PASS",
-  "retained_azure_run": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/b5-proof.Jkqn3h",
-  "retained_capture_directory": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/b5-proof.Jkqn3h/lab/evidence/txa2-20261205T075001Z.UbfVE2",
+  "retained_azure_run": "/var/tmp/pg_txanchor/preflight-TDQd0e/b5-proof.Jkqn3h",
+  "retained_capture_directory": "/var/tmp/pg_txanchor/preflight-TDQd0e/b5-proof.Jkqn3h/lab/evidence/txa2-20261205T075001Z.UbfVE2",
   "retained_failures": [
     {
-      "path": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/b5-proof.fO76Kb",
+      "path": "/var/tmp/pg_txanchor/preflight-TDQd0e/b5-proof.fO76Kb",
       "reason": "The stored expectations predated the v2 output",
       "stage": "PGXS"
     },
     {
-      "path": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/b5-history.Dbdy92",
+      "path": "/var/tmp/pg_txanchor/preflight-TDQd0e/b5-history.Dbdy92",
       "reason": "The initial harness lacked its output directory",
       "stage": "Promotion preflight setup"
     }
@@ -94,7 +94,7 @@
     "timeline_2_exact": 3,
     "timeline_3_exact": 3
   },
-  "retained_promotion_run": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/b5-history.I5yCmu",
+  "retained_promotion_run": "/var/tmp/pg_txanchor/preflight-TDQd0e/b5-history.I5yCmu",
   "same_timeline_foreign_anchor": "HISTORY_UNKNOWN",
   "sessions_per_cohort": 32,
   "shellcheck": "PASS",

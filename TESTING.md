@@ -62,3 +62,18 @@ The workflow in `.github/workflows/ci.yml` runs on pushes to `main`, on pull req
 ## Evidence
 
 Results are recorded under `evidence/` with their commands, source manifests and checksums. The rules for new evidence, including neutral paths and what must stay out of published files, are in the [lab guide](lab/README.md#evidence).
+
+Run the publication check on the staged evidence. Add repository-relative paths to the command to review other staged public files.
+
+```bash
+python3 test/check_public_evidence.py
+```
+
+Before a release, check the exact public diff, release notes and every archive planned for publication. Set the variables to those local files and repeat `--file` for additional archives.
+
+```bash
+python3 test/check_public_evidence.py \
+  --file "$RELEASE_DIFF" --file "$RELEASE_NOTES" --file "$RELEASE_ARCHIVE"
+```
+
+Resolve each finding before publication and verify the checksums of the files that will be shipped. The check reads ZIP, tar and gzip content and reports formats it cannot inspect.

@@ -4,7 +4,7 @@
     {
       "application": true,
       "case": "T12a-application",
-      "data_dir": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/full.GGOCLr/lab/txa2-boundary.47ondhnj/T12a-application",
+      "data_dir": "/var/tmp/pg_txanchor/preflight-TDQd0e/full.GGOCLr/lab/txa2-boundary.47ondhnj/T12a-application",
       "expected_end": "0/03004000",
       "replayed_end": "0/03004000",
       "replayed_tli": 1,
@@ -16,7 +16,7 @@
     {
       "application": true,
       "case": "T12b-application",
-      "data_dir": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/full.GGOCLr/lab/txa2-boundary.47ondhnj/T12b-application",
+      "data_dir": "/var/tmp/pg_txanchor/preflight-TDQd0e/full.GGOCLr/lab/txa2-boundary.47ondhnj/T12b-application",
       "expected_end": "0/05000048",
       "replayed_end": "0/05000048",
       "replayed_tli": 1,
@@ -66,8 +66,8 @@
   "pg_source": "5c839a2a08b9b87a349be97371fac6c5a2873b10",
   "refused_scope_cases": 35,
   "result": "PASS",
-  "retained_azure_run": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/full.GGOCLr",
-  "retained_capture_directory": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/full.GGOCLr/lab/evidence/txa2-20261204T165439Z.BxMPXV",
+  "retained_azure_run": "/var/tmp/pg_txanchor/preflight-TDQd0e/full.GGOCLr",
+  "retained_capture_directory": "/var/tmp/pg_txanchor/preflight-TDQd0e/full.GGOCLr/lab/evidence/txa2-20261204T165439Z.BxMPXV",
   "retained_log_sha256": {
     "capture.log": "09e4cd9c35ff77b1b7b5b2dc66dae676060382d7e4fc9c56829051ad62ae5a84",
     "contracts.log": "f531b4885d9614db76a3bb24373a84246243609ce2df4de409e0761f60488c9d",

@@ -62,6 +62,9 @@ jobs:
           python3 -m unittest discover -v -s test -p 'test_*.py'
           shellcheck lab/*.sh
 
+      - name: Check published evidence
+        run: python3 test/check_public_evidence.py
+
       - name: Build PostgreSQL 19
         run: |
           git clone --depth 1 --branch "$PG_TAG" https://github.com/postgres/postgres.git "$PG_SRC"

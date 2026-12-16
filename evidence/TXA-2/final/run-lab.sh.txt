@@ -14,9 +14,9 @@ tar -xf source.tar -C source
 cp -a --reflink=auto "$HOME/pg_txanchor-txa1/.lab-build/pg/REL_19_0" "$run_root/pg19"
 export LAB_ROOT="$run_root/clusters" PRIMARY_PORT=55621 STANDBY_PORT=55622
 export PG_CONFIG="$run_root/pg19/bin/pg_config"
-export PYTHONPATH="$root/packages/root/usr/lib/python3/dist-packages"
+export PYTHONPATH="$root/packages/var/tmp/pg_txanchor/tooling/python/dist-packages"
 BIN=$("$PG_CONFIG" --bindir)
-SHELLCHECK="$root/packages/root/usr/bin/shellcheck"
+SHELLCHECK="$root/packages/var/tmp/pg_txanchor/tooling/bin/shellcheck"
 records=$run_root/records
 upstream=$HOME/pg_txanchor-txa1/.lab-build
 source_root=$upstream/src/postgresql-REL_19_0

@@ -10,7 +10,7 @@
 2026-12-04 09:35:42.355 UTC [146362] LOG:  consistent recovery state reached at 0/02000128
 2026-12-04 09:35:42.356 UTC [146357] LOG:  database system is ready to accept read-only connections
 2026-12-04 09:35:42.368 UTC [146362] LOG:  restored log file "000000010000000000000004" from archive
-cp: cannot stat '/home/azureuser/txa2-codex.5C7RfC/final/clusters/txa2-boundary.tqisxmvr/archive/000000010000000000000005': No such file or directory
+cp: cannot stat '/var/tmp/pg_txanchor/capture-5C7RfC/final/clusters/txa2-boundary.tqisxmvr/archive/000000010000000000000005': No such file or directory
 2026-12-04 09:35:42.452 UTC [146362] LOG:  recovery stopping after commit of transaction 669, time 2026-12-04 09:35:35.901405+00
 2026-12-04 09:35:42.452 UTC [146362] LOG:  pausing at the end of recovery
 2026-12-04 09:35:42.452 UTC [146362] HINT:  Execute pg_wal_replay_resume() to promote.

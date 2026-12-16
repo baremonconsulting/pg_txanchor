@@ -1,6 +1,6 @@
 # TXA-03 B6 target WAL verification
 
-**Human Review · 2026-12-05.** The focused B6 lab and base regression suite passed on PostgreSQL 19.0 at `5c839a2a08b9b87a349be97371fac6c5a2873b10`. Both ran the same frozen source from `txa-3/record-verification-spike` at base `231fbe5f00316c42f42d16a5fb62a3c4ef88add2`. [Source manifest](source.sha256) · [Verification details](verification.json)
+**Maintainer review · 2026-12-05.** The focused B6 lab and base regression suite passed on PostgreSQL 19.0 at `5c839a2a08b9b87a349be97371fac6c5a2873b10`. Both ran the same frozen source from `txa-3/record-verification-spike` at base `231fbe5f00316c42f42d16a5fb62a3c4ef88add2`. [Source manifest](source.sha256) · [Verification details](verification.json)
 
 ## Standby results
 

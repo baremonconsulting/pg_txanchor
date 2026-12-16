@@ -1,5 +1,5 @@
 {
-  "azure_run": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/b6-final.UvS10O",
+  "azure_run": "/var/tmp/pg_txanchor/preflight-TDQd0e/b6-final.UvS10O",
   "base_commit": "231fbe5f00316c42f42d16a5fb62a3c4ef88add2",
   "base_regression": {
     "cases_passed": 59,
@@ -193,7 +193,7 @@
       "xid_and_lsn_coincide": true
     },
     "collision_time_difference_us": 364580,
-    "extension_build_run": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/b5-proof.Jkqn3h",
+    "extension_build_run": "/var/tmp/pg_txanchor/preflight-TDQd0e/b5-proof.Jkqn3h",
     "extension_sha256": "cbf6ae9f93c5da68d0c06bbf9414014b84a25d7d1c752fb677e1a3037400f29a",
     "named_counts": {
       "target_wal_record_mismatch": 2,
@@ -284,12 +284,12 @@
     {
       "finding": "T34b setup copied a late backup to the standby. The shared COMMIT returned WAL_UNKNOWN (58P01).",
       "result": "FAIL",
-      "root": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/b6-proof.WL7j4J"
+      "root": "/var/tmp/pg_txanchor/preflight-TDQd0e/b6-proof.WL7j4J"
     },
     {
       "focus_result_sha256": "025932f5d0c5e6a8459141bd557f1ff8f7c5ca2a7598f08b8103c9738884f9eb",
       "result": "PASS",
-      "root": "/var/tmp/pg_txanchor/txa-2-preflight.TDQd0e/b6-proof.ryjHQc"
+      "root": "/var/tmp/pg_txanchor/preflight-TDQd0e/b6-proof.ryjHQc"
     }
   ],
   "result": "PASS",

@@ -1,6 +1,6 @@
 # TXA-2 sequential review record
 
-The first ten passes examined frozen source manifest `056e383a492d2de8a231b0f16302315537bbf95cb51ad2d4c156fe22bce5c690`. Its independent matrix and both PGXS regression tests passed on Azure. The collection failure after PGXS is retained with that run's case summary. [Initial frozen case results](failures/07-pre-review-cases.jsonl) · [Collection failure](failures/07-collect-success-regression.log)
+The first ten passes examined frozen source manifest `056e383a492d2de8a231b0f16302315537bbf95cb51ad2d4c156fe22bce5c690`. Its independent matrix and both PGXS regression tests passed on the laboratory. The collection failure after PGXS is retained with that run's case summary. [Initial frozen case results](failures/07-pre-review-cases.jsonl) · [Collection failure](failures/07-collect-success-regression.log)
 
 | Pass | Inspected | Finding or disposition |
 |---|---|---|
@@ -15,7 +15,7 @@ The first ten passes examined frozen source manifest `056e383a492d2de8a231b0f163
 | 9 | PGXS, pin, install/upgrade parity, shell checks and the CI-equivalent sequence | Both regression tests passed. Corrected the Makefile comment after checking that the upstream positional driver runs tests one at a time. Removed the evidence collector's reliance on a failure-only file. |
 | 10 | Contract coverage, retained failures and provenance | Linked the crash-only observation to its request and recorded the original operation and retained relation for the reinstall fixture. |
 
-The affected tests were rerun with the revised oracle and PGXS Bind on newly started clusters. The final source manifest is `a9abc5f92ee8905b433924ddba0d6971c34b86ea7b82612a424d664ef68b0c74`. The complete Azure sequence exited 0. [Final trace](final/command.trace.gz) · [Source checks](final/source-verification-after.txt)
+The affected tests were rerun with the revised oracle and PGXS Bind on newly started clusters. The final source manifest is `a9abc5f92ee8905b433924ddba0d6971c34b86ea7b82612a424d664ef68b0c74`. The complete Laboratory sequence exited 0. [Final trace](final/command.trace.gz) · [Source checks](final/source-verification-after.txt)
 
 ## Final consecutive clean passes
 

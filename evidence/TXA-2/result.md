@@ -1,8 +1,8 @@
-# TXA-2 exact commit capture · Human Review
+# TXA-2 exact commit capture · maintainer review
 
 ## B5 token v2 candidate
 
-**The Azure matrix verified 20,102 v2 tokens against PostgreSQL 19.0 WAL
+**The laboratory matrix verified 20,102 v2 tokens against PostgreSQL 19.0 WAL
 and writer history.** This includes 10,016 application commits and 10,016
 receipt commits across 32 concurrent direct sessions in each cohort. Every
 exact anchor matched the independently decoded COMMIT start and end, the
@@ -17,7 +17,7 @@ the digest from at most 64 KiB of timeline history. PostgreSQL records
 commit callback reads them. The callback copies these values and the saved
 digest. [Wire format](../../lab/README.md#exact-token-v2) · [Pinned WAL insertion source](https://github.com/postgres/postgres/blob/5c839a2a08b9b87a349be97371fac6c5a2873b10/src/backend/access/transam/xlog.c#L1115-L1117) · [Pinned commit ordering](https://github.com/postgres/postgres/blob/5c839a2a08b9b87a349be97371fac6c5a2873b10/src/backend/access/transam/xact.c#L2420-L2464)
 
-The focused Azure promotion proof matched 113 anchors on timeline 1,
+The focused Laboratory promotion proof matched 113 anchors on timeline 1,
 three on timeline 2 and three on timeline 3. T17b-anchor presented a v2
 token from a different branch with the same timeline number to a caught-up,
 eligible standby. The token digest produced `HISTORY_UNKNOWN` and the
@@ -43,13 +43,13 @@ PYTHONPATH="$PWD/lab" python3 -B evidence/TXA-2/b5/history-preflight.py "$proof"
 ```
 
 **Amendments (2026-12-05).** Added the v2 matrix and the focused promotion
-and history results. The Azure lab retains the raw WAL, logs and earlier
+and history results. The lab retains the raw WAL, logs and earlier
 failed attempts under the recorded run directories.
 
 ## B4 application DML result
 
 **G1-C1 passed for the D5 application DML cohort on PostgreSQL 19.0 with
-pg_txanchor 0.3.0.** The Azure run matched all 10,016 armed application
+pg_txanchor 0.3.0.** The laboratory run matched all 10,016 armed application
 commits from 32 concurrent direct sessions to independent WAL records.
 Each transaction ran INSERT, UPDATE and DELETE and released two savepoints.
 The run also matched all 10,016 commits in the receipt-only workload.
@@ -83,7 +83,7 @@ The run used the pinned `REL_19_0` source revision
 `5c839a2a08b9b87a349be97371fac6c5a2873b10` with assertions and debug
 symbols. The source manifest and installed extension hashes matched after
 the run. Reproduce with the commands in the lab guide. The raw WAL, run
-logs and earlier failed fixtures remain in the Azure lab directories.
+logs and earlier failed fixtures remain in the lab directories.
 [Build identity](b4/build-identity.txt) · [Source manifest](b4/source.sha256) · [Installed extension](b4/extension.sha256) · [Lab guide](../../lab/README.md) · [Retained failures](b4/retained-failures.json)
 
 **Amendments (2026-12-04).** Added the B4 application scope, paired WAL
@@ -98,7 +98,7 @@ on `dfaaf44`. The TXA-3 step stopped at the first common write of seed
 Both lineage database setup paths now settle their catalogues after
 extension installation and before measuring capture. [GitHub Actions run](https://github.com/baremonconsulting/pg_txanchor/actions/runs/47382723434)
 
-The focused Azure run matched all 101 common and 12 lost anchors and
+The focused Laboratory run matched all 101 common and 12 lost anchors and
 passed the independent system and database incarnation controls. The
 complete G1-C1 rerun matched 10,016 application and 10,016 receipt
 commits. All three PGXS regressions and physical replay passed.
@@ -117,7 +117,7 @@ fixture now skips that stale entry and requires exactly one child with the
 expected parent, startup process title and PostgreSQL executable before
 launching the debugger. [GitHub Actions run](https://github.com/baremonconsulting/pg_txanchor/actions/runs/47385428138)
 
-A focused Azure test reproduced `ESRCH` on the prior source, then passed
+A focused Laboratory test reproduced `ESRCH` on the prior source, then passed
 all five controls with the fix. The complete G1-C1 rerun matched 10,016
 application and 10,016 receipt commits. All three PGXS regressions and
 physical replay passed. The full TXA-3 debugger matrix runs in GitHub
@@ -128,7 +128,7 @@ the repeat verification.
 
 ## Archived receipt-only result on 0.2.0
 
-**G1-C1 passed for the receipt-only cohort on PostgreSQL 19.0.** The Azure run matched all 10,016 armed transactions to individual decoded COMMIT records across 32 concurrent physical sessions. Every session completed 313 eligible transactions, and 4,992 transactions used a released savepoint. Across the bulk run and focused fixtures, 10,030 exact tokens matched the independent records, including the boundary alignment controls. The 33 excluded attempts returned zero exact tokens. [Machine audit](final/token-audit.json) · [Case results](final/capture/cases.jsonl)
+**G1-C1 passed for the receipt-only cohort on PostgreSQL 19.0.** The laboratory run matched all 10,016 armed transactions to individual decoded COMMIT records across 32 concurrent physical sessions. Every session completed 313 eligible transactions, and 4,992 transactions used a released savepoint. Across the bulk run and focused fixtures, 10,030 exact tokens matched the independent records, including the boundary alignment controls. The 33 excluded attempts returned zero exact tokens. [Machine audit](final/token-audit.json) · [Case results](final/capture/cases.jsonl)
 
 ## Scope of the original receipt-only run
 
@@ -159,9 +159,9 @@ The expected full XID comes from a non-assigning PostgreSQL query after the cont
 
 ## Build and reproduction
 
-- PostgreSQL source tag `REL_19_0`, commit `5c839a2a08b9b87a349be97371fac6c5a2873b10`. Azure Linux x86-64, GCC 13.3.0, debug symbols and assertions enabled. [Build identity and binary hashes](final/build-identity.txt) · [Installed extension hashes](final/extension.sha256)
+- PostgreSQL source tag `REL_19_0`, commit `5c839a2a08b9b87a349be97371fac6c5a2873b10`. Linux x86-64 in the laboratory, GCC 13.3.0, debug symbols and assertions enabled. [Build identity and binary hashes](final/build-identity.txt) · [Installed extension hashes](final/extension.sha256)
 - Source manifest SHA-256 `a9abc5f92ee8905b433924ddba0d6971c34b86ea7b82612a424d664ef68b0c74` covers the tested worktree apart from generated TXA-2 evidence. The checked inputs were identical before and after the run. [Source manifest](source.sha256) · [Archive identity](final/input-archive.sha256)
-- Run `./lab/start_lab.sh`, `./lab/verify_exact_capture.sh`, `make installcheck`, `./lab/verify_replay.sh`, then `./lab/stop_lab.sh` with the environment in the lab guide. The Azure run followed that order, collected evidence before shutdown, and exited 0. [Exact runner](final/run-azure.sh.txt) · [Shell trace](final/command.trace.gz) · [Lab guide](../../lab/README.md)
+- Run `./lab/start_lab.sh`, `./lab/verify_exact_capture.sh`, `make installcheck`, `./lab/verify_replay.sh`, then `./lab/stop_lab.sh` with the environment in the lab guide. The laboratory run followed that order, collected evidence before shutdown, and exited 0. [Exact runner](final/run-lab.sh.txt) · [Shell trace](final/command.trace.gz) · [Lab guide](../../lab/README.md)
 - Both PGXS tests passed after independent WAL validation, including a real extended-protocol Bind, the extension upgrade path, and independent COMMIT checks in the regression. Four repository contract tests, `bash -n`, ShellCheck 0.9.0, physical replay and `git diff --check` passed. [PGXS](final/installcheck.log) · [Contracts](final/contracts.log) · [ShellCheck](final/shellcheck.log) · [Physical replay](final/replay.log)
 - The final data directories, WAL archive, earlier failed fixtures and the initial source snapshot are retained outside the repository. [Archived WAL checksums](final/capture/archived-wal.sha256) · [Main lab stop](final/stop.log)
 
@@ -182,3 +182,5 @@ The expected full XID comes from a non-assigning PostgreSQL query after the cont
 **Amendments (2026-12-04).** Clarified the receipt-only scope and consolidated the evidence retention statement.
 
 [Review record](reviews.md) · [Evidence checksums](SHA256SUMS)
+
+**Amendment (2026-12-16).** The publication copies use neutral lab paths and account labels in traces, logs and command examples. The recorded outcomes and source manifest are preserved. The publication checksums reflect the normalized files.

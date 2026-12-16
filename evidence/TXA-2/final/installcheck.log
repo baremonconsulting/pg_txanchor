@@ -1,4 +1,4 @@
-echo "# +++ regress install-check in  +++" && /home/azureuser/txa2-codex.5C7RfC/final/pg19/lib/postgresql/pgxs/src/makefiles/../../src/test/regress/pg_regress --inputdir=./ --bindir='/home/azureuser/txa2-codex.5C7RfC/final/pg19/bin'    --inputdir=test --schedule=test/serial_schedule
+echo "# +++ regress install-check in  +++" && /var/tmp/pg_txanchor/capture-5C7RfC/final/pg19/lib/postgresql/pgxs/src/makefiles/../../src/test/regress/pg_regress --inputdir=./ --bindir='/var/tmp/pg_txanchor/capture-5C7RfC/final/pg19/bin'    --inputdir=test --schedule=test/serial_schedule
 # +++ regress install-check in  +++
 # using postmaster on 127.0.0.1, port 55621
 ok 1         - pg_txanchor                                50 ms

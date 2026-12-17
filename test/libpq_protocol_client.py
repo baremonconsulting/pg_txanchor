@@ -395,7 +395,6 @@ def raw_function_call(function, args):
 
 RAW_SYNC = raw_message(b"S")
 RAW_FLUSH = raw_message(b"H")
-RAW_FLUSH = raw_message(b"H")
 
 
 def fail(step, message):

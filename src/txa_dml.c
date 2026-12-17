@@ -844,16 +844,9 @@ txa_dml_parameter_types(ParamListInfo params)
 bool
 txa_dml_parameters(ParamListInfo params)
 {
-    if (params == NULL)
-        return true;
-    if (params->paramFetch != NULL || params->paramCompile != NULL)
+    if (params != NULL && (params->paramFetch != NULL || params->paramCompile != NULL))
         return false;
-    for (int i = 0; i < params->numParams; i++)
-    {
-        if (!txa_type(params->params[i].ptype))
-            return false;
-    }
-    return true;
+    return txa_dml_parameter_types(params);
 }
 
 bool

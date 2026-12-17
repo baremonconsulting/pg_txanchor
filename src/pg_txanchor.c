@@ -624,7 +624,10 @@ txa_portal_unclassified(Portal portal)
     return false;
 }
 
-/* A portal of the one application DML statement that an armed capture checks when it runs. */
+/*
+ * A portal of the one application DML statement that an armed capture
+ * checks when it runs.
+ */
 static bool
 txa_portal_armed_dml(Portal portal)
 {

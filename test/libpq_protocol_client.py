@@ -27,6 +27,7 @@ import sys
 
 INETOID = 869
 INT4OID = 23
+TEXTOID = 25
 INV_READ = 0x00040000
 OK_STATUSES = {"PGRES_COMMAND_OK", "PGRES_TUPLES_OK", "PGRES_EMPTY_QUERY"}
 
@@ -552,8 +553,8 @@ def take_then_begin(session):
 
 def parse_before_named_begin(session):
     """TXA-30: a Parse of a later statement, without its Bind, ahead of a BEGIN from
-    a named statement in one pipeline segment.  Parse analysis runs in the
-    transaction that BEGIN turns into a block."""
+    a named statement in one pipeline segment.  The Parse ends in the transaction
+    that BEGIN turns into a block, where the statement it saves counts."""
     request = "pl-libpq-parse-before-begin"
     load(session)
     session.parse("parse begin", "pl_named_begin", "BEGIN", [])
@@ -736,8 +737,8 @@ def folded_arm_after_bound_arm(session):
 
 def named_empty_after_proved(session):
     """arm keeps a proved verdict for the named prepared statements
-    until a statement is prepared.  A named empty statement with an inet parameter
-    is stored without parse analysis, and it must still clear that verdict."""
+    until a statement is prepared.  A named empty statement with an inet parameter,
+    which PostgreSQL stores without parse analysis, must still clear that verdict."""
     load(session)
     session.simple("begin", "BEGIN")
     first = session.simple("arm", "SELECT txanchor.arm('pl-libpq-proved-first')")
@@ -749,6 +750,120 @@ def named_empty_after_proved(session):
     session.simple("rollback", "ROLLBACK")
     session.simple("deallocate", "DEALLOCATE pl_named_empty_inet")
     return "first=%s take=%s arm=%s" % (first, taken, armed)
+
+
+def unnamed_parse_before_arm(session, mode):
+    """TXA-33 increment 3: no hook sees a Parse, so the parameter types of the
+    unnamed statement are known only at its Bind.  An unnamed statement parsed
+    after BEGIN, with a proved parameter type, is not bound before arm.  The
+    Parse of an extended arm replaces it ("replace"), a Close removes it
+    ("close"), or it is still there when a named arm runs ("keep"); in each
+    case arm returns PROTOCOL_UNPROVED."""
+    request = "pl-libpq-unnamed-%s" % mode
+    load(session)
+    if mode != "replace":
+        session.parse("parse arm", "pl_named_arm", "SELECT txanchor.arm($1)", [])
+    session.simple("begin", "BEGIN")
+    session.parse("parse unnamed", "", "SELECT $1::pg_catalog.int4", [INT4OID])
+    if mode == "close":
+        raw = RawProtocol(session)
+        raw.send("close", raw_close_statement(""), RAW_SYNC)
+        raw.until("close", b"Z")
+    if mode == "replace":
+        armed = session.extended("arm", "SELECT txanchor.arm($1)", [request])
+    else:
+        armed = session.execute_prepared("arm", "pl_named_arm", [request])
+    session.simple("rollback", "ROLLBACK")
+    if mode != "replace":
+        session.simple("deallocate", "DEALLOCATE pl_named_arm")
+    return "arm=%s" % armed
+
+
+def unnamed_unbound_named_same_text(session):
+    """TXA-33 increment 3: a Bind proves the parameter types of the unnamed
+    statement only if it binds that statement.  A named statement with the same
+    text and a text parameter is bound and executed while the unnamed one, with
+    an inet parameter, stays unbound, so the extended BEGIN from a named
+    statement that follows stays unproved."""
+    request = "pl-libpq-same-text"
+    load(session)
+    session.parse("parse unnamed", "", "SELECT $1", [INETOID])
+    session.parse("parse named", "pl_same_text", "SELECT $1", [TEXTOID])
+    session.execute_prepared("execute named", "pl_same_text", ["x"])
+    session.parse("parse begin", "pl_named_begin", "BEGIN", [])
+    session.execute_prepared("begin", "pl_named_begin", [])
+    session.parse("parse arm", "pl_named_arm", "SELECT txanchor.arm($1)", [])
+    armed = session.execute_prepared("arm", "pl_named_arm", [request])
+    session.simple("rollback", "ROLLBACK")
+    session.simple("deallocate", "DEALLOCATE ALL")
+    return "arm=%s" % armed
+
+
+def named_parse_closed_before_begin(session):
+    """TXA-33 increment 3: a named statement with an inet parameter is parsed
+    and removed by a Close, without a Bind and without a simple-protocol
+    statement, before an extended BEGIN.  Nothing ran its input function and
+    arm finds no such named statement, so arm qualifies."""
+    request = "pl-libpq-named-closed"
+    load(session)
+    session.parse("parse named", "pl_named_inet", "SELECT $1", [INETOID])
+    raw = RawProtocol(session)
+    raw.send("close", raw_close_statement("pl_named_inet"), RAW_SYNC)
+    raw.until("close", b"Z")
+    session.parse("parse begin", "pl_named_begin", "BEGIN", [])
+    session.execute_prepared("begin", "pl_named_begin", [])
+    armed = session.extended("arm", "SELECT txanchor.arm($1)", [request])
+    session.simple("rollback", "ROLLBACK")
+    session.simple("deallocate", "DEALLOCATE pl_named_begin")
+    return "arm=%s" % armed
+
+
+def parse_after_arm(session, row, name):
+    """TXA-33 increment 3: inside an armed transaction a statement with an inet
+    parameter is parsed, named or unnamed, and never bound.  Parse analysis runs
+    no input function of a parameter, and a later Bind would be classified, so
+    the capture stays exact."""
+    request = "pl-libpq-parse-after-arm-%d" % row
+    load(session)
+    # Warm this new backend's caches first, as in in_transaction.
+    session.simple("warm inet", "SELECT '192.0.2.1'::pg_catalog.inet")
+    session.simple("warm table", "SELECT count(*) FROM txa_pl_libpq")
+    session.simple("begin", "BEGIN")
+    armed = session.simple("arm", "SELECT txanchor.arm('%s')" % request)
+    session.simple("insert", "INSERT INTO txa_pl_libpq VALUES (%d, '%s')" % (row, request))
+    session.parse("parse", name, "SELECT $1", [INETOID])
+    session.simple("commit", "COMMIT")
+    token = exact(session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request))
+    if name:
+        session.simple("deallocate", "DEALLOCATE %s" % name)
+    return "arm=%s take=%s" % (armed, token)
+
+
+BEGIN_VARIANTS = [
+    "/* lead /* nested */ */ begin work isolation level read committed, read write not deferrable;",
+    "START TRANSACTION -- trailing comment",
+    ";BEGIN;;",
+]
+
+
+def begin_variants(session):
+    """TXA-33 increment 3: the Parse of an extended BEGIN ends inside the
+    implicit transaction that BEGIN turns into a block, so its text must be
+    recognised as BEGIN, or it would count as an effect before arm.  Each
+    spelling the grammar allows qualifies."""
+    load(session)
+    results = []
+    for number, text in enumerate(BEGIN_VARIANTS):
+        request = "pl-libpq-begin-variant-%d" % number
+        session.extended("begin %d" % number, text, [])
+        results.append(session.extended("arm %d" % number, "SELECT txanchor.arm($1)",
+                                        [request]))
+        session.simple("rollback %d" % number, "ROLLBACK")
+        # The rolled-back capture leaves a result that the next transaction
+        # must not find pending.
+        session.simple("take %d" % number,
+                       "SELECT txanchor.take_commit_token('%s')" % request)
+    return " ".join(results)
 
 
 LOID = 31031
@@ -973,6 +1088,14 @@ CASES = {
                                                                      rollback=False),
     "folded-arm-after-bound-arm": folded_arm_after_bound_arm,
     "named-empty-after-proved": named_empty_after_proved,
+    "unnamed-parse-before-arm": lambda s: unnamed_parse_before_arm(s, "replace"),
+    "unnamed-close-before-arm": lambda s: unnamed_parse_before_arm(s, "close"),
+    "unnamed-keep-before-arm": lambda s: unnamed_parse_before_arm(s, "keep"),
+    "unnamed-unbound-named-same-text": unnamed_unbound_named_same_text,
+    "named-parse-closed-before-begin": named_parse_closed_before_begin,
+    "named-parse-after-arm": lambda s: parse_after_arm(s, 70, "pl_after_arm_inet"),
+    "unnamed-parse-after-arm": lambda s: parse_after_arm(s, 71, ""),
+    "begin-variants": begin_variants,
 }
 
 # Cases whose messages go to the socket directly need a connection without encryption.
@@ -980,7 +1103,8 @@ RAW_CASES = {"fastpath-before-extended-begin", "generic-bind-before-arm",
              "utility-bind-before-begin", "utility-bind-synced-control",
              "preload-bind-before-first-hook", "preload-bind-before-first-hook-synced",
              "failed-bind-in-savepoint", "savepoint-rollback-before-arm",
-             "savepoint-release-control", "folded-arm-after-bound-arm"}
+             "savepoint-release-control", "folded-arm-after-bound-arm",
+             "unnamed-close-before-arm", "named-parse-closed-before-begin"}
 
 
 def main():

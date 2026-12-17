@@ -139,12 +139,15 @@ SELECT op = 'wire-parse' AS unarmed_write FROM txa_app WHERE id = 6;
  t
 (1 row)
 
+-- Without a hook on parse analysis the parameter types of the unnamed
+-- statement are known only at its Bind, so an unnamed statement parsed after
+-- BEGIN and not bound before arm blocks arm even with a proved type.
 BEGIN;
 SELECT $1::pg_catalog.int4 \parse ''
 SELECT txanchor.arm('app-wire-proved');
-  arm  
--------
- ARMED
+              arm              
+-------------------------------
+ UNSUPPORTED:PROTOCOL_UNPROVED
 (1 row)
 
 INSERT INTO txa_app VALUES (7, 'wire-parse');
@@ -154,7 +157,7 @@ SELECT split_part(:'wire_token', ':', 2) = 'v2' AND
        split_part(:'wire_token', ':', 3) = 'exact' AS wire_exact;
  wire_exact 
 ------------
- t
+ f
 (1 row)
 
 CREATE TABLE txa_rules(id integer, op text);

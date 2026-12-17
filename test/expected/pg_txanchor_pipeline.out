@@ -62,7 +62,8 @@ SELECT txanchor.take_commit_token('pl-pipeline') AS pipeline_second_take;
 
 -- 3. An unnamed statement with an unproved parameter type parsed before an
 --    extended BEGIN that comes from a named statement: the unnamed statement
---    is still present when BEGIN runs, so the protocol is unproved.
+--    is still unbound after BEGIN, when the Parse of the extended arm removes
+--    it, so arm is unproved.
 BEGIN \parse pl_begin
 SELECT $1::pg_catalog.inet \parse ''
 \bind_named pl_begin \g
@@ -81,14 +82,16 @@ SELECT txanchor.take_commit_token('pl-unnamed-unproved');
 (1 row)
 
 \close_prepared pl_begin
--- 4. Conservative rule: after an unproved Parse, an extended BEGIN stays
---    unproved even though its own Parse replaced the unnamed statement.
+-- 4. An unproved Parse no longer blocks an extended BEGIN once the statement
+--    is gone: the BEGIN's own Parse replaced it before anything bound it, so
+--    no input function of its parameter ran, and every later Bind is
+--    classified when its message ends (TXA-33).
 SELECT $1::pg_catalog.inet \parse ''
 BEGIN \bind \g
 SELECT txanchor.arm($1) \bind 'pl-after-unproved' \g
-              arm              
--------------------------------
- UNSUPPORTED:PROTOCOL_UNPROVED
+  arm  
+-------
+ ARMED
 (1 row)
 
 ROLLBACK;
@@ -174,8 +177,8 @@ SELECT txanchor.take_commit_token('pl-commit-fails') AS after_failed_commit;
 
 -- 8. A DO block that rolls back inside a bound portal releases the portal's
 --    cached plan.  Its nested statements are not simple-protocol statements,
---    so the unnamed statement with an unproved parameter type survives and
---    blocks the proof of the extended BEGIN that follows.
+--    so the unnamed statement with an unproved parameter type survives
+--    unbound past the extended BEGIN that follows, and arm is unproved.
 SELECT 1 AS simple_before_do;
  simple_before_do 
 ------------------
@@ -304,11 +307,11 @@ SELECT txanchor.arm($1) \bind 'pl-simple-load' \g
 ROLLBACK;
 -- 10. psql cannot declare parameter types in a Parse, so these cases call
 --     libpq from test/libpq_protocol_client.py, each in a new backend.  An
---     empty or comment-only unnamed statement with a declared inet parameter
---     is stored without parse analysis, so no hook sees its Parse.  It is
---     still present when an extended BEGIN from a named statement runs, so
---     that BEGIN stays unproved.  The extension cannot see the declared types,
---     so an empty Parse without parameters counts too.  Case 11 writes to its
+--     empty or comment-only unnamed statement with a declared inet parameter,
+--     which PostgreSQL stores without parse analysis, is still present and
+--     unbound after an extended BEGIN from a named statement, so arm is
+--     unproved.  The extension sees declared types only in a Bind, so an
+--     empty Parse without parameters counts too.  Case 11 writes to its
 --     own table, because txa_pl is now referenced by a deferred foreign key.
 --     The earlier cases left dead catalogue tuples, and a new backend's first
 --     catalogue lookups could prune them and write WAL inside the armed
@@ -893,8 +896,7 @@ SELECT :'pl_result' AS utility_bind_synced_control;
 -- 19d. An API call whose argument constant folding computes is not a
 --      controlled call: before arm it counts as an effect, after arm it makes
 --      the capture unsupported, and a take drops the pending result.  This
---      holds for functions inside and outside the D5 allow-list, and when
---      parse analysis has seen the message before planning.  19e: a custom
+--      holds for functions inside and outside the D5 allow-list.  19e: a custom
 --      plan folds an I/O conversion between proved types of a bound value in
 --      an armed DML by calling the output and input functions, which the D5
 --      check admits, so the capture stays exact (see also 21d).
@@ -1226,6 +1228,141 @@ SELECT :'pl_result' AS named_empty_after_proved;
  first=ARMED take=UNAVAILABLE:ABORTED arm=UNSUPPORTED:PROTOCOL_UNPROVED
 (1 row)
 
+-- 22. TXA-33 increment 3: no hook sees a Parse, so the parameter types of a
+--     statement are known only at its Bind, and every Bind is classified when
+--     its message ends.  An unnamed statement parsed after BEGIN and not bound
+--     before arm blocks arm, also with a proved parameter type, whether the
+--     Parse of an extended arm replaces it, a Close removes it or it is still
+--     there when a named arm runs.  A Bind of a named statement with the same
+--     text does not prove the unnamed one.  A named statement that a Close
+--     removes without a Bind before an extended BEGIN, and a statement parsed
+--     after arm and never bound, ran no input function of a parameter and
+--     change nothing.  Each spelling of BEGIN that the grammar allows starts
+--     a block that arm accepts.
+\set pl_result `:pl_client unnamed-parse-before-arm`
+SELECT :'pl_result' AS unnamed_parse_before_arm;
+     unnamed_parse_before_arm      
+-----------------------------------
+ arm=UNSUPPORTED:PROTOCOL_UNPROVED
+(1 row)
+
+\set pl_result `:pl_client unnamed-close-before-arm`
+SELECT :'pl_result' AS unnamed_close_before_arm;
+     unnamed_close_before_arm      
+-----------------------------------
+ arm=UNSUPPORTED:PROTOCOL_UNPROVED
+(1 row)
+
+\set pl_result `:pl_client unnamed-keep-before-arm`
+SELECT :'pl_result' AS unnamed_keep_before_arm;
+      unnamed_keep_before_arm      
+-----------------------------------
+ arm=UNSUPPORTED:PROTOCOL_UNPROVED
+(1 row)
+
+\set pl_result `:pl_client unnamed-unbound-named-same-text`
+SELECT :'pl_result' AS unnamed_unbound_named_same_text;
+  unnamed_unbound_named_same_text  
+-----------------------------------
+ arm=UNSUPPORTED:PROTOCOL_UNPROVED
+(1 row)
+
+\set pl_result `:pl_client named-parse-closed-before-begin`
+SELECT :'pl_result' AS named_parse_closed_before_begin;
+ named_parse_closed_before_begin 
+---------------------------------
+ arm=ARMED
+(1 row)
+
+\set pl_result `:pl_client named-parse-after-arm`
+SELECT :'pl_result' AS named_parse_after_arm;
+ named_parse_after_arm 
+-----------------------
+ arm=ARMED take=EXACT
+(1 row)
+
+\set pl_result `:pl_client unnamed-parse-after-arm`
+SELECT :'pl_result' AS unnamed_parse_after_arm;
+ unnamed_parse_after_arm 
+-------------------------
+ arm=ARMED take=EXACT
+(1 row)
+
+SELECT id, op FROM txa_pl_libpq WHERE id IN (70, 71) ORDER BY id;
+ id |             op              
+----+-----------------------------
+ 70 | pl-libpq-parse-after-arm-70
+ 71 | pl-libpq-parse-after-arm-71
+(2 rows)
+
+\set pl_result `:pl_client begin-variants`
+SELECT :'pl_result' AS begin_variants;
+  begin_variants   
+-------------------
+ ARMED ARMED ARMED
+(1 row)
+
+-- 23. A Bind that fails, here on the input of its parameter, leaves the
+--     unnamed statement unproved.  The Parse of an extended BEGIN that
+--     follows replaces it before BEGIN, so arm qualifies; after a named BEGIN
+--     the Parse of the extended arm removes it, so arm is unproved.  In a
+--     failed block PostgreSQL binds only a COMMIT or ROLLBACK without
+--     parameters, so such a Bind proves the unnamed statement and arm after a
+--     named BEGIN that follows the block qualifies.  A
+--     PL/pgSQL function saves the plans of its statements with their text,
+--     which need not parse as a statement: the message end that finds them
+--     inside the implicit transaction must not parse that text.
+SELECT $1::pg_catalog.int4 \bind 'x' \g
+ERROR:  invalid input syntax for type integer: "x"
+CONTEXT:  unnamed portal parameter $1 = '...'
+BEGIN \bind \g
+SELECT txanchor.arm($1) \bind 'pl-after-failed-bind' \g
+  arm  
+-------
+ ARMED
+(1 row)
+
+ROLLBACK;
+BEGIN \parse pl_begin_after_failed
+SELECT $1::pg_catalog.int4 \bind 'x' \g
+ERROR:  invalid input syntax for type integer: "x"
+CONTEXT:  unnamed portal parameter $1 = '...'
+\bind_named pl_begin_after_failed \g
+SELECT txanchor.arm($1) \bind 'pl-named-after-failed-bind' \g
+              arm              
+-------------------------------
+ UNSUPPORTED:PROTOCOL_UNPROVED
+(1 row)
+
+ROLLBACK;
+BEGIN \bind \g
+SELECT 1/0 \bind \g
+ERROR:  division by zero
+COMMIT \bind \g
+\bind_named pl_begin_after_failed \g
+SELECT txanchor.arm($1) \bind 'pl-named-after-failed-block' \g
+  arm  
+-------
+ ARMED
+(1 row)
+
+ROLLBACK;
+\close_prepared pl_begin_after_failed
+CREATE FUNCTION pl_start_variable() RETURNS integer LANGUAGE plpgsql AS $$
+DECLARE
+    start integer := 1;
+    begin_at integer := 2;
+BEGIN
+    start := start + begin_at;
+    RETURN start;
+END $$;
+SELECT pl_start_variable() AS start_variable \bind \g
+ start_variable 
+----------------
+              3
+(1 row)
+
+DROP FUNCTION pl_start_variable();
 SELECT id, op FROM txa_pl ORDER BY id;
  id |        op        
 ----+------------------

@@ -61,6 +61,9 @@ COMMIT;
 SELECT txanchor.take_commit_token('app-wire-unproved');
 SELECT op = 'wire-parse' AS unarmed_write FROM txa_app WHERE id = 6;
 
+-- Without a hook on parse analysis the parameter types of the unnamed
+-- statement are known only at its Bind, so an unnamed statement parsed after
+-- BEGIN and not bound before arm blocks arm even with a proved type.
 BEGIN;
 SELECT $1::pg_catalog.int4 \parse ''
 SELECT txanchor.arm('app-wire-proved');

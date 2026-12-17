@@ -317,6 +317,13 @@ txa_function(Oid function)
     return false;
 }
 
+/* Whether the D5 expression check admits a call of this function. */
+bool
+txa_dml_function_allowed(Oid function)
+{
+    return txa_function(function);
+}
+
 static bool
 txa_operator(Oid operator)
 {
@@ -819,8 +826,23 @@ txa_scan_plan(Plan *plan, Index target)
     return txa_scan_plan(plan->lefttree, target) && txa_scan_plan(plan->righttree, target);
 }
 
-static bool
-txa_parameters(ParamListInfo params)
+/* Whether every parameter of a list without fetch hooks has a proved type. */
+bool
+txa_dml_parameter_types(ParamListInfo params)
+{
+    if (params == NULL)
+        return true;
+    for (int i = 0; i < params->numParams; i++)
+    {
+        if (!txa_type(params->params[i].ptype))
+            return false;
+    }
+    return true;
+}
+
+/* Whether every parameter value came through the I/O of a proved type. */
+bool
+txa_dml_parameters(ParamListInfo params)
 {
     if (params == NULL)
         return true;
@@ -844,7 +866,7 @@ txa_dml_plan(QueryDesc *desc, List **foreign_key_peers)
 
     if (!txa_dml_command(stmt->commandType) || !stmt->canSetTag ||
         stmt->hasModifyingCTE || stmt->subplans != NIL || stmt->rowMarks != NIL ||
-        !IsA(stmt->planTree, ModifyTable) || !txa_parameters(desc->params))
+        !IsA(stmt->planTree, ModifyTable) || !txa_dml_parameters(desc->params))
         return false;
     modify = (ModifyTable *) stmt->planTree;
     if (modify->operation != stmt->commandType || !modify->canSetTag ||

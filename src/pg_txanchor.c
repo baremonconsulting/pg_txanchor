@@ -20,7 +20,6 @@
 #include "fmgr.h"
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
-#include "optimizer/planner.h"
 #include "parser/analyze.h"
 #include "parser/parsetree.h"
 #include "tcop/pquery.h"
@@ -165,13 +164,30 @@ static bool preloaded;
 static bool message_watch_started;
 static bool message_watch_live;
 static bool message_observed;
+static bool message_folded;
 static MemoryContext plan_source_mark;
 static MemoryContextCallback message_child_callback;
 static MemoryContextCallback message_end_callback;
+
+/*
+ * A Bind creates its portal, runs the input functions of its parameters and
+ * plans its statement before any statement hook runs, and it starts the
+ * executor only of a SELECT.  In PostgreSQL 19.0 the context of every portal
+ * is a child named "PortalContext" of TopPortalContext, identified by the
+ * portal's name or "<unnamed>", and a new child is linked first.  portal_mark
+ * is moved back to the front of those children at the end of every message,
+ * so the children ahead of it are the portals created during the message that
+ * ends; txa_message_end classifies the ones that survive it.  The first message
+ * end after the watch starts classifies every portal (portal_scan_all), since
+ * no hook saw the messages before.
+ */
+static MemoryContext top_portal_context;
+static MemoryContext portal_mark;
+static MemoryContextCallback portal_mark_callback;
+static bool portal_scan_all;
 static post_parse_analyze_hook_type previous_post_parse_analyze;
 static needs_fmgr_hook_type previous_needs_fmgr;
 static fmgr_hook_type previous_fmgr;
-static planner_hook_type previous_planner;
 static ExecutorStart_hook_type previous_executor_start;
 static ExecutorRun_hook_type previous_executor_run;
 static ExecutorFinish_hook_type previous_executor_finish;
@@ -529,6 +545,150 @@ txa_new_plan_source(void)
     return found;
 }
 
+/* Whether a portal holds exactly one BEGIN or START TRANSACTION. */
+static bool
+txa_portal_begins(Portal portal)
+{
+    PlannedStmt *stmt;
+
+    if (list_length(portal->stmts) != 1)
+        return false;
+    stmt = linitial_node(PlannedStmt, portal->stmts);
+    return stmt->commandType == CMD_UTILITY && txa_begin_statement(stmt->utilityStmt);
+}
+
+/*
+ * Whether a portal holds a planned statement that no hook has classified: the
+ * executor of a PORTAL_ONE_SELECT portal started in PortalStart, ProcessUtility
+ * classifies a utility statement when it runs, and an empty portal runs
+ * nothing.
+ */
+static bool
+txa_portal_unclassified(Portal portal)
+{
+    ListCell *cell;
+
+    if (portal->strategy == PORTAL_ONE_SELECT)
+        return false;
+    foreach(cell, portal->stmts)
+    {
+        if (lfirst_node(PlannedStmt, cell)->commandType != CMD_UTILITY)
+            return true;
+    }
+    return false;
+}
+
+/* A portal of the one application DML statement that an armed capture checks when it runs. */
+static bool
+txa_portal_armed_dml(Portal portal)
+{
+    return capture.armed && capture.application_dml && list_length(portal->stmts) == 1 &&
+           txa_dml_command(linitial_node(PlannedStmt, portal->stmts)->commandType);
+}
+
+/*
+ * Classify a portal that a message created and left behind; before BEGIN and
+ * in a block this is how a Bind without an Execute is counted.  A portal that
+ * DECLARE or SPI created belongs to a statement that a hook classified
+ * already, and classifying it again changes nothing.
+ */
+static void
+txa_classify_portal(Portal portal)
+{
+    ParamListInfo params = portal->portalParams;
+
+    if (portal->status == PORTAL_FAILED)
+        return;
+    /*
+     * A Bind has run the input function of every parameter type, which does
+     * not report itself; outside the proved types that is code of unknown
+     * effect, a statement of its own.  A parameter list with fetch hooks did
+     * not come from a Bind.
+     */
+    if (params != NULL && params->paramFetch == NULL && params->paramCompile == NULL &&
+        !txa_dml_parameter_types(params))
+        txa_other_statement();
+    if (!txa_portal_begins(portal))
+        txa_before_begin();
+    if ((IsTransactionBlock() || result.pending) && !capture.writing &&
+        txa_portal_unclassified(portal) && !txa_portal_armed_dml(portal))
+        txa_other_statement();
+}
+
+/* The portal that owns a "PortalContext" child of TopPortalContext, or NULL. */
+static Portal
+txa_context_portal(MemoryContext context)
+{
+    Portal portal;
+
+    if (context->ident == NULL)
+        return NULL;
+    portal = GetPortalByName(strcmp(context->ident, "<unnamed>") == 0 ? "" : context->ident);
+    if (PortalIsValid(portal) && portal->portalContext == context)
+        return portal;
+    /* A portal can be named "<unnamed>" too. */
+    portal = GetPortalByName(context->ident);
+    if (PortalIsValid(portal) && portal->portalContext == context)
+        return portal;
+    return NULL;
+}
+
+/*
+ * Classify the portals created since the previous call, or with classify
+ * false only skip them, and move the mark to the front.  A portal that cannot
+ * be found, a lost mark and a missing TopPortalContext count as a statement
+ * that could not be classified.  PostgreSQL 19.0 deletes children of
+ * TopPortalContext only with their portal and never resets it, so the mark
+ * lives as long as the backend; a reset callback still clears portal_mark
+ * if it is deleted.
+ */
+static void
+txa_new_portals(bool classify)
+{
+    MemoryContext context;
+    bool found = false;
+
+    if (top_portal_context == NULL || portal_mark == NULL)
+    {
+        txa_other_statement();
+        return;
+    }
+    for (context = top_portal_context->firstchild; context != NULL;
+         context = context->nextchild)
+    {
+        if (context == portal_mark)
+        {
+            found = true;
+            if (!portal_scan_all)
+                break;
+        }
+        else if (classify && strcmp(context->name, "PortalContext") == 0)
+        {
+            Portal portal = txa_context_portal(context);
+
+            if (portal == NULL)
+                txa_other_statement();
+            else
+                txa_classify_portal(portal);
+        }
+    }
+    portal_scan_all = false;
+    /* A mark that is no child cannot be moved; every message then counts. */
+    if (!found)
+        txa_other_statement();
+    else if (top_portal_context->firstchild != portal_mark)
+    {
+        MemoryContextSetParent(portal_mark, NULL);
+        MemoryContextSetParent(portal_mark, top_portal_context);
+    }
+}
+
+static void
+txa_portal_mark_deleted(void *arg)
+{
+    portal_mark = NULL;
+}
+
 static void
 txa_watch_next_message(void)
 {
@@ -547,10 +707,13 @@ txa_message_end(void *arg)
     message_watch_live = false;
     if (txa_new_plan_source() && !message_observed)
         txa_unobserved_parse();
+    /* Nothing in an aborted block runs before it ends. */
+    txa_new_portals(!IsAbortedTransactionBlockState());
     /* Without a Sync the next message joins this transaction. */
     if (IsTransactionState())
         capture.open_after_message = true;
     message_observed = false;
+    message_folded = false;
     txa_watch_next_message();
 }
 
@@ -580,7 +743,9 @@ txa_observe_message(void)
          * A preloaded library has run its hooks since the backend started,
          * so a CachedPlanSource that already exists came from a Parse no hook
          * saw, or from work before the first message.  A lazy load is
-         * covered by unproved_parse_since_simple's initial value.
+         * covered by unproved_parse_since_simple's initial value.  Likewise
+         * a portal that exists now came from a Bind no hook saw, or from the
+         * current message; the first message end classifies them all.
          */
         if (preloaded)
         {
@@ -594,6 +759,22 @@ txa_observe_message(void)
         plan_source_mark = AllocSetContextCreate(CacheMemoryContext,
                                                  "pg_txanchor plan source mark",
                                                  ALLOCSET_SMALL_SIZES);
+        for (context = TopMemoryContext->firstchild; context != NULL;
+             context = context->nextchild)
+        {
+            if (strcmp(context->name, "TopPortalContext") == 0)
+                top_portal_context = context;
+        }
+        /* Without it every message counts as a statement. */
+        if (top_portal_context != NULL)
+        {
+            portal_mark = AllocSetContextCreate(top_portal_context,
+                                                "pg_txanchor portal mark",
+                                                ALLOCSET_SMALL_SIZES);
+            portal_mark_callback.func = txa_portal_mark_deleted;
+            MemoryContextRegisterResetCallback(portal_mark, &portal_mark_callback);
+        }
+        portal_scan_all = true;
         message_child_callback.func = txa_message_child_deleted;
         message_end_callback.func = txa_message_end;
         message_watch_started = true;
@@ -604,6 +785,8 @@ txa_observe_message(void)
         txa_unobserved_parse();
         capture.open_after_message = true;
         (void) txa_new_plan_source();
+        txa_other_statement();
+        txa_new_portals(false);
     }
     txa_watch_next_message();
 }
@@ -673,8 +856,8 @@ txa_fmgr(FmgrHookEventType event, FmgrInfo *function, Datum *arg)
 /*
  * A FunctionCall message, the fastpath interface behind libpq's PQfn and its
  * large-object functions, calls one function outside any statement: no
- * parser, planner, executor or utility hook runs, and fmgr_info() resolves a
- * built-in function before it consults needs_fmgr_hook.  PostgreSQL 19.0's
+ * parser, executor or utility hook runs, and fmgr_info() resolves a built-in
+ * function before it consults needs_fmgr_hook.  PostgreSQL 19.0's
  * HandleFunctionRequest reports the call as OAT_FUNCTION_EXECUTE before it
  * makes it.  Expressions, aggregates, CALL and the foreign-key fast path
  * report their functions the same way, but the message of a statement sets
@@ -687,21 +870,28 @@ txa_fmgr(FmgrHookEventType event, FmgrInfo *function, Datum *arg)
  * trigger, cannot run in an armed transaction, and the transaction callback
  * clears what they mark.
  *
- * exec_bind_message runs the input function of every parameter before it
- * plans or starts the bound statement, and a domain's CHECK reports its
- * functions there while debug_query_string is set.  The Bind of an empty or
- * utility statement, or of DML that reuses a generic plan, reaches no other
- * hook, and a Close can remove the statement before an extended BEGIN checks
- * the prepared statements.  Every statement hook records its message before
- * PostgreSQL reports the statement's functions, so an execution reported
- * before any hook in its message, or while the message watch is not running,
- * counts as a statement of its own too.  A hook can still record the message
- * first for another statement: a Bind replaces the unnamed portal, and the
- * cleanup of the old portal can finish its executor.  Before BEGIN that hook
- * counts a statement itself, and the protocol checks of application DML keep
- * a domain-typed parameter out of a proved transaction block.  The 0.2.0 arm
- * skips those checks, so after an extended-protocol arm it can miss such a
- * CHECK.
+ * Within the message of a statement, functions are reported while a Bind
+ * reads its parameters (a domain's CHECK), while the planner folds constants
+ * (evaluate_expr reaches ExecInitFunc), and while an executor or a utility
+ * command runs.  ExecutorStart classifies a statement by its plan, in which a
+ * folded call is a constant.  So every reported function marks the message as
+ * folded, until ExecutorStart has classified the next statement, an executor
+ * finishes, the message ends or the transaction ends: an API call classified
+ * while the mark is set is not a controlled call, since a function computed
+ * one of its arguments.  An executor that runs during the planning of another
+ * statement, the body of a SQL function that folding evaluates, clears the
+ * mark, but ExecutorStart counts that inner statement itself wherever the
+ * mark matters: in a transaction block, with a pending result and before
+ * BEGIN.  Application DML keeps its folded constants.  A function reported
+ * before any hook of its message, such as the folding during a Bind, counts
+ * as a statement of its own unless the D5 expression check admits it
+ * (txa_dml_function_allowed); in an armed transaction the parse hook checks
+ * the Query of a statement that parse analysis sees before planning.  The
+ * Bind itself is classified when its message ends (txa_new_portals).  A hook
+ * can still record the message first for another statement: a Bind replaces
+ * the unnamed portal, and the cleanup of the old portal can finish its
+ * executor.  The parameters of such a Bind are still classified at the end
+ * of its message.
  */
 static void
 txa_object_access(ObjectAccessType access, Oid class_id, Oid object_id,
@@ -709,38 +899,16 @@ txa_object_access(ObjectAccessType access, Oid class_id, Oid object_id,
 {
     if (previous_object_access)
         previous_object_access(access, class_id, object_id, sub_id, arg);
-    if (access == OAT_FUNCTION_EXECUTE && AmRegularBackendProcess() &&
-        (debug_query_string == NULL || !message_observed || !message_watch_live))
+    if (access != OAT_FUNCTION_EXECUTE || !AmRegularBackendProcess())
+        return;
+    if (debug_query_string != NULL && message_watch_live)
     {
-        txa_observe_message();
-        txa_other_statement();
+        message_folded = true;
+        if (message_observed || txa_dml_function_allowed(object_id))
+            return;
     }
-}
-
-static PlannedStmt *
-txa_planner(Query *query, const char *query_string, int cursor_options,
-            ParamListInfo bound_params, ExplainState *es)
-{
     txa_observe_message();
-    txa_before_begin();
-    if (!capture.writing && (IsTransactionBlock() || result.pending))
-    {
-        txa_observe_between_writes();
-        if (capture.armed && capture.application_dml && capture.dml == NULL &&
-            txa_dml_command(query->commandType))
-        {
-            if (!txa_dml_query(query, query_string, true))
-                txa_other_statement();
-        }
-        else if (!(txa_ri_query_allowed(query)) &&
-                 !txa_call_allowed(txa_query_call(query)))
-            txa_other_statement();
-        txa_observe_between_writes();
-    }
-
-    if (previous_planner)
-        return previous_planner(query, query_string, cursor_options, bound_params, es);
-    return standard_planner(query, query_string, cursor_options, bound_params, es);
+    txa_other_statement();
 }
 
 static TxaCall
@@ -826,13 +994,15 @@ txa_executor_start(QueryDesc *desc, int eflags)
     }
     else if ((IsTransactionBlock() || result.pending) &&
              !(txa_ri_active() && txa_ri_plan(stmt, capture.dml->foreign_key_peers)) &&
-             !txa_call_allowed(txa_plan_call(stmt)))
+             !txa_call_allowed(message_folded ? TXA_CALL_OTHER : txa_plan_call(stmt)))
         txa_other_statement();
 
     if (previous_executor_start)
         previous_executor_start(desc, eflags);
     else
         standard_ExecutorStart(desc, eflags);
+    /* Functions that executor startup reports belong to this statement. */
+    message_folded = false;
 
     state = txa_tracked_dml(desc);
     if (state != NULL &&
@@ -846,6 +1016,8 @@ txa_executor_run(QueryDesc *desc, ScanDirection direction, uint64 count)
     TxaDmlState *state = txa_tracked_dml(desc);
     TxaCall saved_call = executing_call;
     Oid saved_function = executing_function;
+    TxaCall call = executing_call;
+    Oid function = InvalidOid;
 
     txa_observe_message();
     txa_before_begin();
@@ -868,18 +1040,28 @@ txa_executor_run(QueryDesc *desc, ScanDirection direction, uint64 count)
     }
 
     if (capture.writing || saved_call != TXA_CALL_OTHER || !ScanDirectionIsForward(direction))
-        executing_call = TXA_CALL_OTHER;
+        call = TXA_CALL_OTHER;
     else if (capture.explicit_begin || result.pending)
-        executing_call = txa_plan_call(desc->plannedstmt);
-    executing_function = InvalidOid;
-    if (executing_call != TXA_CALL_OTHER)
+        call = txa_plan_call(desc->plannedstmt);
+    if (call != TXA_CALL_OTHER)
     {
         TargetEntry *entry = linitial_node(TargetEntry,
                                             desc->plannedstmt->planTree->targetlist);
 
-        executing_function = castNode(FuncExpr, entry->expr)->funcid;
+        function = castNode(FuncExpr, entry->expr)->funcid;
     }
 
+    /* Without a change there is nothing to restore after an error. */
+    if (call == saved_call && function == saved_function)
+    {
+        if (previous_executor_run)
+            previous_executor_run(desc, direction, count);
+        else
+            standard_ExecutorRun(desc, direction, count);
+        return;
+    }
+    executing_call = call;
+    executing_function = function;
     PG_TRY();
     {
         if (previous_executor_run)
@@ -919,8 +1101,16 @@ txa_executor_finish(QueryDesc *desc)
 
     txa_observe_message();
     txa_before_begin();
-    if (state != NULL)
-        state->finishing = true;
+    if (state == NULL)
+    {
+        if (previous_executor_finish)
+            previous_executor_finish(desc);
+        else
+            standard_ExecutorFinish(desc);
+        message_folded = false;
+        return;
+    }
+    state->finishing = true;
 
     PG_TRY();
     {
@@ -931,12 +1121,13 @@ txa_executor_finish(QueryDesc *desc)
     }
     PG_FINALLY();
     {
-        if (state != NULL && capture.dml == state)
+        if (capture.dml == state)
             state->finishing = false;
     }
     PG_END_TRY();
+    message_folded = false;
 
-    if (state != NULL && capture.dml == state)
+    if (capture.dml == state)
     {
         if (capture.reason == TXA_REASON_NONE)
         {
@@ -1165,6 +1356,8 @@ txa_xact_callback(XactEvent event, void *arg)
     else if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT ||
              event == XACT_EVENT_PREPARE)
     {
+        /* Deferred triggers report their functions while COMMIT runs. */
+        message_folded = false;
         txa_clear_result();
         if (capture.armed)
         {
@@ -1236,8 +1429,6 @@ _PG_init(void)
     needs_fmgr_hook = txa_needs_fmgr;
     previous_fmgr = fmgr_hook;
     fmgr_hook = txa_fmgr;
-    previous_planner = planner_hook;
-    planner_hook = txa_planner;
     previous_executor_start = ExecutorStart_hook;
     ExecutorStart_hook = txa_executor_start;
     previous_executor_run = ExecutorRun_hook;

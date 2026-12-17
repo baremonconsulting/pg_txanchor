@@ -435,6 +435,57 @@ SELECT split_part(:'pl_token', ':', 3) = 'exact' AS folded_extended_exact;
 SELECT id, op FROM txa_pl_libpq WHERE id >= 30 ORDER BY id;
 SELECT pg_catalog.lo_unlink(31031) AS pl_large_object_removed;
 
+-- 19. TXA-33: without the planner hook, every Bind is classified when its
+--     message ends.  libpq cases, each in a new backend.  19: a named empty
+--     statement with an inet parameter is bound and closed ahead of BEGIN and
+--     arm in one pipeline segment; inet_in reaches no hook and reports no
+--     function execution, and the Bind still counts as an effect before arm.
+--     19b is the control with a Sync before BEGIN.  19c: a Bind that reuses a
+--     generic plan plans nothing; bound without an Execute between BEGIN and
+--     arm, it counts as a statement before arm.  Vacuum first, as in case 12.
+VACUUM (DISABLE_PAGE_SKIPPING);
+\set pl_result `:pl_client inet-bind-before-begin`
+SELECT :'pl_result' AS inet_bind_before_begin;
+\set pl_result `:pl_client inet-bind-synced-control`
+SELECT :'pl_result' AS inet_bind_synced_control;
+\set pl_result `:pl_client generic-bind-before-arm`
+SELECT :'pl_result' AS generic_bind_before_arm;
+
+-- 19d. An API call whose argument constant folding computes is not a
+--      controlled call: before arm it counts as an effect, after arm it makes
+--      the capture unsupported, and a take drops the pending result.  This
+--      holds for functions inside and outside the D5 allow-list, and when
+--      parse analysis has seen the message before planning.  19e: constant folding of an I/O conversion
+--      between proved types in an armed DML (a custom plan folds the bound
+--      value) keeps the capture exact.
+VACUUM (DISABLE_PAGE_SKIPPING);
+BEGIN;
+SELECT txanchor.arm(pg_catalog.upper('pl-folded-arm'));
+ROLLBACK;
+BEGIN;
+SELECT txanchor.arm(pg_catalog.reverse('mra-desrever-lp'));
+ROLLBACK;
+BEGIN \bind \g
+SELECT txanchor.arm(pg_catalog.lower($1)) \bind 'PL-FOLDED-ARM-EXTENDED' \g
+ROLLBACK;
+BEGIN;
+SELECT txanchor.arm('pl-folded-write');
+SELECT txanchor.capture_write('pl-folded-write', pg_catalog.upper('op'), 'payload');
+COMMIT;
+SELECT txanchor.take_commit_token('pl-folded-write') AS folded_write_take;
+BEGIN;
+SELECT txanchor.arm('pl-folded-take');
+COMMIT;
+SELECT txanchor.take_commit_token(pg_catalog.reverse('ekat-dedlof-lp')) AS folded_take;
+SELECT txanchor.take_commit_token('pl-folded-take') AS folded_take_after;
+BEGIN \bind \g
+SELECT txanchor.arm($1) \bind 'pl-folded-io' \g
+INSERT INTO txa_pl_libpq VALUES ($1, ($2::pg_catalog.int4)::pg_catalog.text) \bind 43 44 \g
+COMMIT \bind \g
+SELECT txanchor.take_commit_token($1) AS pl_token \bind 'pl-folded-io' \gset
+SELECT split_part(:'pl_token', ':', 3) = 'exact' AS folded_io_exact;
+SELECT id, op FROM txa_pl_libpq WHERE id = 43;
+
 SELECT id, op FROM txa_pl ORDER BY id;
 DROP TABLE txa_pl_deferred, txa_pl, txa_pl_libpq;
 DROP SEQUENCE txa_pl_seq;

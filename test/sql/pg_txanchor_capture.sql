@@ -126,5 +126,13 @@ SELECT txanchor.take_commit_token('reg-mismatch');
 
 SELECT txanchor.arm('implicit-request');
 
+-- TXA-33: an argument that constant folding computed through a function, here one outside
+-- the D5 allow-list, makes a call uncontrolled although the plan holds only a constant.
+BEGIN;
+SELECT txanchor.arm('reg-folded');
+SELECT txanchor.capture_write('reg-folded', pg_catalog.reverse('dedlof-po'), 'payload');
+COMMIT;
+SELECT txanchor.take_commit_token('reg-folded');
+
 DROP EXTENSION pg_txanchor CASCADE;
 DROP EXTENSION pg_walinspect;

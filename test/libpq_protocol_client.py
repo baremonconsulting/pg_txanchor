@@ -355,12 +355,30 @@ def raw_parse(sql, parameters):
                        b"\0\0\0\0" * parameters)
 
 
-def raw_bind(values):
-    """Bind the unnamed statement to the unnamed portal, all values and results as text."""
-    body = b"\0\0" + struct.pack("!HH", 0, len(values))
+def raw_parse_named(name, sql, types):
+    """Parse into a named statement with the given parameter type OIDs."""
+    body = name.encode() + b"\0" + sql.encode() + b"\0" + struct.pack("!H", len(types))
+    for oid in types:
+        body += struct.pack("!I", oid)
+    return raw_message(b"P", body)
+
+
+def raw_bind(values, statement="", portal=""):
+    """Bind a statement, by default the unnamed one, to a portal, by default the unnamed
+    one, all values and results as text."""
+    body = portal.encode() + b"\0" + statement.encode() + b"\0" + struct.pack("!HH", 0,
+                                                                              len(values))
     for value in values:
         body += struct.pack("!i", len(value)) + value
     return raw_message(b"B", body + struct.pack("!H", 0))
+
+
+def raw_close_portal(portal):
+    return raw_message(b"C", b"P" + portal.encode() + b"\0")
+
+
+def raw_close_statement(statement):
+    return raw_message(b"C", b"S" + statement.encode() + b"\0")
 
 
 def raw_execute(portal):
@@ -376,6 +394,7 @@ def raw_function_call(function, args):
 
 
 RAW_SYNC = raw_message(b"S")
+RAW_FLUSH = raw_message(b"H")
 RAW_FLUSH = raw_message(b"H")
 
 
@@ -543,23 +562,32 @@ def parse_before_named_begin(session):
     return "arm=%s take=%s" % (values[-1], taken)
 
 
-def domain_bind_before_begin(session, sync=False):
+def domain_bind_before_begin(session, sync=False, inet=False):
     """TXA-8: a Bind runs the input functions of its parameters before any hook,
     and the CHECK of a domain parameter can take an advisory lock there.  A named
     empty statement with such a parameter, which a simple-protocol statement no
     longer counts as unproved, is bound and closed, and BEGIN and arm follow in
     one pipeline segment.  With sync, a Sync ends the transaction of the Bind
-    first (control)."""
-    request = "pl-libpq-domain-bind-synced" if sync else "pl-libpq-domain-bind"
+    first (control).  TXA-33: with inet the parameter is an inet, whose input
+    function reaches no hook and reports no function execution; the Bind still
+    counts as an effect before arm."""
+    kind = "inet" if inet else "domain"
+    request = "pl-libpq-%s-bind%s" % (kind, "-synced" if sync else "")
     load(session)
-    domain = int(session.simple("domain oid",
-                                "SELECT 'txa_pl_lock_d'::pg_catalog.regtype::pg_catalog.oid"))
+    if inet:
+        parameter_type, value = INETOID, "192.0.2.1"
+        warm = "SELECT '192.0.2.1'::pg_catalog.inet"
+    else:
+        parameter_type, value = int(session.simple(
+            "domain oid", "SELECT 'txa_pl_lock_d'::pg_catalog.regtype::pg_catalog.oid")), "32"
+        warm = "SELECT '32'::txa_pl_lock_d"
     # Warm this new backend's caches, so that no cold catalogue lookup writes
     # WAL before arm and refuses it for another reason.
-    session.simple("warm", "SELECT '32'::txa_pl_lock_d")
-    session.parse("parse empty", "pl_domain_empty", "", [domain])
+    session.simple("warm", warm)
+    statement = "pl_%s_empty" % kind
+    session.parse("parse empty", statement, "", [parameter_type])
     session.simple("simple statement", "SELECT 1")
-    bind = [send_prepared("pl_domain_empty", ["32"]), send_close("pl_domain_empty")]
+    bind = [send_prepared(statement, [value]), send_close(statement)]
     begin = [send_params("BEGIN", []), send_params("SELECT txanchor.arm($1)", [request])]
     if sync:
         session.pipeline("bind and close", bind)
@@ -569,6 +597,55 @@ def domain_bind_before_begin(session, sync=False):
     session.simple("rollback", "ROLLBACK")
     taken = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
     return "arm=%s take=%s" % (values[-1], taken)
+
+
+def bind_before_first_hook(session, sync=False):
+    """TXA-33, for a server with pg_txanchor in shared_preload_libraries: the
+    connection's first messages Parse a named empty statement with an inet
+    parameter, bind it into a named portal and close the statement; no hook sees
+    them.  A simple-protocol BEGIN joins their transaction.  The first message end
+    that the library observes classifies every portal, and the Bind of the inet
+    parameter counts as an effect before arm.  With sync a Sync ends that
+    transaction first and drops the portal (control)."""
+    request = "pl-libpq-first-bind%s" % ("-synced" if sync else "")
+    raw = RawProtocol(session)
+    raw.send("bind", raw_parse_named("pl_first_empty", "", [INETOID]),
+             raw_bind([b"192.0.2.1"], "pl_first_empty", "pl_first_portal"),
+             raw_close_statement("pl_first_empty"), RAW_SYNC if sync else RAW_FLUSH)
+    raw.until("bind", b"Z" if sync else b"3")
+    session.simple("begin", "BEGIN")
+    armed = session.simple("arm", "SELECT txanchor.arm('%s')" % request)
+    session.simple("rollback", "ROLLBACK")
+    taken = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+    return "arm=%s take=%s" % (armed, taken)
+
+
+def generic_bind_before_arm(session):
+    """TXA-33: a Bind that reuses a generic plan plans nothing and, for a DML
+    statement, starts no executor.  Bound without an Execute between a
+    simple-protocol BEGIN and arm, it counts as a statement before arm.  libpq
+    cannot send a Bind without an Execute, so the messages go to the connection's
+    socket directly."""
+    request = "pl-libpq-generic-bind"
+    load(session)
+    session.simple("generic plans", "SET plan_cache_mode = force_generic_plan")
+    session.parse("parse delete", "pl_generic_delete",
+                  "DELETE FROM txa_pl_libpq WHERE id = $1", [])
+    # Build the generic plan in a transaction of its own; it deletes nothing.
+    session.execute_prepared("plan delete", "pl_generic_delete", ["-1"])
+    # Warm this new backend's caches, so that no cold catalogue lookup writes
+    # WAL before arm and refuses it for another reason.
+    session.simple("warm table", "SELECT count(*) FROM txa_pl_libpq")
+    session.simple("begin", "BEGIN")
+    raw = RawProtocol(session)
+    raw.send("bind delete", raw_bind([b"-1"], "pl_generic_delete"), raw_close_portal(""),
+             RAW_SYNC)
+    raw.until("bind delete", b"Z")
+    armed = session.simple("arm", "SELECT txanchor.arm('%s')" % request)
+    session.simple("rollback", "ROLLBACK")
+    taken = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+    session.simple("deallocate", "DEALLOCATE pl_generic_delete")
+    return "arm=%s take=%s" % (armed, taken)
 
 
 LOID = 31031
@@ -766,9 +843,14 @@ CASES = {
     "parse-before-named-begin": parse_before_named_begin,
     "domain-bind-before-begin": domain_bind_before_begin,
     "domain-bind-synced-control": lambda s: domain_bind_before_begin(s, sync=True),
+    "inet-bind-before-begin": lambda s: domain_bind_before_begin(s, inet=True),
+    "inet-bind-synced-control": lambda s: domain_bind_before_begin(s, sync=True, inet=True),
+    "generic-bind-before-arm": generic_bind_before_arm,
     # For a one-off check on a server with pg_txanchor in shared_preload_libraries.
     "preload-empty-before-simple-begin": lambda s: before_simple_begin(s, EMPTY_BOUND, None,
                                                                        first="parse"),
+    "preload-bind-before-first-hook": bind_before_first_hook,
+    "preload-bind-before-first-hook-synced": lambda s: bind_before_first_hook(s, sync=True),
     "fastpath-after-arm": lambda s: fastpath_in_transaction(s, 30, "armed"),
     "fastpath-pending-result": lambda s: fastpath_in_transaction(s, 31, "pending"),
     "fastpath-own-transaction": lambda s: fastpath_in_transaction(s, 32, "own"),
@@ -783,7 +865,8 @@ CASES = {
 }
 
 # Cases whose messages go to the socket directly need a connection without encryption.
-RAW_CASES = {"fastpath-before-extended-begin"}
+RAW_CASES = {"fastpath-before-extended-begin", "generic-bind-before-arm",
+             "preload-bind-before-first-hook", "preload-bind-before-first-hook-synced"}
 
 
 def main():

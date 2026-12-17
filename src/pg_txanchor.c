@@ -165,6 +165,15 @@ static bool message_watch_started;
 static bool message_watch_live;
 static bool message_observed;
 static bool message_folded;
+
+/*
+ * Whether arm found the parameter types of every named prepared statement
+ * proved, with no CachedPlanSource other than the unnamed statement's created
+ * since (txa_new_plan_source clears it).  DEALLOCATE and Close only remove
+ * statements, so a proved verdict stays proved until a statement is prepared
+ * or parsed; an unproved verdict is not kept.
+ */
+static bool prepared_proved;
 static MemoryContext plan_source_mark;
 static MemoryContextCallback message_child_callback;
 static MemoryContextCallback message_end_callback;
@@ -517,6 +526,38 @@ txa_unobserved_parse(void)
     }
 }
 
+/*
+ * Whether a CachedPlanSource belongs to the unnamed statement.  In PostgreSQL
+ * 19.0, exec_parse_message analyses an unnamed statement in a context named
+ * "unnamed prepared statement", which CompleteCachedPlan makes a child of the
+ * plan source; a named statement, PREPARE and SPI get a "CachedPlanQuery"
+ * child instead.
+ */
+static bool
+txa_unnamed_plan_source(MemoryContext source)
+{
+    MemoryContext child;
+
+    for (child = source->firstchild; child != NULL; child = child->nextchild)
+    {
+        if (strcmp(child->name, "unnamed prepared statement") == 0)
+            return true;
+    }
+    return false;
+}
+
+/*
+ * Whether every named prepared statement has proved parameter types, from
+ * the kept verdict when there is one.
+ */
+static bool
+txa_prepared_statements_proved(void)
+{
+    if (!prepared_proved)
+        prepared_proved = txa_dml_prepared_parameters();
+    return prepared_proved;
+}
+
 /* Whether any CachedPlanSource was saved since the previous call. */
 static bool
 txa_new_plan_source(void)
@@ -531,10 +572,15 @@ txa_new_plan_source(void)
         {
             /* The mark is always a child; a lost mark is a change too. */
             found = true;
+            prepared_proved = false;
             break;
         }
         if (strcmp(context->name, "CachedPlanSource") == 0)
+        {
             found = true;
+            if (!txa_unnamed_plan_source(context))
+                prepared_proved = false;
+        }
     }
     /* New children go first, so move the mark to the front again. */
     if (CacheMemoryContext->firstchild != plan_source_mark)
@@ -1184,6 +1230,7 @@ txa_process_utility(PlannedStmt *stmt, const char *query_string,
 {
     Node *node = stmt->utilityStmt;
     bool begin = txa_begin_statement(node);
+    bool block_before = IsTransactionBlock();
 
     txa_observe_message();
     if (!begin)
@@ -1216,7 +1263,7 @@ txa_process_utility(PlannedStmt *stmt, const char *query_string,
     if (begin && !capture.explicit_begin && context == PROCESS_UTILITY_TOPLEVEL &&
         IsTransactionBlock() && GetCurrentTransactionNestLevel() == 1)
     {
-        XLogRecPtr before = XactLastRecEnd;
+        bool simple = txa_simple_protocol_portal();
 
         capture.explicit_begin = true;
         /*
@@ -1225,14 +1272,17 @@ txa_process_utility(PlannedStmt *stmt, const char *query_string,
          * extended-protocol BEGIN qualifies only when no unproved
          * protocol-level Parse, seen by a hook or found after its message,
          * has happened since the last simple-protocol statement, so the
-         * unnamed statement is proved too.
+         * unnamed statement is proved too.  BEGIN must be the only statement
+         * of its text: a Parse holds one statement, and exec_simple_query
+         * opens an implicit block before each statement of a longer string,
+         * so a simple-protocol BEGIN outside a block is alone; inside one
+         * (a longer string, or pipelined messages before it) its text is
+         * parsed again.  arm checks the named prepared statements.
          */
         capture.protocol_proved = ActivePortal != NULL &&
-                                  (txa_simple_protocol_portal() ||
-                                   !unproved_parse_since_simple) &&
-                                  txa_dml_single_statement(query_string) &&
-                                  txa_dml_prepared_parameters() &&
-                                  XactLastRecEnd == before;
+                                  (simple || !unproved_parse_since_simple) &&
+                                  (!simple || !block_before ||
+                                   txa_dml_single_statement(query_string));
 
         /*
          * A simple-protocol BEGIN has also dropped the unnamed statement, so
@@ -1468,7 +1518,8 @@ txa_arm(FunctionCallInfo fcinfo, bool application_dml, bool token_v2)
     if (capture.armed)
         PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:ALREADY_ARMED"));
     if (application_dml && (!capture.protocol_proved || ActivePortal == NULL ||
-                            !txa_dml_single_statement(ActivePortal->sourceText)))
+                            !txa_dml_single_statement(ActivePortal->sourceText) ||
+                            !txa_prepared_statements_proved()))
         PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:PROTOCOL_UNPROVED"));
     /* Catalog lookups can prune a page without assigning an XID. */
     if (capture.prearm_effect_seen ||

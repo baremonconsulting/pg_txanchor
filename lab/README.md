@@ -62,24 +62,25 @@ PG_CONFIG=/path/to/pg_config CANARY_ROOT=/tmp/log-scan-canary ./lab/verify_log_s
 On an operator-provisioned direct connection, preload the probe with a standalone
 simple-query `SELECT txanchor.probe_version()`. Send each command as a separate statement.
 Start the transaction with a simple-query `BEGIN`, or with an extended-protocol
-`BEGIN` when no protocol-level Parse has declared or inferred an unsupported
-parameter type since the backend's last simple-query statement. `arm` then
-qualifies only while no named prepared statement has an unsupported parameter
-type. A backend that
-loaded the library through the extended protocol has not seen the earlier
-Parses, so it must run one simple-query statement first. The same applies to a
-load through `session_preload_libraries` or `local_preload_libraries`. A
-preload through `shared_preload_libraries` or a load by a simple-query
-statement needs nothing more. A Parse of an empty or comment-only statement
-counts as unproved, with or without parameters, because PostgreSQL keeps its
-declared parameter types without parse analysis and the extension cannot see
-them: it blocks an extended `BEGIN` until the next simple-query statement, and
-inside a transaction armed for application writes it makes the capture
-unsupported. A client that
-checks its connection with an empty extended-protocol statement must therefore
-run a simple-query statement before the next extended `BEGIN`. The probe
-supports bound parameters and cached DML plans when it can verify the original
-statement, the resolved parameter types and the executed target.
+`BEGIN`. The extension sees no Parse: it learns the parameter types of the
+unnamed statement only from a Bind of it. `arm` therefore qualifies only while
+no named prepared statement has an unsupported parameter type and no unnamed
+statement, including an empty or comment-only one, waits unbound: a Bind with
+supported parameter types proves it, and the next unnamed Parse, a Close or a
+simple-query statement removes it. An unnamed statement removed between `BEGIN`
+and `arm` without a Bind makes `arm` return `UNSUPPORTED:PROTOCOL_UNPROVED` too.
+A backend that loaded the library through the extended protocol has not seen the
+earlier Parses, so it must run one simple-query statement first. The same
+applies to a load through `session_preload_libraries` or
+`local_preload_libraries`. A preload through `shared_preload_libraries` or a
+load by a simple-query statement needs nothing more. A client that checks its
+connection with an empty extended-protocol statement must bind it, replace it
+with another unnamed statement or run a simple-query statement before `BEGIN`.
+After `arm`, a Parse alone runs nothing and changes nothing; a Bind is judged
+with the statement it binds, and one with an unsupported parameter type makes
+the capture unsupported. The probe supports bound parameters and cached DML
+plans when it can verify the original statement, the resolved parameter types
+and the executed target.
 
 A client can pipeline `BEGIN` with `arm` and `COMMIT` with `take_commit_token`,
 one statement per Parse, so that capture adds no network exchange. If the

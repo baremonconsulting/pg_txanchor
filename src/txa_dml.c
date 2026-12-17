@@ -129,40 +129,6 @@ txa_declared_types(const Oid *types, int count)
     return true;
 }
 
-/*
- * The PG19.0 wire Parse path installs VarParamState in parse_param.c.
- * Read it only on the client's original source during core variable-param
- * analysis. The fixed-param path reuses already checked declarations.
- */
-bool
-txa_dml_parse_parameters(ParseState *pstate)
-{
-    struct
-    {
-        Oid **types;
-        int *count;
-    } declared;
-
-    if (pstate->parentParseState != NULL || pstate->p_pre_columnref_hook != NULL ||
-        pstate->p_post_columnref_hook != NULL)
-        return false;
-    if (pstate->p_paramref_hook == NULL && pstate->p_coerce_param_hook == NULL)
-        return pstate->p_ref_hook_state == NULL;
-    if (pstate->p_paramref_hook == core_fixed_paramref &&
-        pstate->p_coerce_param_hook == NULL)
-        return pstate->p_ref_hook_state != NULL;
-    if (pstate->p_paramref_hook != core_variable_paramref ||
-        pstate->p_coerce_param_hook != core_variable_coerce ||
-        pstate->p_sourcetext == NULL || pstate->p_sourcetext != debug_query_string ||
-        pstate->p_ref_hook_state == NULL)
-        return false;
-
-    memcpy(&declared, pstate->p_ref_hook_state, sizeof(declared));
-    if (declared.types == NULL || declared.count == NULL)
-        return false;
-    return txa_declared_types(*declared.types, *declared.count);
-}
-
 static bool
 txa_prepared_parameter_array(const ArrayType *types)
 {
@@ -798,29 +764,6 @@ txa_range_table(List *table, Index target)
     return true;
 }
 
-bool
-txa_dml_query(Query *query, const char *source, bool rewritten)
-{
-    RangeTblEntry *target;
-
-    if (!txa_dml_command(query->commandType) || query->querySource != QSRC_ORIGINAL ||
-        !query->canSetTag || query->resultRelation <= 0 ||
-        query->resultRelation > list_length(query->rtable) ||
-        query->hasModifyingCTE || query->cteList != NIL || query->hasSubLinks ||
-        query->hasAggs || query->hasWindowFuncs || query->hasTargetSRFs ||
-        query->hasRowSecurity || query->onConflict != NULL ||
-        query->withCheckOptions != NIL || query->rowMarks != NIL ||
-        !txa_range_table(query->rtable, query->resultRelation))
-        return false;
-    target = rt_fetch(query->resultRelation, query->rtable);
-    return target->rtekind == RTE_RELATION &&
-           txa_source_target(source, query->commandType, target->relid) &&
-           txa_expression((Node *) query->targetList) &&
-           txa_expression((Node *) query->returningList) &&
-           txa_expression(query->jointree->quals) &&
-           (!rewritten || txa_relation(target->relid, query->commandType, NULL));
-}
-
 static bool
 txa_scan_plan(Plan *plan, Index target)
 {
@@ -988,17 +931,6 @@ txa_ri_relations(List *table, List *peers)
         }
     }
     return found;
-}
-
-/* Called only inside an approved core RI trigger during ExecutorFinish. */
-bool
-txa_ri_query(Query *query, List *peers)
-{
-    return query->commandType == CMD_SELECT && !query->hasModifyingCTE &&
-           !query->hasSubLinks && query->cteList == NIL && !query->hasRowSecurity &&
-           txa_ri_relations(query->rtable, peers) &&
-           txa_expression((Node *) query->targetList) &&
-           txa_expression(query->jointree->quals);
 }
 
 bool

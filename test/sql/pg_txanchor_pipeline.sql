@@ -492,7 +492,8 @@ SELECT id, op FROM txa_pl_libpq WHERE id = 43;
 --     parsed after it, and an unproved one is computed again.  20b: a statement
 --     closed between BEGIN and arm, never bound, ran nothing and no longer
 --     blocks arm.  20c: a simple-protocol BEGIN in a multi-statement string
---     stays unproved.
+--     stays unproved; the statement after it also counts as an effect before
+--     arm, but PROTOCOL_UNPROVED is checked first.
 BEGIN;
 SELECT txanchor.arm('pl-cache-first');
 ROLLBACK;

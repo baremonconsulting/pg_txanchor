@@ -59,8 +59,13 @@ PG_CONFIG=/path/to/pg_config CANARY_ROOT=/tmp/log-scan-canary ./lab/verify_log_s
 
 ## Exact capture protocol
 
-On an operator-provisioned direct connection, preload the probe with a standalone
-simple-query `SELECT txanchor.probe_version()`. Send each command as a separate statement.
+On an operator-provisioned direct connection, preload the probe with a
+standalone simple-query `SELECT txanchor.probe_version()`. Send each command as
+a separate statement. Pass the arguments of an API call by position, as untyped
+string literals or as parameters. The extension sees neither parse analysis nor
+planning, so it judges a call by its text as well: a call with another argument,
+such as a cast, an expression or a function call, a call through another
+function, and a text with a backslash before a quote count as another statement.
 Start the transaction with a simple-query `BEGIN`, or with an extended-protocol
 `BEGIN`. The extension sees no Parse: it learns the parameter types of the
 unnamed statement only from a Bind of it. `arm` therefore qualifies only while
@@ -76,11 +81,12 @@ applies to a load through `session_preload_libraries` or
 load by a simple-query statement needs nothing more. A client that checks its
 connection with an empty extended-protocol statement must bind it, replace it
 with another unnamed statement or run a simple-query statement before `BEGIN`.
-After `arm`, a Parse alone runs nothing and changes nothing; a Bind is judged
-with the statement it binds, and one with an unsupported parameter type makes
-the capture unsupported. The probe supports bound parameters and cached DML
-plans when it can verify the original statement, the resolved parameter types
-and the executed target.
+After `arm`, a Parse executes no statement and does not count by itself. A Bind
+is judged with the statement it binds, and one with an unsupported parameter
+type makes the capture unsupported, as does a function that is not built in,
+such as the input function of a type, when parse analysis or a Bind runs it. The
+probe supports bound parameters and cached DML plans when it can verify the
+original statement, the resolved parameter types and the executed target.
 
 A client can pipeline `BEGIN` with `arm` and `COMMIT` with `take_commit_token`,
 one statement per Parse, so that capture adds no network exchange. If the
@@ -96,7 +102,11 @@ a simple-query `BEGIN` sent after extended-protocol messages that had no Sync.
 A statement whose transaction a `COMMIT` or `ROLLBACK` ends before `BEGIN`
 does not count. The refusal covers only what the extension observes. It misses
 an Execute of a cursor held from an earlier transaction; only the Sync before
-`BEGIN` excludes it.
+`BEGIN` excludes it. Before `arm`, it also misses C code that a superuser
+installed for a data type, such as the input or typmod function of a base type,
+when parse analysis runs it in the transaction of `arm` for a named Parse after
+`BEGIN`, or for a Describe that analyses a prepared statement again after an
+invalidation.
 
 ```sql
 BEGIN;

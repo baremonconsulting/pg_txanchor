@@ -19,7 +19,6 @@
 #include "funcapi.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/readfuncs.h"
-#include "parser/parse_param.h"
 #include "parser/parser.h"
 #include "parser/parsetree.h"
 #include "tcop/tcopprot.h"
@@ -34,44 +33,26 @@
 
 #include "txa_dml.h"
 
-static ParseParamRefHook core_fixed_paramref;
-static ParseParamRefHook core_variable_paramref;
-static CoerceParamHook core_variable_coerce;
-
 /*
  * Whether the server reports the server_version_num of the release this build is for.
- * Capture relies on internals of that release: VarParamState and the node shapes that the
- * D5 checks read, the memory contexts of a message and of a saved plan, where a
- * transaction takes its start time and when a function call reaches object_access_hook.
- * The read functions rely on the order in which recovery publishes replay positions. Each
- * of them is reviewed again for a new minor release. On another release _PG_init()
- * installs no hook and arm(), validate() and history() refuse.
+ * Capture relies on internals of that release: the node shapes that the D5 checks read;
+ * the grammar's shape of an API call, and backslash_quote as the only setting that changes
+ * how the lexer reads a text; the memory contexts of a message, of a saved plan
+ * (CachedPlanSource, "unnamed prepared statement") and of the portals (TopPortalContext,
+ * PortalHoldContext), with new children linked first; the reset of MessageContext at the
+ * top of the main loop; where ActivePortal is set, and that a portal's statements were
+ * parsed as whole statements from its text; which statements a failed block binds;
+ * that inlining a SQL function records it in the plan and skips a function that needs the
+ * fmgr hook; where a transaction takes its start time; and when a function call reaches
+ * object_access_hook. The read functions rely on the order in which recovery publishes
+ * replay positions. Each of them is reviewed again for a new minor release. On another
+ * release _PG_init() installs no hook and arm(), validate() and history() refuse.
  */
 bool
 txa_dml_server_qualified(const char **server_version)
 {
     *server_version = GetConfigOption("server_version_num", true, false);
     return *server_version != NULL && strcmp(*server_version, CppAsString2(PG_VERSION_NUM)) == 0;
-}
-
-/* Call only after txa_dml_server_qualified() returned true. */
-void
-txa_dml_init(void)
-{
-    ParseState *pstate;
-    Oid *types = NULL;
-    int count = 0;
-
-    /* The setup functions expose the identities of the core static callbacks. */
-    pstate = make_parsestate(NULL);
-    setup_parse_fixed_parameters(pstate, NULL, 0);
-    core_fixed_paramref = pstate->p_paramref_hook;
-    pfree(pstate->p_ref_hook_state);
-    setup_parse_variable_parameters(pstate, &types, &count);
-    core_variable_paramref = pstate->p_paramref_hook;
-    core_variable_coerce = pstate->p_coerce_param_hook;
-    pfree(pstate->p_ref_hook_state);
-    free_parsestate(pstate);
 }
 
 bool
@@ -154,11 +135,10 @@ txa_prepared_parameter_array(const ArrayType *types)
 }
 
 /*
- * A simple BEGIN drops PostgreSQL's unnamed statement; an extended BEGIN
- * relies on pg_txanchor.c's unproved_parse_since_simple for it.  A client can
- * still bind a named statement without executing it, so check existing
- * declarations, including unused parameters, before any application effects
- * can qualify.
+ * pg_txanchor.c tracks the unnamed statement (unnamed_unproved).  A client can
+ * bind a named statement without executing it, so arm checks the declared
+ * parameter types of every named statement, including unused parameters,
+ * before any application effects can qualify.
  */
 bool
 txa_dml_prepared_parameters(void)
@@ -214,8 +194,9 @@ cleanup:
 }
 
 /*
- * Check identities before planner evaluation and again on the executed plan.
- * Volatility markings alone cannot certify effects or type support.
+ * Check the identity of a function in an executed plan, or of one that the
+ * planner calls to fold an expression.  Volatility markings alone cannot
+ * certify effects or type support.
  */
 static bool
 txa_function(Oid function)

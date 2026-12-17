@@ -20,6 +20,7 @@
 #include "fmgr.h"
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
+#include "parser/parser.h"
 #include "parser/parsetree.h"
 #include "parser/scansup.h"
 #include "tcop/pquery.h"
@@ -32,6 +33,7 @@
 #include "utils/portal.h"
 #include "utils/rel.h"
 #include "utils/relcache.h"
+#include "utils/syscache.h"
 #include "utils/timestamp.h"
 
 #include "txa_dml.h"
@@ -149,9 +151,11 @@ static bool unproved_parse_since_simple;
  * are known only once a Bind of it has run their input functions.  The
  * message watch finds its CachedPlanSource when the Parse ends and tracks it
  * here until PostgreSQL drops it; unnamed_unproved stays set until a Bind of
- * it shows proved parameter types.  While set, arm is unproved.  This shapes
- * verdicts only: every Bind is classified when its message ends, so a
- * statement that is never bound runs no input function.
+ * it shows proved parameter types.  While set, arm is unproved.  This also
+ * keeps arm from qualifying after an unnamed Parse whose analysis ran a type's
+ * input function: by arm the statement is still unbound, or its Bind counted
+ * as a statement, or dropping it cleared protocol_proved.  No such state
+ * follows a named Parse (see lab/README.md).
  */
 static MemoryContext unnamed_source;
 static bool unnamed_unproved;
@@ -172,6 +176,23 @@ static bool preloaded;
 static bool message_watch_started;
 static bool message_watch_live;
 static bool message_folded;
+
+/*
+ * The last statement texts that txa_call_source() found to be plain API
+ * calls, replaced in turn, and the context in which it parses a text.  A
+ * client that prepares its calls alternates between a few texts.
+ */
+#define TXA_CALL_TEXTS 4
+
+typedef struct TxaCallText
+{
+    size_t length;
+    char text[1024];
+} TxaCallText;
+
+static TxaCallText call_texts[TXA_CALL_TEXTS];
+static int call_text_next;
+static MemoryContext call_text_context;
 
 /*
  * Whether arm found the parameter types of every named prepared statement
@@ -383,9 +404,10 @@ txa_capture_relation_is_exact(Relation relation, Oid extension_oid)
 }
 
 /*
- * Accept a scalar SELECT of the installed API with literal/extern text
- * parameters only. Use both the unplanned expression (before folding can
- * execute expressions) and the executed plan (including cached plans).
+ * Recognize a call of the installed API in a plan's target list: one call
+ * with constants or external parameters of type text for arguments.  The
+ * plan cannot show what parse analysis and the planner ran to produce those
+ * constants: see txa_call_source().
  */
 static TxaCall
 txa_target_call(List *targetlist)
@@ -632,7 +654,9 @@ txa_next_word(const char **text, char *word, const char *expected)
  * modes separated by commas or blanks, with empty statements around it.  The
  * text of a saved plan need not parse as a statement on its own (PL/pgSQL
  * saves expressions and assignments), so this never calls the parser, which
- * could raise an error here.  Any text it does not recognise counts.
+ * could raise an error here.  Any text it does not recognise counts.  A
+ * PL/pgSQL text that it takes for BEGIN does no harm: PL/pgSQL saves its plans
+ * while a function runs, in a statement that the hooks have counted already.
  */
 static bool
 txa_begin_text(const char *source)
@@ -836,12 +860,6 @@ txa_portal_armed_dml(Portal portal)
 }
 
 /*
- * Classify a portal that a message created and left behind; before BEGIN and
- * in a block this is how a Bind without an Execute is counted.  A portal that
- * DECLARE or SPI created belongs to a statement that a hook classified
- * already, and classifying it again changes nothing.
- */
-/*
  * A Bind of the unnamed statement with proved parameter types proves the
  * statement: its parameter types never change.  Such a portal names no
  * prepared statement, holds a cached plan and a copy of the statement's text,
@@ -862,6 +880,12 @@ txa_unnamed_bound(Portal portal)
         unnamed_unproved = false;
 }
 
+/*
+ * Classify a portal that a message created and left behind; before BEGIN and
+ * in a block this is how a Bind without an Execute is counted.  A portal that
+ * DECLARE or SPI created belongs to a statement that a hook classified
+ * already, and classifying it again changes nothing.
+ */
 static void
 txa_classify_portal(Portal portal)
 {
@@ -941,8 +965,10 @@ txa_new_portals(bool classify)
             if (!classify)
             {
                 /*
-                 * In a failed block PostgreSQL binds only a COMMIT or
-                 * ROLLBACK, and without parameters (exec_bind_message).
+                 * In a failed block exec_bind_message binds only a COMMIT,
+                 * PREPARE TRANSACTION, ROLLBACK or ROLLBACK TO, and only
+                 * without parameters, so such a Bind can only prove the
+                 * unnamed statement.
                  */
                 if (portal != NULL && IsAbortedTransactionBlockState())
                     txa_unnamed_bound(portal);
@@ -1114,8 +1140,9 @@ txa_fmgr(FmgrHookEventType event, FmgrInfo *function, Datum *arg)
  * Within the message of a statement, functions are reported while a Bind
  * reads its parameters (a domain's CHECK), while the planner folds constants
  * (evaluate_expr reaches ExecInitFunc) and while a portal starts or runs.
- * PostgreSQL 19.0 sets ActivePortal only in PortalStart, PortalRun and
- * PortalRunFetch, and restores it when they return or fail.  A portal that
+ * PostgreSQL 19.0 sets ActivePortal only in PortalStart, PortalRun,
+ * PortalRunFetch and PersistHoldablePortal, and restores it when they return
+ * or fail.  A portal that
  * starts or runs executes a statement that ExecutorStart or ProcessUtility
  * has classified, so the functions it reports need nothing more.  Any other
  * function runs before the next statement of the message is classified, and
@@ -1163,6 +1190,138 @@ txa_plan_call(PlannedStmt *stmt)
         ((Result *) plan)->resconstantqual != NULL)
         return TXA_CALL_OTHER;
     return txa_target_call(plan->targetlist);
+}
+
+/*
+ * Whether a raw statement is one SELECT of one function call whose arguments
+ * are untyped string literals or parameters, by position.  Parse analysis runs
+ * nothing for such a call but the input function of text.
+ */
+static bool
+txa_plain_call(Node *node)
+{
+    SelectStmt *select;
+    ResTarget *target;
+    FuncCall *call;
+    ListCell *cell;
+
+    if (!IsA(node, SelectStmt))
+        return false;
+    select = (SelectStmt *) node;
+    if (select->op != SETOP_NONE || select->distinctClause != NIL ||
+        select->intoClause != NULL || select->fromClause != NIL ||
+        select->whereClause != NULL || select->groupClause != NIL ||
+        select->havingClause != NULL || select->windowClause != NIL ||
+        select->valuesLists != NIL || select->sortClause != NIL ||
+        select->limitOffset != NULL || select->limitCount != NULL ||
+        select->lockingClause != NIL || select->withClause != NULL ||
+        list_length(select->targetList) != 1)
+        return false;
+    target = linitial_node(ResTarget, select->targetList);
+    if (target->indirection != NIL || !IsA(target->val, FuncCall))
+        return false;
+    call = (FuncCall *) target->val;
+    if (call->agg_order != NIL || call->agg_filter != NULL || call->over != NULL ||
+        call->agg_within_group || call->agg_star || call->agg_distinct ||
+        call->func_variadic)
+        return false;
+    foreach(cell, call->args)
+    {
+        Node *arg = lfirst(cell);
+
+        if (IsA(arg, A_Const) && IsA(&((A_Const *) arg)->val, String))
+            continue;
+        if (!IsA(arg, ParamRef))
+            return false;
+    }
+    return true;
+}
+
+/*
+ * No hook of this extension runs during parse analysis or planning, and the
+ * plan of an API call shows only the constants they leave.  On the way they
+ * can run code for an argument: the input or typmod function of a typed
+ * literal, a SQL function that the planner inlines, a planner support
+ * function, the comparison behind GREATEST or a subscripting handler.  A
+ * function that the planner evaluates reports itself (txa_object_access), but
+ * these do not.  So a call qualifies only when its own text leaves parse
+ * analysis nothing to run but the input function of text (txa_plain_call),
+ * and when its plan names no function but the call's that is not built in,
+ * which is what a SQL function inlined around the call would leave.
+ *
+ * Only a statement of the active portal qualifies.  PostgreSQL parsed its
+ * text as a whole statement, so the text parses again without an error,
+ * which need not hold for a statement that a function runs: PL/pgSQL parses
+ * an expression in a mode of its own.  Such a statement counts here, and the
+ * statement around it has counted already.  The text must also read the same
+ * as when PostgreSQL parsed it.  Only backslash_quote and the client encoding
+ * change how the lexer reads a text, and only at a backslash before a quote,
+ * so such a text does not qualify.  The last few texts that qualified are
+ * kept, so the prepared calls of a client are not parsed again.
+ */
+static bool
+txa_call_source(QueryDesc *desc)
+{
+    PlannedStmt *stmt = desc->plannedstmt;
+    FuncExpr *call;
+    uint32 hash;
+    ListCell *cell;
+    const char *text;
+    size_t length;
+    List *raw;
+    bool plain;
+    MemoryContext old_context;
+
+    if (ActivePortal == NULL || desc->sourceText == NULL ||
+        desc->sourceText != ActivePortal->sourceText ||
+        !list_member_ptr(ActivePortal->stmts, stmt) || stmt->stmt_location < 0 ||
+        (size_t) stmt->stmt_location > strlen(desc->sourceText))
+        return false;
+
+    call = castNode(FuncExpr,
+                    linitial_node(TargetEntry, stmt->planTree->targetlist)->expr);
+    hash = GetSysCacheHashValue1(PROCOID, ObjectIdGetDatum(call->funcid));
+    foreach(cell, stmt->invalItems)
+    {
+        PlanInvalItem *item = lfirst_node(PlanInvalItem, cell);
+
+        if (item->cacheId == PROCOID && item->hashValue != hash)
+            return false;
+    }
+
+    text = desc->sourceText + stmt->stmt_location;
+    length = stmt->stmt_len > 0 ? strnlen(text, stmt->stmt_len) : strlen(text);
+    for (size_t i = 1; i < length; i++)
+    {
+        if (text[i] == '\'' && text[i - 1] == '\\')
+            return false;
+    }
+    if (length == 0)
+        return false;
+    for (int i = 0; i < TXA_CALL_TEXTS; i++)
+    {
+        if (call_texts[i].length == length && memcmp(call_texts[i].text, text, length) == 0)
+            return true;
+    }
+
+    if (call_text_context == NULL)
+        call_text_context = AllocSetContextCreate(TopMemoryContext,
+                                                  "TXAnchor call text",
+                                                  ALLOCSET_SMALL_SIZES);
+    old_context = MemoryContextSwitchTo(call_text_context);
+    raw = raw_parser(pnstrdup(text, length), RAW_PARSE_DEFAULT);
+    plain = list_length(raw) == 1 && txa_plain_call(linitial_node(RawStmt, raw)->stmt);
+    MemoryContextSwitchTo(old_context);
+    MemoryContextReset(call_text_context);
+    if (plain && length <= sizeof(call_texts[0].text))
+    {
+        TxaCallText *entry = &call_texts[call_text_next];
+
+        memcpy(entry->text, text, length);
+        entry->length = length;
+        call_text_next = (call_text_next + 1) % TXA_CALL_TEXTS;
+    }
+    return plain;
 }
 
 static TxaDmlState *
@@ -1235,7 +1394,8 @@ txa_executor_start(QueryDesc *desc, int eflags)
     }
     else if ((IsTransactionBlock() || result.pending) &&
              !(txa_ri_active() && txa_ri_plan(stmt, capture.dml->foreign_key_peers)) &&
-             !txa_call_allowed(message_folded ? TXA_CALL_OTHER : txa_plan_call(stmt)))
+             !(txa_call_allowed(message_folded ? TXA_CALL_OTHER : txa_plan_call(stmt)) &&
+               txa_call_source(desc)))
         txa_other_statement();
 
     if (previous_executor_start)
@@ -1661,7 +1821,6 @@ _PG_init(void)
         return;
     }
     server_qualified = true;
-    txa_dml_init();
 
     /* A backend that loaded us mid-transaction must finish that transaction. */
     lifecycle_ready = !IsTransactionState();

@@ -390,6 +390,10 @@ def raw_close_statement(statement):
     return raw_message(b"C", b"S" + statement.encode() + b"\0")
 
 
+def raw_describe_statement(statement):
+    return raw_message(b"D", b"S" + statement.encode() + b"\0")
+
+
 def raw_execute(portal):
     return raw_message(b"E", portal.encode() + b"\0" + struct.pack("!i", 0))
 
@@ -679,6 +683,33 @@ def utility_bind_before_begin(session, sync=False):
     taken = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
     session.simple("deallocate", "DEALLOCATE pl_utility_set")
     return "arm=%s take=%s" % (armed, taken)
+
+
+def describe_before_begin(session, stale):
+    """A Describe of a prepared statement whose plan an
+    invalidation made stale analyses the statement again, and no hook of the
+    extension sees that analysis.  A Describe of a named SELECT precedes an
+    extended BEGIN and arm in one pipeline segment, so the analysis runs in the
+    transaction that BEGIN turns into a block.  Only built-in code runs for it
+    here, and arm qualifies as after the Describe of a valid statement
+    (control).  libpq cannot send a Describe in such a segment without a Sync,
+    so those messages go to the connection's socket directly."""
+    request = "pl-libpq-describe-%s" % ("stale" if stale else "valid")
+    load(session)
+    session.simple("create table", "CREATE TABLE txa_pl_describe (id integer)")
+    session.parse("parse statement", "pl_describe_stmt", "SELECT id FROM txa_pl_describe", [])
+    session.simple("between", "ALTER TABLE txa_pl_describe ADD COLUMN extra integer"
+                   if stale else "SELECT 1")
+    raw = RawProtocol(session)
+    raw.send("describe, begin and arm", raw_describe_statement("pl_describe_stmt"),
+             raw_parse("BEGIN", 0), raw_bind([]), raw_execute(""),
+             raw_parse("SELECT txanchor.arm($1)", 1), raw_bind([request.encode()]),
+             raw_execute(""), RAW_SYNC)
+    armed = raw.until("describe, begin and arm", b"Z")[-1]
+    session.simple("rollback", "ROLLBACK")
+    session.simple("deallocate", "DEALLOCATE pl_describe_stmt")
+    session.simple("drop table", "DROP TABLE txa_pl_describe")
+    return "arm=%s" % armed
 
 
 def failed_bind_in_savepoint(session, bind=True, rollback=True):
@@ -1096,6 +1127,8 @@ CASES = {
     "named-parse-after-arm": lambda s: parse_after_arm(s, 70, "pl_after_arm_inet"),
     "unnamed-parse-after-arm": lambda s: parse_after_arm(s, 71, ""),
     "begin-variants": begin_variants,
+    "describe-stale-before-begin": lambda s: describe_before_begin(s, True),
+    "describe-valid-before-begin": lambda s: describe_before_begin(s, False),
 }
 
 # Cases whose messages go to the socket directly need a connection without encryption.
@@ -1104,7 +1137,8 @@ RAW_CASES = {"fastpath-before-extended-begin", "generic-bind-before-arm",
              "preload-bind-before-first-hook", "preload-bind-before-first-hook-synced",
              "failed-bind-in-savepoint", "savepoint-rollback-before-arm",
              "savepoint-release-control", "folded-arm-after-bound-arm",
-             "unnamed-close-before-arm", "named-parse-closed-before-begin"}
+             "unnamed-close-before-arm", "named-parse-closed-before-begin",
+             "describe-stale-before-begin", "describe-valid-before-begin"}
 
 
 def main():

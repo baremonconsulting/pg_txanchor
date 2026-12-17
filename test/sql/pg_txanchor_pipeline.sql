@@ -537,9 +537,8 @@ ROLLBACK;
 --     proved types, which the expression check admits, as calls of the output
 --     and input functions; the capture stays exact after a simple-protocol arm
 --     and in a second extended DML.  21e: the planner evaluates an immutable
---     SQL function that returns a constant, which counts as an effect before
---     arm, but it inlines a stable one, which runs nothing, and arm sees an
---     ordinary constant.  21f: libpq cases.  A Bind that fails inside a
+--     SQL function that returns a constant and inlines a stable one; both
+--     count as effects before arm (see 24).  21f: libpq cases.  A Bind that fails inside a
 --     savepoint before arm, and the rollback of a savepoint before arm without
 --     one, count as effects; a released savepoint does not.  An arm call that
 --     folds a function after a bound arm call counts as an effect, although
@@ -673,6 +672,85 @@ BEGIN
 END $$;
 SELECT pl_start_variable() AS start_variable \bind \g
 DROP FUNCTION pl_start_variable();
+
+-- 24. No hook sees parse analysis or planning, and the plan of
+--     an API call shows only the constants they leave, so the call's text must
+--     leave them nothing to run.  An argument other than an untyped string
+--     literal or a parameter makes the call count as another statement: 24a an
+--     old-style SQL function body that the planner inlines, 24b a CASE over a
+--     typed literal, 24c GREATEST, 24d a subscript and 24e a cast, in arm; 24f
+--     GREATEST in a write after arm and in a take.  24g: a SQL function that
+--     the planner inlines around arm counts too.  24h: as before TXA-33,
+--     neither a named argument nor NULL qualifies; the planner replaces a
+--     strict call with a NULL argument by a constant, so that statement is no
+--     call.  A backslash before a quote, here in a comment, does not, because
+--     backslash_quote decides how such a text is read when it is parsed again;
+--     another backslash does.  A take ends each case, so that the next BEGIN
+--     does not consume its result.  24i: libpq cases.  A Describe of a
+--     prepared statement whose plan an invalidation made stale analyses it
+--     again in the segment of an extended BEGIN and arm, and no hook sees that
+--     analysis; arm qualifies as after the Describe of a valid statement.
+CREATE FUNCTION pl_old_request() RETURNS text LANGUAGE sql STABLE
+    AS $$SELECT 'pl-old-arm'$$;
+CREATE FUNCTION pl_wrapped_arm(text) RETURNS text LANGUAGE sql
+    RETURN txanchor.arm($1);
+VACUUM (DISABLE_PAGE_SKIPPING);
+BEGIN;
+SELECT txanchor.arm(pl_old_request());
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-old-arm') AS old_body_take;
+BEGIN;
+SELECT txanchor.arm(CASE WHEN '1'::pg_catalog.int4 IS NULL THEN 'pl-case-null'
+                         ELSE 'pl-case-arm' END);
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-case-arm') AS case_take;
+BEGIN;
+SELECT txanchor.arm(GREATEST('pl-greatest-arm', 'pl-greatest-a'));
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-greatest-arm') AS greatest_arm_take;
+BEGIN;
+SELECT txanchor.arm(('{pl-subscript-arm}'::pg_catalog.text[])[1]);
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-subscript-arm') AS subscript_take;
+BEGIN;
+SELECT txanchor.arm('pl-cast-arm'::pg_catalog.text);
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-cast-arm') AS cast_take;
+BEGIN;
+SELECT txanchor.arm('pl-greatest-write');
+SELECT txanchor.capture_write('pl-greatest-write', GREATEST('op', 'a'), 'payload');
+COMMIT;
+SELECT txanchor.take_commit_token('pl-greatest-write') AS greatest_write_take;
+BEGIN;
+SELECT txanchor.arm('pl-greatest-take');
+COMMIT;
+SELECT txanchor.take_commit_token(GREATEST('pl-greatest-take', 'a')) AS greatest_take;
+BEGIN;
+SELECT pl_wrapped_arm('pl-wrapped-arm');
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-wrapped-arm') AS wrapped_take;
+BEGIN;
+SELECT txanchor.arm(request_id => 'pl-named-argument');
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-named-argument') AS named_argument_take;
+BEGIN;
+SELECT txanchor.arm(NULL);
+SELECT txanchor.arm('pl-null-then-arm');
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-null-then-arm') AS null_then_arm_take;
+BEGIN;
+SELECT txanchor.arm(/* \' */ 'pl-quote-arm');
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-quote-arm') AS quote_take;
+BEGIN;
+SELECT txanchor.arm(/* \ */ 'pl-backslash-arm');
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-backslash-arm') AS backslash_take;
+DROP FUNCTION pl_old_request(), pl_wrapped_arm(text);
+\set pl_result `:pl_client describe-stale-before-begin`
+SELECT :'pl_result' AS describe_stale_before_begin;
+\set pl_result `:pl_client describe-valid-before-begin`
+SELECT :'pl_result' AS describe_valid_before_begin;
 
 SELECT id, op FROM txa_pl ORDER BY id;
 DROP TABLE txa_pl_deferred, txa_pl, txa_pl_libpq;

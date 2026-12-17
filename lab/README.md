@@ -63,7 +63,7 @@ On an operator-provisioned direct connection, preload the probe with a standalon
 simple-query `SELECT txanchor.probe_version()`. Send each command as a separate statement.
 Start the transaction with a simple-query `BEGIN`, or with an extended-protocol
 `BEGIN` when no protocol-level Parse has declared or inferred an unsupported
-parameter type since the backend's last simple-query statement. Either `BEGIN`
+parameter type since the backend's last simple-query statement. `arm` then
 qualifies only while no named prepared statement has an unsupported parameter
 type. A backend that
 loaded the library through the extended protocol has not seen the earlier
@@ -89,15 +89,13 @@ starts with `BEGIN`. Without a Sync, statements before `BEGIN` in the segment
 run in the transaction that `BEGIN` turns into a block, and `arm` returns
 `UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS`. This includes the `take` of the
 previous transaction, the rest of a procedure after its `COMMIT`, a Parse of a
-later statement sent ahead of `BEGIN`, a Bind whose parameter value passes the
-`CHECK` of a domain, even if a Close removes its statement before `BEGIN`, and
+later statement sent ahead of `BEGIN`, a Bind of any statement other than
+`BEGIN`, even if a Close removes its statement or portal before `BEGIN`, and
 a simple-query `BEGIN` sent after extended-protocol messages that had no Sync.
 A statement whose transaction a `COMMIT` or `ROLLBACK` ends before `BEGIN`
 does not count. The refusal covers only what the extension observes. It misses
-an Execute of a cursor held from an earlier transaction, and C code that a
-superuser installed for a parameter type, such as the input or receive
-function of a base type, when a Bind runs it for a statement that a Close
-removes before `BEGIN`. Only the Sync before `BEGIN` excludes them.
+an Execute of a cursor held from an earlier transaction; only the Sync before
+`BEGIN` excludes it.
 
 ```sql
 BEGIN;

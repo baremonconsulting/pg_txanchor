@@ -831,7 +831,10 @@ txa_portal_begins(Portal portal)
  * Whether a portal holds a planned statement that no hook has classified: the
  * executor of a PORTAL_ONE_SELECT portal started in PortalStart, ProcessUtility
  * classifies a utility statement when it runs, and an empty portal runs
- * nothing.
+ * nothing.  DECLARE, EXPLAIN, CREATE TABLE AS and CALL are utility statements
+ * whose parse analysis transforms the statement they carry
+ * (stmt_requires_parse_analysis), which can run code that no hook sees, and
+ * their Bind need not be followed by an Execute; such a portal counts too.
  */
 static bool
 txa_portal_unclassified(Portal portal)
@@ -842,7 +845,13 @@ txa_portal_unclassified(Portal portal)
         return false;
     foreach(cell, portal->stmts)
     {
-        if (lfirst_node(PlannedStmt, cell)->commandType != CMD_UTILITY)
+        PlannedStmt *stmt = lfirst_node(PlannedStmt, cell);
+
+        if (stmt->commandType != CMD_UTILITY ||
+            IsA(stmt->utilityStmt, DeclareCursorStmt) ||
+            IsA(stmt->utilityStmt, ExplainStmt) ||
+            IsA(stmt->utilityStmt, CreateTableAsStmt) ||
+            IsA(stmt->utilityStmt, CallStmt))
             return true;
     }
     return false;
@@ -1263,6 +1272,7 @@ static bool
 txa_call_source(QueryDesc *desc)
 {
     PlannedStmt *stmt = desc->plannedstmt;
+    ParamListInfo params = desc->params;
     FuncExpr *call;
     uint32 hash;
     ListCell *cell;
@@ -1277,6 +1287,24 @@ txa_call_source(QueryDesc *desc)
         !list_member_ptr(ActivePortal->stmts, stmt) || stmt->stmt_location < 0 ||
         (size_t) stmt->stmt_location > strlen(desc->sourceText))
         return false;
+
+    /*
+     * A parameter of another type reaches the call through a coercion, which a
+     * custom plan folds into a constant and a generic plan keeps, so the same
+     * call would qualify or count by the plan cache's choice.  Only parameters
+     * of type text qualify.  A parameter list with fetch hooks does not show
+     * the types of its parameters.
+     */
+    if (params != NULL)
+    {
+        if (params->paramFetch != NULL || params->paramCompile != NULL)
+            return false;
+        for (int i = 0; i < params->numParams; i++)
+        {
+            if (params->params[i].ptype != TEXTOID)
+                return false;
+        }
+    }
 
     call = castNode(FuncExpr,
                     linitial_node(TargetEntry, stmt->planTree->targetlist)->expr);

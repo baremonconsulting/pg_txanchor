@@ -684,12 +684,13 @@ DROP FUNCTION pl_start_variable();
 --     neither a named argument nor NULL qualifies; the planner replaces a
 --     strict call with a NULL argument by a constant, so that statement is no
 --     call.  A backslash before a quote, here in a comment, does not, because
---     backslash_quote decides how such a text is read when it is parsed again;
---     another backslash does.  A take ends each case, so that the next BEGIN
---     does not consume its result.  24i: libpq cases.  A Describe of a
+--     under another backslash_quote parsing such a text again could raise an
+--     error; another backslash does.  A take ends each case, so that the next
+--     BEGIN does not consume its result.  24i: libpq cases.  A Describe of a
 --     prepared statement whose plan an invalidation made stale analyses it
 --     again in the segment of an extended BEGIN and arm, and no hook sees that
---     analysis; arm qualifies as after the Describe of a valid statement.
+--     analysis; arm qualifies as after the Describe of a valid statement.  The
+--     parse trees that debug_print_parse logs show which Describe analysed.
 CREATE FUNCTION pl_old_request() RETURNS text LANGUAGE sql STABLE
     AS $$SELECT 'pl-old-arm'$$;
 CREATE FUNCTION pl_wrapped_arm(text) RETURNS text LANGUAGE sql
@@ -751,6 +752,153 @@ DROP FUNCTION pl_old_request(), pl_wrapped_arm(text);
 SELECT :'pl_result' AS describe_stale_before_begin;
 \set pl_result `:pl_client describe-valid-before-begin`
 SELECT :'pl_result' AS describe_valid_before_begin;
+
+-- 25. The call-text rule, libpq cases first.  25a: a parameter declared
+--     varchar reaches an API call through a relabel, which a custom plan
+--     folds into a text constant and a generic plan keeps.  As before TXA-33
+--     the call counts as another statement with either plan: arm through a
+--     named statement in seven transactions, the plan cache switching to a
+--     generic plan after five custom ones, and arm, capture_write and take
+--     through the unnamed statement.  Text and untyped parameters qualify
+--     with either plan.  25b: PostgreSQL analyses EXPLAIN, DECLARE, CREATE
+--     TABLE AS and CALL at their Parse, and their Bind runs nothing until an
+--     Execute.  Bound without an Execute between BEGIN and arm, such a
+--     statement counts, and so does the Bind of a named one that an
+--     invalidation made stale.  Parsed and never bound, it leaves arm
+--     unproved; a SET bound without an Execute counts nowhere.  25c: an API
+--     call in a simple query of several statements is judged by its own text,
+--     which the statement's location and length cut from the query.  25d:
+--     call texts of 1023 to 2000 bytes, each used twice, qualify.  25e: a
+--     Describe between BEGIN and arm behaves as one before BEGIN.
+VACUUM (DISABLE_PAGE_SKIPPING);
+\set pl_result `:pl_client varchar-parameter-arm`
+SELECT :'pl_result' AS varchar_parameter_arm;
+\set pl_result `:pl_client text-parameter-arm`
+SELECT :'pl_result' AS text_parameter_arm;
+\set pl_result `:pl_client untyped-parameter-arm`
+SELECT :'pl_result' AS untyped_parameter_arm;
+\set pl_result `:pl_client varchar-unnamed-arm`
+SELECT :'pl_result' AS varchar_unnamed_arm;
+\set pl_result `:pl_client varchar-unnamed-write`
+SELECT :'pl_result' AS varchar_unnamed_write;
+\set pl_result `:pl_client varchar-unnamed-take`
+SELECT :'pl_result' AS varchar_unnamed_take;
+\set pl_result `:pl_client explain-bind-before-arm`
+SELECT :'pl_result' AS explain_bind_before_arm;
+\set pl_result `:pl_client declare-bind-before-arm`
+SELECT :'pl_result' AS declare_bind_before_arm;
+\set pl_result `:pl_client create-table-as-bind-before-arm`
+SELECT :'pl_result' AS create_table_as_bind_before_arm;
+\set pl_result `:pl_client named-explain-stale-bind-before-arm`
+SELECT :'pl_result' AS named_explain_stale_bind_before_arm;
+\set pl_result `:pl_client call-bind-before-arm`
+SELECT :'pl_result' AS call_bind_before_arm;
+\set pl_result `:pl_client explain-parse-before-arm`
+SELECT :'pl_result' AS explain_parse_before_arm;
+\set pl_result `:pl_client set-bind-before-arm`
+SELECT :'pl_result' AS set_bind_before_arm;
+\set pl_result `:pl_client multi-statement-write-first`
+SELECT :'pl_result' AS multi_statement_write_first;
+\set pl_result `:pl_client multi-statement-write-last`
+SELECT :'pl_result' AS multi_statement_write_last;
+\set pl_result `:pl_client long-call-texts`
+SELECT :'pl_result' AS long_call_texts;
+\set pl_result `:pl_client describe-stale-in-block`
+SELECT :'pl_result' AS describe_stale_in_block;
+\set pl_result `:pl_client describe-valid-in-block`
+SELECT :'pl_result' AS describe_valid_in_block;
+
+-- 25f. The text of a call with a backslash before a quote is not parsed
+--      again, because with backslash_quote off, as here after the Parse, that
+--      parse would raise an error.  The write counts as another statement and
+--      raises none.
+SELECT txanchor.capture_write($1, $2, E'pl\'bq') \parse pl_bq_write
+SET backslash_quote = off;
+BEGIN;
+SELECT txanchor.arm('pl-bq-write');
+\bind_named pl_bq_write 'pl-bq-write' 'op' \g
+COMMIT;
+SELECT txanchor.take_commit_token('pl-bq-write') AS bq_write_take;
+RESET backslash_quote;
+\close_prepared pl_bq_write
+
+-- 25g. A call text that qualified once is kept, but the plan is checked each
+--      time: after a search_path change the same text calls a SQL function
+--      arm that the planner inlines around txanchor.arm, which counts.
+CREATE SCHEMA pl_shadow;
+CREATE FUNCTION pl_shadow.arm(text) RETURNS text LANGUAGE sql
+    RETURN txanchor.arm($1);
+SET search_path = txanchor, public;
+BEGIN;
+SELECT arm('pl-shadow-arm');
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-shadow-arm') AS shadow_first_take;
+SET search_path = pl_shadow, txanchor, public;
+BEGIN;
+SELECT arm('pl-shadow-arm');
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-shadow-arm') AS shadow_second_take;
+RESET search_path;
+DROP SCHEMA pl_shadow CASCADE;
+
+-- 25h. Literal forms that leave parse analysis nothing to run but the input
+--      function of text qualify: parentheses, an escape string without a
+--      backslash before a quote, a Unicode escape, dollar quoting and a
+--      string continued on the next line.
+BEGIN;
+SELECT (txanchor.arm('pl-paren-arm'));
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-paren-arm') AS paren_take;
+BEGIN;
+SELECT txanchor.arm(E'pl-escape-arm');
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-escape-arm') AS escape_take;
+BEGIN;
+SELECT txanchor.arm(U&'pl\002Dunicode-arm');
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-unicode-arm') AS unicode_take;
+BEGIN;
+SELECT txanchor.arm($$pl-dollar-arm$$);
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-dollar-arm') AS dollar_take;
+BEGIN;
+SELECT txanchor.arm('pl-continued'
+    '-arm');
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-continued-arm') AS continued_take;
+
+-- 25i. Statements that a function runs.  arm in a PL/pgSQL loop over a
+--      query, whose cursor is a portal with a text of its own, is refused,
+--      because the call of the function has counted, and so is arm after it.
+--      A write in such a loop after arm leaves the capture unsupported.
+--      Neither text raises an error when it is parsed again.
+CREATE FUNCTION pl_loop_arm() RETURNS void LANGUAGE plpgsql AS $$
+DECLARE
+    r record;
+BEGIN
+    FOR r IN SELECT txanchor.arm('pl-loop-arm') AS verdict LOOP
+        RAISE NOTICE 'loop arm: %', r.verdict;
+    END LOOP;
+END $$;
+BEGIN;
+SELECT pl_loop_arm();
+SELECT txanchor.arm('pl-after-loop');
+ROLLBACK;
+SELECT txanchor.take_commit_token('pl-loop-arm') AS loop_arm_take;
+SELECT txanchor.take_commit_token('pl-after-loop') AS after_loop_take;
+BEGIN;
+SELECT txanchor.arm('pl-loop-write');
+DO $$
+DECLARE
+    r record;
+BEGIN
+    FOR r IN SELECT txanchor.capture_write('pl-loop-write', 'op', 'payload') AS verdict LOOP
+        RAISE NOTICE 'loop write: %', r.verdict;
+    END LOOP;
+END $$;
+COMMIT;
+SELECT txanchor.take_commit_token('pl-loop-write') AS loop_write_take;
+DROP FUNCTION pl_loop_arm();
 
 SELECT id, op FROM txa_pl ORDER BY id;
 DROP TABLE txa_pl_deferred, txa_pl, txa_pl_libpq;

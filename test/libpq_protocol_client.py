@@ -28,6 +28,7 @@ import sys
 INETOID = 869
 INT4OID = 23
 TEXTOID = 25
+VARCHAROID = 1043
 INV_READ = 0x00040000
 OK_STATUSES = {"PGRES_COMMAND_OK", "PGRES_TUPLES_OK", "PGRES_EMPTY_QUERY"}
 
@@ -217,9 +218,10 @@ class Session:
         return self.check(step, pq.PQexecPrepared(self.conn, name.encode(), len(values), array,
                                                   None, None, 0))
 
-    def extended(self, step, sql, values):
+    def extended(self, step, sql, values, types=None):
         array = (ctypes.c_char_p * len(values))(*[v.encode() for v in values]) if values else None
-        return self.check(step, pq.PQexecParams(self.conn, sql.encode(), len(values), None, array,
+        oids = (Oid * len(types))(*types) if types else None
+        return self.check(step, pq.PQexecParams(self.conn, sql.encode(), len(values), oids, array,
                                                 None, None, 0))
 
     def pipeline(self, step, sends):
@@ -305,6 +307,8 @@ class RawProtocol:
     def __init__(self, session):
         self.fd = pq.PQsocket(session.conn)
         self.pending = b""
+        # A list here collects the body of every notice that receive skips.
+        self.notices = None
 
     def send(self, step, *messages):
         data = b"".join(messages)
@@ -326,6 +330,8 @@ class RawProtocol:
                         fail(step, " ".join(field[1:].decode(errors="replace")
                                             for field in body.split(b"\0")
                                             if field[:1] in (b"S", b"M")))
+                    if kind == b"N" and self.notices is not None:
+                        self.notices.append(body)
                     if kind not in (b"N", b"S"):
                         return kind, body
                     continue
@@ -685,31 +691,221 @@ def utility_bind_before_begin(session, sync=False):
     return "arm=%s take=%s" % (armed, taken)
 
 
-def describe_before_begin(session, stale):
+def describe_before_begin(session, stale, in_block=False):
     """A Describe of a prepared statement whose plan an
     invalidation made stale analyses the statement again, and no hook of the
     extension sees that analysis.  A Describe of a named SELECT precedes an
     extended BEGIN and arm in one pipeline segment, so the analysis runs in the
-    transaction that BEGIN turns into a block.  Only built-in code runs for it
-    here, and arm qualifies as after the Describe of a valid statement
-    (control).  libpq cannot send a Describe in such a segment without a Sync,
-    so those messages go to the connection's socket directly."""
-    request = "pl-libpq-describe-%s" % ("stale" if stale else "valid")
+    transaction that BEGIN turns into a block; with in_block it follows the
+    BEGIN.  Only built-in code runs for it here, and arm qualifies as after the
+    Describe of a valid statement (control).  With debug_print_parse every
+    analysis logs its parse tree, so the notices before the Describe's answer
+    show whether it analysed the statement again.  libpq cannot send a Describe
+    in such a segment without a Sync, so those messages go to the connection's
+    socket directly, and so do the ROLLBACK and the RESET after them, whose log
+    messages libpq would print."""
+    request = "pl-libpq-describe-%s%s" % ("stale" if stale else "valid",
+                                          "-in-block" if in_block else "")
     load(session)
     session.simple("create table", "CREATE TABLE txa_pl_describe (id integer)")
     session.parse("parse statement", "pl_describe_stmt", "SELECT id FROM txa_pl_describe", [])
     session.simple("between", "ALTER TABLE txa_pl_describe ADD COLUMN extra integer"
                    if stale else "SELECT 1")
+    session.simple("log parse trees", "SET debug_print_parse = on")
+    session.simple("send log messages", "SET client_min_messages = log")
     raw = RawProtocol(session)
-    raw.send("describe, begin and arm", raw_describe_statement("pl_describe_stmt"),
-             raw_parse("BEGIN", 0), raw_bind([]), raw_execute(""),
-             raw_parse("SELECT txanchor.arm($1)", 1), raw_bind([request.encode()]),
-             raw_execute(""), RAW_SYNC)
-    armed = raw.until("describe, begin and arm", b"Z")[-1]
-    session.simple("rollback", "ROLLBACK")
+    begin = [raw_parse("BEGIN", 0), raw_bind([]), raw_execute("")]
+    raw.send("describe", *((begin if in_block else []) +
+                           [raw_describe_statement("pl_describe_stmt"), RAW_FLUSH]))
+    if in_block:
+        raw.until("begin", b"C")
+    raw.notices = []
+    raw.until("describe", b"T")
+    analysed = any(b"parse tree" in notice for notice in raw.notices)
+    raw.notices = None
+    raw.send("begin and arm", *(([] if in_block else begin) +
+                                [raw_parse("SELECT txanchor.arm($1)", 1),
+                                 raw_bind([request.encode()]), raw_execute(""), RAW_SYNC]))
+    armed = raw.until("begin and arm", b"Z")[-1]
+    for step, sql in (("rollback", b"ROLLBACK"),
+                      ("end log messages", b"RESET client_min_messages")):
+        raw.send(step, raw_message(b"Q", sql + b"\0"))
+        raw.until(step, b"Z")
     session.simple("deallocate", "DEALLOCATE pl_describe_stmt")
     session.simple("drop table", "DROP TABLE txa_pl_describe")
-    return "arm=%s" % armed
+    return "arm=%s analysed=%s" % (armed, "yes" if analysed else "no")
+
+
+def rounds(verdicts):
+    """Consecutive equal verdicts as verdict*count, separated by commas."""
+    runs = []
+    for verdict in verdicts:
+        if runs and runs[-1][0] == verdict:
+            runs[-1][1] += 1
+        else:
+            runs.append([verdict, 1])
+    return ",".join("%s*%d" % (verdict, count) for verdict, count in runs)
+
+
+def warm_capture(session, request):
+    """One whole capture with text parameters, so that no cold catalogue lookup of
+    this new backend writes WAL in a later armed transaction."""
+    session.simple("warm begin", "BEGIN")
+    session.simple("warm arm", "SELECT txanchor.arm('%s')" % request)
+    session.extended("warm write", "SELECT txanchor.capture_write($1, $2, $3)",
+                     [request, "op", "payload"])
+    session.simple("warm commit", "COMMIT")
+    session.simple("warm take", "SELECT txanchor.take_commit_token('%s')" % request)
+
+
+def typed_parameter_arm(session, types):
+    """arm through a named statement whose parameter has the
+    declared types, in seven transactions.  The plan cache plans the first five
+    executions for their values and then reuses a generic plan.  A varchar
+    parameter reaches arm(text) through a relabel, which a custom plan folds into
+    a text constant and a generic plan keeps; as before TXA-33 the call counts as
+    another statement with either plan.  A text or untyped parameter qualifies
+    with either plan (controls)."""
+    load(session)
+    session.parse("parse arm", "pl_typed_arm", "SELECT txanchor.arm($1)", types)
+    verdicts = []
+    for i in range(1, 8):
+        request = "pl-libpq-typed-%s-%d" % (types[0] if types else "none", i)
+        session.simple("begin", "BEGIN")
+        verdicts.append(session.execute_prepared("arm", "pl_typed_arm", [request]))
+        session.simple("rollback", "ROLLBACK")
+        session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+    session.simple("deallocate", "DEALLOCATE pl_typed_arm")
+    return "arm=%s" % rounds(verdicts)
+
+
+def varchar_unnamed(session, call):
+    """arm, capture_write or take through the unnamed
+    statement with varchar parameters, which a custom plan folds into text
+    constants.  As before TXA-33 the call counts as another statement: arm is
+    refused, the capture is unsupported, and take finds no token, because the
+    call consumed the result of the transaction before it."""
+    request = "pl-libpq-varchar-%s" % call
+    load(session)
+    warm_capture(session, request + "-warm")
+    session.simple("begin", "BEGIN")
+    if call == "arm":
+        session.parse("parse arm", "", "SELECT txanchor.arm($1)", [VARCHAROID])
+        armed = session.execute_prepared("arm", "", [request])
+        session.simple("rollback", "ROLLBACK")
+        taken = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+        return "arm=%s take=%s" % (armed, taken)
+    session.simple("arm", "SELECT txanchor.arm('%s')" % request)
+    if call == "write":
+        session.parse("parse write", "", "SELECT txanchor.capture_write($1, $2, $3)",
+                      [VARCHAROID] * 3)
+        written = session.execute_prepared("write", "", [request, "op", "payload"])
+        session.simple("commit", "COMMIT")
+        taken = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+        return "write=%s take=%s" % (written, exact(taken))
+    session.extended("write", "SELECT txanchor.capture_write($1, $2, $3)",
+                     [request, "op", "payload"])
+    session.simple("commit", "COMMIT")
+    # A Parse with a Sync of its own would end a transaction before take, and
+    # with it the result, so take is parsed and executed in one transaction.
+    return "take=%s" % exact(session.extended("take", "SELECT txanchor.take_commit_token($1)",
+                                              [request], [VARCHAROID]))
+
+
+def utility_bind_before_arm(session, statement, bind=True, setup=None, teardown=None):
+    """PostgreSQL analyses EXPLAIN, DECLARE, CREATE TABLE AS
+    and CALL at their Parse, which can run the input function of a typed
+    literal, and their Bind runs nothing until an Execute.  Such an unnamed
+    statement, parsed and bound without an Execute between a simple-protocol
+    BEGIN and arm, counts as a statement before arm.  Parsed and never bound, it
+    leaves arm unproved (control); a SET, which needs no analysis, bound without
+    an Execute counts nowhere (control).  libpq cannot send a Bind without an
+    Execute, so those messages go to the connection's socket directly."""
+    request = "pl-libpq-utility-%s%s" % (statement.split()[0].lower(),
+                                         "" if bind else "-unbound")
+    load(session)
+    if setup:
+        session.simple("setup", setup)
+    session.simple("warm", "SELECT '1'::pg_catalog.int4")
+    session.simple("begin", "BEGIN")
+    raw = RawProtocol(session)
+    raw.send("parse utility", raw_parse(statement, 0),
+             *([raw_bind([]), raw_close_portal("")] if bind else []), RAW_SYNC)
+    raw.until("parse utility", b"Z")
+    armed = session.extended("arm", "SELECT txanchor.arm($1)", [request])
+    session.simple("rollback", "ROLLBACK")
+    taken = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+    if teardown:
+        session.simple("teardown", teardown)
+    return "arm=%s take=%s" % (armed, taken)
+
+
+def named_utility_stale_bind(session):
+    """The Bind of a named EXPLAIN whose plan an
+    invalidation made stale analyses the statement again.  Bound without an
+    Execute between a simple-protocol BEGIN and arm, it counts as a statement
+    before arm."""
+    request = "pl-libpq-utility-named-stale"
+    load(session)
+    session.simple("create table", "CREATE TABLE txa_pl_utility (id integer)")
+    session.parse("parse explain", "pl_utility_explain",
+                  "EXPLAIN SELECT id FROM txa_pl_utility", [])
+    session.simple("invalidate", "ALTER TABLE txa_pl_utility ADD COLUMN extra integer")
+    session.simple("warm", "SELECT count(*) FROM txa_pl_utility")
+    session.simple("begin", "BEGIN")
+    raw = RawProtocol(session)
+    raw.send("bind explain", raw_bind([], "pl_utility_explain"), raw_close_portal(""),
+             RAW_SYNC)
+    raw.until("bind explain", b"Z")
+    armed = session.extended("arm", "SELECT txanchor.arm($1)", [request])
+    session.simple("rollback", "ROLLBACK")
+    taken = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+    session.simple("deallocate", "DEALLOCATE pl_utility_explain")
+    session.simple("drop table", "DROP TABLE txa_pl_utility")
+    return "arm=%s take=%s" % (armed, taken)
+
+
+def multi_statement_write(session, write_last):
+    """An API call in a simple query of several statements
+    is judged by its own text, which the statement's location and length cut
+    from the query.  capture_write and the XID probe follow arm in one query,
+    the write first with a semicolon after it, or last with none; the capture
+    stays exact either way."""
+    request = "pl-libpq-multi-%s" % ("last" if write_last else "first")
+    load(session)
+    warm_capture(session, request + "-warm")
+    session.simple("begin", "BEGIN")
+    session.simple("arm", "SELECT txanchor.arm('%s')" % request)
+    write = "SELECT txanchor.capture_write('%s', 'op', 'payload')" % request
+    probe = "SELECT pg_catalog.pg_current_xact_id_if_assigned()"
+    if write_last:
+        result = "write=%s" % session.simple("probe and write", probe + "; " + write)
+    else:
+        value = session.simple("write and probe", write + "; " + probe)
+        result = "probe=%s" % ("xid" if value else "null")
+    session.simple("commit", "COMMIT")
+    taken = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+    return "%s take=%s" % (result, exact(taken))
+
+
+def long_call_texts(session):
+    """The extension keeps the last call texts that
+    qualified, up to 1024 bytes each.  arm through call texts padded by a comment
+    to 1023, 1024, 1025 and 2000 bytes, each used twice, qualifies every time."""
+    load(session)
+    verdicts = []
+    for size in (1023, 1024, 1025, 2000):
+        head = "SELECT txanchor.arm($1) /* "
+        text = head + "x" * (size - len(head) - 3) + " */"
+        if len(text) != size:
+            fail("long text", "the text has %d bytes, not %d" % (len(text), size))
+        for i in (1, 2):
+            request = "pl-libpq-long-%d-%d" % (size, i)
+            session.simple("begin", "BEGIN")
+            verdicts.append(session.extended("arm", text, [request]))
+            session.simple("rollback", "ROLLBACK")
+            session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+    return "arm=%s" % rounds(verdicts)
 
 
 def failed_bind_in_savepoint(session, bind=True, rollback=True):
@@ -1129,6 +1325,32 @@ CASES = {
     "begin-variants": begin_variants,
     "describe-stale-before-begin": lambda s: describe_before_begin(s, True),
     "describe-valid-before-begin": lambda s: describe_before_begin(s, False),
+    "describe-stale-in-block": lambda s: describe_before_begin(s, True, in_block=True),
+    "describe-valid-in-block": lambda s: describe_before_begin(s, False, in_block=True),
+    "varchar-parameter-arm": lambda s: typed_parameter_arm(s, [VARCHAROID]),
+    "text-parameter-arm": lambda s: typed_parameter_arm(s, [TEXTOID]),
+    "untyped-parameter-arm": lambda s: typed_parameter_arm(s, []),
+    "varchar-unnamed-arm": lambda s: varchar_unnamed(s, "arm"),
+    "varchar-unnamed-write": lambda s: varchar_unnamed(s, "write"),
+    "varchar-unnamed-take": lambda s: varchar_unnamed(s, "take"),
+    "explain-bind-before-arm": lambda s: utility_bind_before_arm(
+        s, "EXPLAIN SELECT '1'::pg_catalog.int4"),
+    "declare-bind-before-arm": lambda s: utility_bind_before_arm(
+        s, "DECLARE pl_utility_cursor CURSOR FOR SELECT '1'::pg_catalog.int4"),
+    "create-table-as-bind-before-arm": lambda s: utility_bind_before_arm(
+        s, "CREATE TABLE pl_utility_ctas AS SELECT '1'::pg_catalog.int4 AS id"),
+    "named-explain-stale-bind-before-arm": named_utility_stale_bind,
+    "call-bind-before-arm": lambda s: utility_bind_before_arm(
+        s, "CALL pl_utility_call('1'::pg_catalog.int4)",
+        setup="CREATE PROCEDURE pl_utility_call(i integer) LANGUAGE sql BEGIN ATOMIC END",
+        teardown="DROP PROCEDURE pl_utility_call(integer)"),
+    "explain-parse-before-arm": lambda s: utility_bind_before_arm(
+        s, "EXPLAIN SELECT '1'::pg_catalog.int4", bind=False),
+    "set-bind-before-arm": lambda s: utility_bind_before_arm(
+        s, "SET application_name = 'pl-utility-set'"),
+    "multi-statement-write-first": lambda s: multi_statement_write(s, False),
+    "multi-statement-write-last": lambda s: multi_statement_write(s, True),
+    "long-call-texts": long_call_texts,
 }
 
 # Cases whose messages go to the socket directly need a connection without encryption.
@@ -1138,7 +1360,12 @@ RAW_CASES = {"fastpath-before-extended-begin", "generic-bind-before-arm",
              "failed-bind-in-savepoint", "savepoint-rollback-before-arm",
              "savepoint-release-control", "folded-arm-after-bound-arm",
              "unnamed-close-before-arm", "named-parse-closed-before-begin",
-             "describe-stale-before-begin", "describe-valid-before-begin"}
+             "describe-stale-before-begin", "describe-valid-before-begin",
+             "describe-stale-in-block", "describe-valid-in-block", "explain-bind-before-arm",
+             "declare-bind-before-arm", "create-table-as-bind-before-arm",
+             "named-explain-stale-bind-before-arm", "call-bind-before-arm",
+             "explain-parse-before-arm",
+             "set-bind-before-arm"}
 
 
 def main():

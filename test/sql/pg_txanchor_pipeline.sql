@@ -486,6 +486,36 @@ SELECT txanchor.take_commit_token($1) AS pl_token \bind 'pl-folded-io' \gset
 SELECT split_part(:'pl_token', ':', 3) = 'exact' AS folded_io_exact;
 SELECT id, op FROM txa_pl_libpq WHERE id = 43;
 
+-- 20. TXA-33: arm, not BEGIN, checks the parameter types of the named prepared
+--     statements, and keeps a proved verdict until a new named statement
+--     appears.  20a: a proved verdict does not hide a statement prepared or
+--     parsed after it, and an unproved one is computed again.  20b: a statement
+--     closed between BEGIN and arm, never bound, ran nothing and no longer
+--     blocks arm.  20c: a simple-protocol BEGIN in a multi-statement string
+--     stays unproved.
+BEGIN;
+SELECT txanchor.arm('pl-cache-first');
+ROLLBACK;
+PREPARE pl_cache_inet(pg_catalog.inet) AS SELECT $1;
+BEGIN;
+SELECT txanchor.arm('pl-cache-prepared');
+ROLLBACK;
+DEALLOCATE pl_cache_inet;
+BEGIN;
+SELECT txanchor.arm('pl-cache-deallocated');
+ROLLBACK;
+SELECT $1::pg_catalog.inet \parse pl_cache_parsed
+BEGIN;
+SELECT txanchor.arm('pl-cache-parsed');
+ROLLBACK;
+BEGIN;
+\close_prepared pl_cache_parsed
+SELECT txanchor.arm('pl-cache-closed');
+ROLLBACK;
+BEGIN\; SET synchronous_commit = on;
+SELECT txanchor.arm('pl-multi-begin');
+ROLLBACK;
+
 SELECT id, op FROM txa_pl ORDER BY id;
 DROP TABLE txa_pl_deferred, txa_pl, txa_pl_libpq;
 DROP SEQUENCE txa_pl_seq;

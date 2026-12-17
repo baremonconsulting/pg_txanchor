@@ -442,7 +442,10 @@ SELECT pg_catalog.lo_unlink(31031) AS pl_large_object_removed;
 --     function execution, and the Bind still counts as an effect before arm.
 --     19b is the control with a Sync before BEGIN.  19c: a Bind that reuses a
 --     generic plan plans nothing; bound without an Execute between BEGIN and
---     arm, it counts as a statement before arm.  Vacuum first, as in case 12.
+--     arm, it counts as a statement before arm.  A Bind of a utility statement
+--     runs nothing until its Execute; bound and closed ahead of an extended
+--     BEGIN, it counts as a statement before BEGIN, unless a Sync ends its
+--     transaction first (control).  Vacuum first, as in case 12.
 VACUUM (DISABLE_PAGE_SKIPPING);
 \set pl_result `:pl_client inet-bind-before-begin`
 SELECT :'pl_result' AS inet_bind_before_begin;
@@ -450,6 +453,10 @@ SELECT :'pl_result' AS inet_bind_before_begin;
 SELECT :'pl_result' AS inet_bind_synced_control;
 \set pl_result `:pl_client generic-bind-before-arm`
 SELECT :'pl_result' AS generic_bind_before_arm;
+\set pl_result `:pl_client utility-bind-before-begin`
+SELECT :'pl_result' AS utility_bind_before_begin;
+\set pl_result `:pl_client utility-bind-synced-control`
+SELECT :'pl_result' AS utility_bind_synced_control;
 
 -- 19d. An API call whose argument constant folding computes is not a
 --      controlled call: before arm it counts as an effect, after arm it makes

@@ -648,6 +648,31 @@ def generic_bind_before_arm(session):
     return "arm=%s take=%s" % (armed, taken)
 
 
+def utility_bind_before_begin(session, sync=False):
+    """TXA-33: a Bind of a utility statement runs nothing until its Execute and
+    reaches no hook.  A named SET is bound without an Execute and its portal is
+    closed ahead of an extended BEGIN and arm in one pipeline segment; the Bind
+    still counts as a statement before BEGIN.  With sync a Sync ends the
+    transaction of the Bind first (control).  libpq cannot send a Bind without
+    an Execute, so those messages go to the connection's socket directly."""
+    request = "pl-libpq-utility-bind%s" % ("-synced" if sync else "")
+    load(session)
+    session.parse("parse set", "pl_utility_set", "SET application_name = 'pl-utility'", [])
+    session.simple("simple statement", "SELECT 1")
+    raw = RawProtocol(session)
+    raw.send("bind set", raw_bind([], "pl_utility_set"), raw_close_portal(""),
+             RAW_SYNC if sync else RAW_FLUSH)
+    raw.until("bind set", b"Z" if sync else b"3")
+    raw.send("begin and arm", raw_parse("BEGIN", 0), raw_bind([]), raw_execute(""),
+             raw_parse("SELECT txanchor.arm($1)", 1), raw_bind([request.encode()]),
+             raw_execute(""), RAW_SYNC)
+    armed = raw.until("begin and arm", b"Z")[-1]
+    session.simple("rollback", "ROLLBACK")
+    taken = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+    session.simple("deallocate", "DEALLOCATE pl_utility_set")
+    return "arm=%s take=%s" % (armed, taken)
+
+
 LOID = 31031
 
 
@@ -846,6 +871,8 @@ CASES = {
     "inet-bind-before-begin": lambda s: domain_bind_before_begin(s, inet=True),
     "inet-bind-synced-control": lambda s: domain_bind_before_begin(s, sync=True, inet=True),
     "generic-bind-before-arm": generic_bind_before_arm,
+    "utility-bind-before-begin": utility_bind_before_begin,
+    "utility-bind-synced-control": lambda s: utility_bind_before_begin(s, sync=True),
     # For a one-off check on a server with pg_txanchor in shared_preload_libraries.
     "preload-empty-before-simple-begin": lambda s: before_simple_begin(s, EMPTY_BOUND, None,
                                                                        first="parse"),
@@ -866,6 +893,7 @@ CASES = {
 
 # Cases whose messages go to the socket directly need a connection without encryption.
 RAW_CASES = {"fastpath-before-extended-begin", "generic-bind-before-arm",
+             "utility-bind-before-begin", "utility-bind-synced-control",
              "preload-bind-before-first-hook", "preload-bind-before-first-hook-synced"}
 
 

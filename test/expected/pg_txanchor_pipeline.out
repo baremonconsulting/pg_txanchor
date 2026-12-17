@@ -1868,21 +1868,35 @@ SELECT txanchor.take_commit_token('pl-continued-arm') AS continued_take;
 (1 row)
 
 -- 25i. Statements that a function runs.  arm in a PL/pgSQL loop over a
---      query, whose cursor is a portal with a text of its own, is refused,
---      because the call of the function has counted, and so is arm after it.
---      A write in such a loop after arm leaves the capture unsupported.
---      Neither text raises an error when it is parsed again.
+--      query or in a cursor that OPEN opens, each a portal with a text of its
+--      own, is refused, because the call of the function has counted, and so
+--      is arm after it.  A variable in the query gives its cursor a parameter
+--      list with fetch hooks, which shows no types, so that call counts.  A
+--      write in such a loop after arm leaves the capture unsupported.  No text
+--      raises an error when it is parsed again.
 CREATE FUNCTION pl_loop_arm() RETURNS void LANGUAGE plpgsql AS $$
 DECLARE
     r record;
+    c refcursor;
+    verdict text;
+    request text := 'pl-loop-variable-arm';
 BEGIN
     FOR r IN SELECT txanchor.arm('pl-loop-arm') AS verdict LOOP
         RAISE NOTICE 'loop arm: %', r.verdict;
+    END LOOP;
+    OPEN c FOR SELECT txanchor.arm('pl-open-arm');
+    FETCH c INTO verdict;
+    CLOSE c;
+    RAISE NOTICE 'open arm: %', verdict;
+    FOR r IN SELECT txanchor.arm(request) AS verdict LOOP
+        RAISE NOTICE 'loop arm with a variable: %', r.verdict;
     END LOOP;
 END $$;
 BEGIN;
 SELECT pl_loop_arm();
 NOTICE:  loop arm: UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS
+NOTICE:  open arm: UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS
+NOTICE:  loop arm with a variable: UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS
  pl_loop_arm 
 -------------
  

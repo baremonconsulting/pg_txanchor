@@ -154,7 +154,8 @@ static bool unproved_parse_since_simple;
  * it shows proved parameter types.  While set, arm is unproved.  This also
  * keeps arm from qualifying after an unnamed Parse whose analysis ran a type's
  * input function: by arm the statement is still unbound, or its Bind counted
- * as a statement, or dropping it cleared protocol_proved.  No such state
+ * as a statement (txa_classify_portal), or dropping it cleared
+ * protocol_proved.  No such state
  * follows a named Parse (see lab/README.md).
  */
 static MemoryContext unnamed_source;
@@ -902,6 +903,7 @@ txa_classify_portal(Portal portal)
 
     if (portal->status == PORTAL_FAILED)
         return;
+
     /*
      * A Bind has run the input function of every parameter type, which does
      * not report itself; outside the proved types that is code of unknown
@@ -1053,13 +1055,12 @@ txa_observe_message(void)
     if (!message_watch_started)
     {
         /*
-         * A preloaded library has run its hooks since the backend started,
-         * so a CachedPlanSource that already exists came from a Parse before
-         * the watch started, or from work before the first message.  A lazy
-         * load is covered by unproved_parse_since_simple's initial value.
-         * Likewise a portal that exists now came from a Bind no hook saw, or
-         * from the current message; the first message end classifies them
-         * all.
+         * A preloaded library has run its hooks since the backend started, so
+         * a CachedPlanSource that already exists came from a Parse before the
+         * watch started, or from work before the first message.  A lazy load
+         * is covered by unproved_parse_since_simple's initial value. Likewise
+         * a portal that exists now came from a Bind no hook saw, or from the
+         * current message; the first message end classifies them all.
          */
         if (preloaded)
         {
@@ -1151,9 +1152,9 @@ txa_fmgr(FmgrHookEventType event, FmgrInfo *function, Datum *arg)
  * (evaluate_expr reaches ExecInitFunc) and while a portal starts or runs.
  * PostgreSQL 19.0 sets ActivePortal only in PortalStart, PortalRun,
  * PortalRunFetch and PersistHoldablePortal, and restores it when they return
- * or fail.  A portal that
- * starts or runs executes a statement that ExecutorStart or ProcessUtility
- * has classified, so the functions it reports need nothing more.  Any other
+ * or fail.  A portal that starts or runs executes a statement that
+ * ExecutorStart or ProcessUtility has classified, so the functions it reports
+ * need nothing more.  Any other
  * function runs before the next statement of the message is classified, and
  * ExecutorStart classifies a statement by its plan, in which a folded call is
  * a constant.  So such a function marks the message as folded until
@@ -1203,8 +1204,10 @@ txa_plan_call(PlannedStmt *stmt)
 
 /*
  * Whether a raw statement is one SELECT of one function call whose arguments
- * are untyped string literals or parameters, by position.  Parse analysis runs
- * nothing for such a call but the input function of text.
+ * are untyped string literals or parameters, by position.  Parse analysis of
+ * such a call runs no code for a literal but the input function of text; a
+ * parameter's input function runs at Bind, and txa_call_source checks the
+ * parameter types.
  */
 static bool
 txa_plain_call(Node *node)
@@ -1247,26 +1250,34 @@ txa_plain_call(Node *node)
 }
 
 /*
- * No hook of this extension runs during parse analysis or planning, and the
- * plan of an API call shows only the constants they leave.  On the way they
- * can run code for an argument: the input or typmod function of a typed
- * literal, a SQL function that the planner inlines, a planner support
- * function, the comparison behind GREATEST or a subscripting handler.  A
- * function that the planner evaluates reports itself (txa_object_access), but
- * these do not.  So a call qualifies only when its own text leaves parse
- * analysis nothing to run but the input function of text (txa_plain_call),
- * and when its plan names no function but the call's that is not built in,
- * which is what a SQL function inlined around the call would leave.
+ * The plan of an API call shows only the constants that parse analysis and
+ * planning left of its arguments.  On the way they can run code for an
+ * argument that no hook of this extension sees: the input or typmod function
+ * of a typed literal, a SQL function that the planner inlines, a planner
+ * support function, the comparison behind GREATEST or a subscripting handler.
+ * Of the functions that run while the planner works, only one that it
+ * evaluates reports itself (txa_object_access).  So a call qualifies only
+ * when its own text leaves parse analysis nothing to run but the input
+ * function of text (txa_plain_call), when its parameters are of type text,
+ * and when its plan names no function but the call's that is not built in.
+ * Inlining records the function that it removes, so a SQL function inlined
+ * around the call does not qualify; a support function of the call itself
+ * can replace the call and records nothing, which lab/README.md lists with
+ * the other C code that only a superuser can install.
  *
  * Only a statement of the active portal qualifies.  PostgreSQL parsed its
  * text as a whole statement, so the text parses again without an error,
- * which need not hold for a statement that a function runs: PL/pgSQL parses
- * an expression in a mode of its own.  Such a statement counts here, and the
- * statement around it has counted already.  The text must also read the same
- * as when PostgreSQL parsed it.  Only backslash_quote and the client encoding
- * change how the lexer reads a text, and only at a backslash before a quote,
- * so such a text does not qualify.  The last few texts that qualified are
- * kept, so the prepared calls of a client are not parsed again.
+ * which need not hold for a statement that a function runs through SPI:
+ * PL/pgSQL parses an expression in a mode of its own.  Such a statement
+ * counts here.  A cursor that a function opens is a portal of its own, whose
+ * text PL/pgSQL parsed as a whole statement; a call in it is judged by that
+ * text, and the statement that ran the function has counted already.  No
+ * setting changes what the lexer reads from a text, but backslash_quote
+ * decides whether a backslash before a quote in an escape string raises an
+ * error, so a text that holds one does not qualify: parsing it again here
+ * could raise that error after the client's own parse succeeded.  The last
+ * few texts that qualified are kept, so the prepared calls of a client are
+ * not parsed again.
  */
 static bool
 txa_call_source(QueryDesc *desc)
@@ -1276,7 +1287,7 @@ txa_call_source(QueryDesc *desc)
     FuncExpr *call;
     uint32 hash;
     ListCell *cell;
-    const char *text;
+    const char *call_text;
     size_t length;
     List *raw;
     bool plain;
@@ -1289,11 +1300,11 @@ txa_call_source(QueryDesc *desc)
         return false;
 
     /*
-     * A parameter of another type reaches the call through a coercion, which a
-     * custom plan folds into a constant and a generic plan keeps, so the same
-     * call would qualify or count by the plan cache's choice.  Only parameters
-     * of type text qualify.  A parameter list with fetch hooks does not show
-     * the types of its parameters.
+     * A parameter of another type reaches the call through a coercion, which
+     * a custom plan folds into a constant and a generic plan keeps, so the
+     * same call would qualify or count by the plan cache's choice.  Only
+     * parameters of type text qualify.  A parameter list with fetch hooks
+     * does not show the types of its parameters.
      */
     if (params != NULL)
     {
@@ -1317,18 +1328,22 @@ txa_call_source(QueryDesc *desc)
             return false;
     }
 
-    text = desc->sourceText + stmt->stmt_location;
-    length = stmt->stmt_len > 0 ? strnlen(text, stmt->stmt_len) : strlen(text);
+    call_text = desc->sourceText + stmt->stmt_location;
+    if (stmt->stmt_len > 0)
+        length = strnlen(call_text, stmt->stmt_len);
+    else
+        length = strlen(call_text);
     for (size_t i = 1; i < length; i++)
     {
-        if (text[i] == '\'' && text[i - 1] == '\\')
+        if (call_text[i] == '\'' && call_text[i - 1] == '\\')
             return false;
     }
     if (length == 0)
         return false;
     for (int i = 0; i < TXA_CALL_TEXTS; i++)
     {
-        if (call_texts[i].length == length && memcmp(call_texts[i].text, text, length) == 0)
+        if (call_texts[i].length == length &&
+            memcmp(call_texts[i].text, call_text, length) == 0)
             return true;
     }
 
@@ -1337,7 +1352,7 @@ txa_call_source(QueryDesc *desc)
                                                   "TXAnchor call text",
                                                   ALLOCSET_SMALL_SIZES);
     old_context = MemoryContextSwitchTo(call_text_context);
-    raw = raw_parser(pnstrdup(text, length), RAW_PARSE_DEFAULT);
+    raw = raw_parser(pnstrdup(call_text, length), RAW_PARSE_DEFAULT);
     plain = list_length(raw) == 1 && txa_plain_call(linitial_node(RawStmt, raw)->stmt);
     MemoryContextSwitchTo(old_context);
     MemoryContextReset(call_text_context);
@@ -1345,7 +1360,7 @@ txa_call_source(QueryDesc *desc)
     {
         TxaCallText *entry = &call_texts[call_text_next];
 
-        memcpy(entry->text, text, length);
+        memcpy(entry->text, call_text, length);
         entry->length = length;
         call_text_next = (call_text_next + 1) % TXA_CALL_TEXTS;
     }
@@ -1647,17 +1662,19 @@ txa_process_utility(PlannedStmt *stmt, const char *query_string,
         bool simple = txa_simple_protocol_portal();
 
         capture.explicit_begin = true;
+
         /*
          * A simple-protocol BEGIN follows the drop of the unnamed statement;
          * it is recognised by the same test that clears the condition.  An
          * extended-protocol BEGIN qualifies only when the watch has missed no
          * Parse since the last simple-protocol statement; arm checks the
-         * unnamed statement and the named ones.  BEGIN must be the only statement
-         * of its text: a Parse holds one statement, and exec_simple_query
-         * opens an implicit block before each statement of a longer string,
-         * so a simple-protocol BEGIN outside a block is alone; inside one
-         * (a longer string, or pipelined messages before it) its text is
-         * parsed again.  arm checks the named prepared statements.
+         * unnamed statement and the named ones.  BEGIN must be the only
+         * statement of its text: a Parse holds one statement, and
+         * exec_simple_query opens an implicit block before each statement of
+         * a longer string, so a simple-protocol BEGIN outside a block is
+         * alone; inside one (a longer string, or pipelined messages before
+         * it) its text is parsed again.  arm checks the named prepared
+         * statements.
          */
         capture.protocol_proved = ActivePortal != NULL &&
                                   (simple || !unproved_parse_since_simple) &&

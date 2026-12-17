@@ -36,17 +36,21 @@
 /*
  * Whether the server reports the server_version_num of the release this build is for.
  * Capture relies on internals of that release: the node shapes that the D5 checks read;
- * the grammar's shape of an API call, and backslash_quote as the only setting that changes
- * how the lexer reads a text; the memory contexts of a message, of a saved plan
- * (CachedPlanSource, "unnamed prepared statement") and of the portals (TopPortalContext,
- * PortalHoldContext), with new children linked first; the reset of MessageContext at the
- * top of the main loop; where ActivePortal is set, and that a portal's statements were
- * parsed as whole statements from its text; which statements a failed block binds;
- * that inlining a SQL function records it in the plan and skips a function that needs the
- * fmgr hook; where a transaction takes its start time; and when a function call reaches
- * object_access_hook. The read functions rely on the order in which recovery publishes
- * replay positions. Each of them is reviewed again for a new minor release. On another
- * release _PG_init() installs no hook and arm(), validate() and history() refuse.
+ * the grammar's shape of an API call, and backslash_quote as the only lexer setting, which
+ * can only make the lexer raise an error at a backslash before a quote; which utility
+ * statements parse analysis transforms (stmt_requires_parse_analysis); the memory contexts
+ * of a message, of a saved plan (CachedPlanSource, "unnamed prepared statement") and of
+ * the portals (TopPortalContext, PortalHoldContext), with new children linked first; the
+ * reset of MessageContext at the top of the main loop; where ActivePortal is set, and that
+ * a portal's statements, a cursor's included, were parsed as whole statements in the
+ * default mode from its text; which statements a failed block binds; that inlining a SQL
+ * function records it in the plan and skips a function that needs the fmgr hook, that a
+ * plan records a function from FirstUnpinnedObjectId on as the PROCOID hash of its OID,
+ * and that a support function's simplification records nothing; where a transaction takes
+ * its start time; and when a function call reaches object_access_hook. The read functions
+ * rely on the order in which recovery publishes replay positions. Each of them is reviewed
+ * again for a new minor release. On another release _PG_init() installs no hook and arm(),
+ * validate() and history() refuse.
  */
 bool
 txa_dml_server_qualified(const char **server_version)

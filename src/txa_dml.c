@@ -317,11 +317,77 @@ txa_function(Oid function)
     return false;
 }
 
-/* Whether the D5 expression check admits a call of this function. */
+/*
+ * The input and output functions of the proved types.  The planner folds an
+ * I/O coercion between them, which the D5 expression check admits, by calling
+ * both.
+ */
+static bool
+txa_io_function(Oid function)
+{
+    switch (function)
+    {
+        case F_BOOLIN:
+        case F_BOOLOUT:
+        case F_INT2IN:
+        case F_INT2OUT:
+        case F_INT4IN:
+        case F_INT4OUT:
+        case F_INT8IN:
+        case F_INT8OUT:
+        case F_FLOAT4IN:
+        case F_FLOAT4OUT:
+        case F_FLOAT8IN:
+        case F_FLOAT8OUT:
+        case F_NUMERIC_IN:
+        case F_NUMERIC_OUT:
+        case F_TEXTIN:
+        case F_TEXTOUT:
+        case F_VARCHARIN:
+        case F_VARCHAROUT:
+        case F_BPCHARIN:
+        case F_BPCHAROUT:
+        case F_BYTEAIN:
+        case F_BYTEAOUT:
+        case F_UUID_IN:
+        case F_UUID_OUT:
+        case F_JSON_IN:
+        case F_JSON_OUT:
+        case F_JSONB_IN:
+        case F_JSONB_OUT:
+        case F_DATE_IN:
+        case F_DATE_OUT:
+        case F_TIME_IN:
+        case F_TIME_OUT:
+        case F_TIMESTAMP_IN:
+        case F_TIMESTAMP_OUT:
+        case F_TIMESTAMPTZ_IN:
+        case F_TIMESTAMPTZ_OUT:
+        case F_INTERVAL_IN:
+        case F_INTERVAL_OUT:
+        case F_NAMEIN:
+        case F_NAMEOUT:
+        case F_OIDIN:
+        case F_OIDOUT:
+        case F_TIDIN:
+        case F_TIDOUT:
+        case F_XIDIN:
+        case F_XIDOUT:
+        case F_XID8IN:
+        case F_XID8OUT:
+            return true;
+    }
+    return false;
+}
+
+/*
+ * Whether the D5 expression check admits a call of this function, or the
+ * planner calls it to fold an expression that the check admits.
+ */
 bool
 txa_dml_function_allowed(Oid function)
 {
-    return txa_function(function);
+    return txa_function(function) || txa_io_function(function);
 }
 
 static bool

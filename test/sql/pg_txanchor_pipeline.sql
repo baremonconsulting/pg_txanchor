@@ -462,9 +462,10 @@ SELECT :'pl_result' AS utility_bind_synced_control;
 --      controlled call: before arm it counts as an effect, after arm it makes
 --      the capture unsupported, and a take drops the pending result.  This
 --      holds for functions inside and outside the D5 allow-list, and when
---      parse analysis has seen the message before planning.  19e: constant folding of an I/O conversion
---      between proved types in an armed DML (a custom plan folds the bound
---      value) keeps the capture exact.
+--      parse analysis has seen the message before planning.  19e: a custom
+--      plan folds an I/O conversion between proved types of a bound value in
+--      an armed DML by calling the output and input functions, which the D5
+--      check admits, so the capture stays exact (see also 21d).
 VACUUM (DISABLE_PAGE_SKIPPING);
 BEGIN;
 SELECT txanchor.arm(pg_catalog.upper('pl-folded-arm'));
@@ -523,6 +524,87 @@ ROLLBACK;
 BEGIN\; SET synchronous_commit = on;
 SELECT txanchor.arm('pl-multi-begin');
 ROLLBACK;
+
+-- 21. A function that constant folding computes while a
+--     statement is planned counts unless the D5 expression check admits it,
+--     whatever ran earlier in the same message.  21a: a Bind of a named DML
+--     that folds reverse() right after an extended arm first drops the arm's
+--     unnamed portal, which finishes its executor; 21b is the control after a
+--     simple-protocol arm.  21c: reverse() folded in the second statement of a
+--     simple-protocol string.  21d: the planner folds an I/O conversion between
+--     proved types, which the expression check admits, as calls of the output
+--     and input functions; the capture stays exact after a simple-protocol arm
+--     and in a second extended DML.  21e: the planner evaluates an immutable
+--     SQL function that returns a constant, which counts as an effect before
+--     arm, but it inlines a stable one, which runs nothing, and arm sees an
+--     ordinary constant.  21f: libpq cases.  A Bind that fails inside a
+--     savepoint before arm, and the rollback of a savepoint before arm without
+--     one, count as effects; a released savepoint does not.  An arm call that
+--     folds a function after a bound arm call counts as an effect, although
+--     creating its portal finishes the executor of the earlier one.  A named
+--     empty statement after a proved verdict clears it.
+VACUUM (DISABLE_PAGE_SKIPPING);
+INSERT INTO txa_pl_libpq VALUES ($1, pg_catalog.reverse($2)) \parse pl_rev_insert
+BEGIN \bind \g
+SELECT txanchor.arm($1) \bind 'pl-fold-after-portal' \g
+\bind_named pl_rev_insert 60 'cba' \g
+COMMIT \bind \g
+SELECT txanchor.take_commit_token($1) AS pl_token \bind 'pl-fold-after-portal' \gset
+SELECT CASE WHEN split_part(:'pl_token', ':', 3) = 'exact' THEN 'exact'
+            ELSE :'pl_token' END AS fold_after_portal;
+BEGIN;
+SELECT txanchor.arm('pl-fold-after-simple-arm');
+\bind_named pl_rev_insert 61 'fed' \g
+COMMIT;
+SELECT txanchor.take_commit_token('pl-fold-after-simple-arm') AS pl_token \gset
+SELECT CASE WHEN split_part(:'pl_token', ':', 3) = 'exact' THEN 'exact'
+            ELSE :'pl_token' END AS fold_after_simple_arm;
+\close_prepared pl_rev_insert
+BEGIN;
+SELECT txanchor.arm('pl-fold-second-statement');
+INSERT INTO txa_pl_libpq VALUES (62, 'first') \; INSERT INTO txa_pl_libpq VALUES (63, pg_catalog.reverse('dnoces'));
+COMMIT;
+SELECT txanchor.take_commit_token('pl-fold-second-statement') AS pl_token \gset
+SELECT CASE WHEN split_part(:'pl_token', ':', 3) = 'exact' THEN 'exact'
+            ELSE :'pl_token' END AS fold_second_statement;
+BEGIN;
+SELECT txanchor.arm('pl-folded-io-simple-arm');
+INSERT INTO txa_pl_libpq VALUES ($1, ($2::pg_catalog.int4)::pg_catalog.text) \bind 64 65 \g
+COMMIT;
+SELECT txanchor.take_commit_token('pl-folded-io-simple-arm') AS pl_token \gset
+SELECT CASE WHEN split_part(:'pl_token', ':', 3) = 'exact' THEN 'exact'
+            ELSE :'pl_token' END AS folded_io_simple_arm;
+BEGIN \bind \g
+SELECT txanchor.arm($1) \bind 'pl-folded-io-second' \g
+INSERT INTO txa_pl_libpq VALUES ($1, $2) \bind 66 'first' \g
+INSERT INTO txa_pl_libpq VALUES ($1, ($2::pg_catalog.int4)::pg_catalog.text) \bind 67 68 \g
+COMMIT \bind \g
+SELECT txanchor.take_commit_token($1) AS pl_token \bind 'pl-folded-io-second' \gset
+SELECT CASE WHEN split_part(:'pl_token', ':', 3) = 'exact' THEN 'exact'
+            ELSE :'pl_token' END AS folded_io_second;
+CREATE FUNCTION pl_evaluated_request() RETURNS text LANGUAGE sql IMMUTABLE
+    RETURN 'pl-evaluated-arm';
+CREATE FUNCTION pl_inline_request() RETURNS text LANGUAGE sql STABLE
+    RETURN 'pl-inline-arm';
+SELECT pl_evaluated_request(), pl_inline_request();
+BEGIN;
+SELECT txanchor.arm(pl_evaluated_request());
+ROLLBACK;
+BEGIN;
+SELECT txanchor.arm(pl_inline_request());
+ROLLBACK;
+DROP FUNCTION pl_evaluated_request(), pl_inline_request();
+SELECT id, op FROM txa_pl_libpq WHERE id BETWEEN 60 AND 68 ORDER BY id;
+\set pl_result `:pl_client failed-bind-in-savepoint`
+SELECT :'pl_result' AS failed_bind_in_savepoint;
+\set pl_result `:pl_client savepoint-rollback-before-arm`
+SELECT :'pl_result' AS savepoint_rollback_before_arm;
+\set pl_result `:pl_client savepoint-release-control`
+SELECT :'pl_result' AS savepoint_release_control;
+\set pl_result `:pl_client folded-arm-after-bound-arm`
+SELECT :'pl_result' AS folded_arm_after_bound_arm;
+\set pl_result `:pl_client named-empty-after-proved`
+SELECT :'pl_result' AS named_empty_after_proved;
 
 SELECT id, op FROM txa_pl ORDER BY id;
 DROP TABLE txa_pl_deferred, txa_pl, txa_pl_libpq;

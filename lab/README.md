@@ -134,8 +134,10 @@ once to insert an explicit receipt and verify its `CAPTURED` outcome.
 The result belongs to that request and physical backend. Consume it once, in
 the first standalone statement after COMMIT. A mismatched request discards
 it. Savepoint rollback, 2PC, an ineligible receipt table and asynchronous
-commits are refused. Abort and durability outcomes follow the existing
-transaction lifecycle.
+commits are refused. A savepoint rollback between `BEGIN` and `arm`, including
+the one after a failed Bind, makes `arm` return
+`UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS`. Abort and durability outcomes follow
+the existing transaction lifecycle.
 
 The schema and API are restricted by default. See the [candidate role grants](#direct-read-candidate) for the application and diagnostics interfaces.
 

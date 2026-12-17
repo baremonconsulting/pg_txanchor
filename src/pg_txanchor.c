@@ -921,26 +921,24 @@ txa_fmgr(FmgrHookEventType event, FmgrInfo *function, Datum *arg)
  *
  * Within the message of a statement, functions are reported while a Bind
  * reads its parameters (a domain's CHECK), while the planner folds constants
- * (evaluate_expr reaches ExecInitFunc), and while an executor or a utility
- * command runs.  ExecutorStart classifies a statement by its plan, in which a
- * folded call is a constant.  So every reported function marks the message as
- * folded, until ExecutorStart has classified the next statement, an executor
- * finishes, the message ends or the transaction ends: an API call classified
- * while the mark is set is not a controlled call, since a function computed
- * one of its arguments.  An executor that runs during the planning of another
- * statement, the body of a SQL function that folding evaluates, clears the
- * mark, but ExecutorStart counts that inner statement itself wherever the
- * mark matters: in a transaction block, with a pending result and before
- * BEGIN.  Application DML keeps its folded constants.  A function reported
- * before any hook of its message, such as the folding during a Bind, counts
- * as a statement of its own unless the D5 expression check admits it
- * (txa_dml_function_allowed); in an armed transaction the parse hook checks
- * the Query of a statement that parse analysis sees before planning.  The
- * Bind itself is classified when its message ends (txa_new_portals).  A hook
- * can still record the message first for another statement: a Bind replaces
- * the unnamed portal, and the cleanup of the old portal can finish its
- * executor.  The parameters of such a Bind are still classified at the end
- * of its message.
+ * (evaluate_expr reaches ExecInitFunc) and while a portal starts or runs.
+ * PostgreSQL 19.0 sets ActivePortal only in PortalStart, PortalRun and
+ * PortalRunFetch, and restores it when they return or fail.  A portal that
+ * starts or runs executes a statement that ExecutorStart or ProcessUtility
+ * has classified, so the functions it reports need nothing more.  Any other
+ * function runs before the next statement of the message is classified, and
+ * ExecutorStart classifies a statement by its plan, in which a folded call is
+ * a constant.  So such a function marks the message as folded until
+ * ExecutorStart has classified the next statement, the message ends or the
+ * transaction ends: an API call classified while the mark is set is not a
+ * controlled call, since a function computed one of its arguments.  A
+ * function that the D5 expression check admits (txa_dml_function_allowed)
+ * keeps the folded constants of application DML exact; any other function
+ * counts as a statement of its own, whatever ran earlier in the message.  An
+ * executor that starts while the planner folds a constant, in the body of
+ * the function that it evaluates, clears the mark, but that function has
+ * counted already: the D5 check admits no function that starts an executor.
+ * The Bind itself is classified when its message ends (txa_new_portals).
  */
 static void
 txa_object_access(ObjectAccessType access, Oid class_id, Oid object_id,
@@ -952,8 +950,10 @@ txa_object_access(ObjectAccessType access, Oid class_id, Oid object_id,
         return;
     if (debug_query_string != NULL && message_watch_live)
     {
+        if (ActivePortal != NULL)
+            return;
         message_folded = true;
-        if (message_observed || txa_dml_function_allowed(object_id))
+        if (txa_dml_function_allowed(object_id))
             return;
     }
     txa_observe_message();
@@ -1156,7 +1156,6 @@ txa_executor_finish(QueryDesc *desc)
             previous_executor_finish(desc);
         else
             standard_ExecutorFinish(desc);
-        message_folded = false;
         return;
     }
     state->finishing = true;
@@ -1174,7 +1173,6 @@ txa_executor_finish(QueryDesc *desc)
             state->finishing = false;
     }
     PG_END_TRY();
-    message_folded = false;
 
     if (capture.dml == state)
     {
@@ -1437,6 +1435,13 @@ txa_subxact_callback(SubXactEvent event, SubTransactionId my_subid,
 {
     if (event == SUBXACT_EVENT_ABORT_SUB)
     {
+        /*
+         * The message of a failed Bind ends in an aborted subtransaction,
+         * where its portal is not classified, and a rollback hides what ran
+         * in the subtransaction.  Before arm it counts as an effect.
+         */
+        if (!capture.armed)
+            capture.prearm_effect_seen = true;
         txa_invalidate(TXA_REASON_SUBXACT_ABORT);
         capture.dml = NULL;
     }

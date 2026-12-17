@@ -26,6 +26,7 @@ import subprocess
 import sys
 
 INETOID = 869
+INT4OID = 23
 INV_READ = 0x00040000
 OK_STATUSES = {"PGRES_COMMAND_OK", "PGRES_TUPLES_OK", "PGRES_EMPTY_QUERY"}
 
@@ -311,15 +312,16 @@ class RawProtocol:
                 fail(step, "the connection does not accept data")
             data = data[os.write(self.fd, data):]
 
-    def receive(self, step):
-        """The next message other than a notice or a parameter status."""
+    def receive(self, step, errors=False):
+        """The next message other than a notice or a parameter status.  An
+        ErrorResponse fails the step unless errors is true."""
         while True:
             if len(self.pending) >= 5:
                 size = struct.unpack("!I", self.pending[1:5])[0]
                 if len(self.pending) >= 1 + size:
                     kind, body = self.pending[:1], self.pending[5:1 + size]
                     self.pending = self.pending[1 + size:]
-                    if kind == b"E":
+                    if kind == b"E" and not errors:
                         fail(step, " ".join(field[1:].decode(errors="replace")
                                             for field in body.split(b"\0")
                                             if field[:1] in (b"S", b"M")))
@@ -332,6 +334,12 @@ class RawProtocol:
             if not chunk:
                 fail(step, "the server closed the connection")
             self.pending += chunk
+
+    def until_error(self, step, last):
+        """Read up to an ErrorResponse, then up to a message of type last."""
+        while self.receive(step, errors=True)[0] != b"E":
+            pass
+        self.until(step, last)
 
     def until(self, step, last):
         """Read up to a message of type last; return the first column of each row."""
@@ -672,6 +680,77 @@ def utility_bind_before_begin(session, sync=False):
     return "arm=%s take=%s" % (armed, taken)
 
 
+def failed_bind_in_savepoint(session, bind=True, rollback=True):
+    """A Bind that fails inside a savepoint before arm is never
+    classified, because its message ends in an aborted subtransaction.  The named
+    statement has an inet and an int4 parameter; inet_in runs before int4in
+    rejects 'x'.  After ROLLBACK TO and RELEASE a protocol Close removes the
+    statement, so arm finds no named statement with an unproved type.  Before arm
+    a rolled-back subtransaction counts as an effect, with a failed Bind or
+    without one.  A savepoint that is only released does not (control)."""
+    request = "pl-libpq-savepoint-%s" % ("bind" if bind else "rollback" if rollback
+                                         else "release")
+    load(session)
+    session.parse("parse statement", "pl_savepoint_stmt", "SELECT $1::pg_catalog.text, $2",
+                  [INETOID, INT4OID])
+    # Warm this new backend's caches, so that no cold catalogue lookup writes WAL
+    # before arm and refuses it for another reason.
+    session.simple("warm inet", "SELECT '192.0.2.1'::pg_catalog.inet, 1::pg_catalog.int4")
+    session.simple("begin", "BEGIN")
+    session.simple("savepoint", "SAVEPOINT pl_savepoint")
+    raw = RawProtocol(session)
+    if bind:
+        raw.send("failed bind", raw_bind([b"192.0.2.1", b"x"], "pl_savepoint_stmt"),
+                 RAW_SYNC)
+        raw.until_error("failed bind", b"Z")
+    if rollback:
+        session.simple("rollback to", "ROLLBACK TO SAVEPOINT pl_savepoint")
+    session.simple("release", "RELEASE SAVEPOINT pl_savepoint")
+    raw.send("close", raw_close_statement("pl_savepoint_stmt"), RAW_SYNC)
+    raw.until("close", b"Z")
+    armed = session.simple("arm", "SELECT txanchor.arm('%s')" % request)
+    session.simple("rollback", "ROLLBACK")
+    return "arm=%s" % armed
+
+
+def folded_arm_after_bound_arm(session):
+    """A simple-protocol statement is planned before it creates its
+    portal, and creating the unnamed portal drops the one that is there.  After a
+    simple-protocol BEGIN an arm call is bound into the unnamed portal without an
+    Execute, so that portal keeps a started executor.  The arm call that follows
+    folds upper() while it is planned; dropping the old portal finishes that
+    executor before the new arm call is classified, and the folding must still
+    make it an uncontrolled call that counts as an effect before arm."""
+    request = "pl-libpq-folded-after-bound-arm"
+    load(session)
+    session.simple("warm upper", "SELECT pg_catalog.upper('x')")
+    session.simple("begin", "BEGIN")
+    raw = RawProtocol(session)
+    raw.send("bind arm", raw_parse("SELECT txanchor.arm($1)", 1),
+             raw_bind([b"pl-libpq-bound-arm"]), RAW_SYNC)
+    raw.until("bind arm", b"Z")
+    armed = session.simple("arm", "SELECT txanchor.arm(pg_catalog.upper('%s'))" % request)
+    session.simple("rollback", "ROLLBACK")
+    return "arm=%s" % armed
+
+
+def named_empty_after_proved(session):
+    """arm keeps a proved verdict for the named prepared statements
+    until a statement is prepared.  A named empty statement with an inet parameter
+    is stored without parse analysis, and it must still clear that verdict."""
+    load(session)
+    session.simple("begin", "BEGIN")
+    first = session.simple("arm", "SELECT txanchor.arm('pl-libpq-proved-first')")
+    session.simple("rollback", "ROLLBACK")
+    taken = session.simple("take", "SELECT txanchor.take_commit_token('pl-libpq-proved-first')")
+    session.parse("parse empty", "pl_named_empty_inet", "", [INETOID])
+    session.simple("begin", "BEGIN")
+    armed = session.simple("arm", "SELECT txanchor.arm('pl-libpq-named-empty')")
+    session.simple("rollback", "ROLLBACK")
+    session.simple("deallocate", "DEALLOCATE pl_named_empty_inet")
+    return "first=%s take=%s arm=%s" % (first, taken, armed)
+
+
 LOID = 31031
 
 
@@ -888,12 +967,20 @@ CASES = {
     "fastpath-before-load": fastpath_before_load,
     "lo-read-after-arm": lo_read_after_arm,
     "deferred-sync-control": deferred_sync_control,
+    "failed-bind-in-savepoint": failed_bind_in_savepoint,
+    "savepoint-rollback-before-arm": lambda s: failed_bind_in_savepoint(s, bind=False),
+    "savepoint-release-control": lambda s: failed_bind_in_savepoint(s, bind=False,
+                                                                     rollback=False),
+    "folded-arm-after-bound-arm": folded_arm_after_bound_arm,
+    "named-empty-after-proved": named_empty_after_proved,
 }
 
 # Cases whose messages go to the socket directly need a connection without encryption.
 RAW_CASES = {"fastpath-before-extended-begin", "generic-bind-before-arm",
              "utility-bind-before-begin", "utility-bind-synced-control",
-             "preload-bind-before-first-hook", "preload-bind-before-first-hook-synced"}
+             "preload-bind-before-first-hook", "preload-bind-before-first-hook-synced",
+             "failed-bind-in-savepoint", "savepoint-rollback-before-arm",
+             "savepoint-release-control", "folded-arm-after-bound-arm"}
 
 
 def main():

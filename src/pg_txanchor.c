@@ -28,6 +28,7 @@
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/fmgrprotos.h"
+#include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/portal.h"
@@ -129,6 +130,17 @@ typedef struct TxaResult
 
 /* False on a release this build is not qualified for: see _PG_init(). */
 static bool server_qualified;
+
+/*
+ * pg_txanchor.commit_token holds the outcome of the last report arm of this
+ * session.  Only the identity that the value was published for may see it:
+ * published_user and published_session are invalid while it is empty, or
+ * while a value that failed to replace it is left over.
+ */
+static char *commit_token;
+static config_handle *commit_token_handle;
+static Oid published_user = InvalidOid;
+static Oid published_session = InvalidOid;
 
 /* A result lives only until the next standalone API call on this backend. */
 static bool lifecycle_ready;
@@ -1844,6 +1856,23 @@ txa_subxact_callback(SubXactEvent event, SubTransactionId my_subid,
     }
 }
 
+/*
+ * Show hook of pg_txanchor.commit_token, used by SHOW, current_setting() and
+ * the ParameterStatus message alike.  It tests for an empty value first, so
+ * the report of the initial value under shared_preload_libraries calls no
+ * function that needs an established session.  It allocates nothing and
+ * raises no error.
+ */
+static const char *
+txa_show_commit_token(void)
+{
+    if (commit_token == NULL || commit_token[0] == '\0')
+        return "";
+    if (GetUserId() != published_user || GetSessionUserId() != published_session)
+        return "";
+    return commit_token;
+}
+
 void
 _PG_init(void)
 {
@@ -1867,6 +1896,24 @@ _PG_init(void)
         return;
     }
     server_qualified = true;
+
+    /*
+     * Only the extension sets the parameter, at the end of a message and in
+     * ProcessUtility, so it is internal, like in_hot_standby, and SET,
+     * ALTER SYSTEM, the configuration file and connection options cannot
+     * change it.  It is reported to the client, which reads the outcome there.
+     */
+    DefineCustomStringVariable("pg_txanchor.commit_token",
+                               "Outcome of the last transaction armed with report delivery.",
+                               NULL,
+                               &commit_token,
+                               "",
+                               PGC_INTERNAL,
+                               GUC_REPORT | GUC_SUPERUSER_ONLY | GUC_NO_SHOW_ALL |
+                               GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE,
+                               NULL, NULL, txa_show_commit_token);
+    MarkGUCPrefixReserved("pg_txanchor");
+    commit_token_handle = get_config_handle("pg_txanchor.commit_token");
 
     /* A backend that loaded us mid-transaction must finish that transaction. */
     lifecycle_ready = !IsTransactionState();

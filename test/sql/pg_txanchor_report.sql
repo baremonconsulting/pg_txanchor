@@ -100,5 +100,44 @@ BEGIN;
 SELECT txanchor.arm(request_id => 'rp-named', delivery => 'report');
 ROLLBACK;
 
+-- T19. The parameter exists once the library is loaded, starts empty, and
+-- has a row in neither SHOW ALL nor pg_settings, not even for a superuser.
+-- Only a role with the privileges of pg_read_all_settings may examine it.
+SHOW pg_txanchor.commit_token;
+SELECT count(*) AS settings_rows FROM pg_settings WHERE name LIKE 'pg_txanchor%';
+SET ROLE regress_txa_report_user;
+SHOW pg_txanchor.commit_token;
+SELECT current_setting('pg_txanchor.commit_token');
+SELECT current_setting('pg_txanchor.commit_token', true);
+SELECT count(*) AS settings_rows FROM pg_settings WHERE name LIKE 'pg_txanchor%';
+RESET ROLE;
+
+-- T20. No statement can set the parameter, and the prefix pg_txanchor is
+-- reserved.
+SET pg_txanchor.commit_token = 'R1:1:forged:TXA1';
+RESET pg_txanchor.commit_token;
+SELECT set_config('pg_txanchor.commit_token', 'R1:1:forged:TXA1', false);
+-- ALTER SYSTEM and ALTER ROLE would keep a value that they accepted, so they
+-- run only after set_config has failed as it must.
+\if :ERROR
+ALTER SYSTEM SET pg_txanchor.commit_token = 'R1:1:forged:TXA1';
+ALTER ROLE regress_txa_report_user SET pg_txanchor.commit_token = 'R1:1:forged:TXA1';
+\endif
+SET pg_txanchor.anything = 'x';
+SHOW pg_txanchor.commit_token;
+
+-- T24, T19, T20.  In a new backend that loads the library lazily and never
+-- arms with report, the server sends no ParameterStatus for the parameter
+-- and SHOW ALL has no row for it.  A value given with -c at connection
+-- start is a placeholder until the library loads; the load drops it with a
+-- warning, so the parameter starts empty, and it drops any other
+-- placeholder under the reserved prefix.
+\getenv abs_srcdir PG_ABS_SRCDIR
+\set rp_client 'python3 ' :abs_srcdir '/libpq_protocol_client.py ' :DBNAME
+\set rp_result `:rp_client report-unreported-take`
+SELECT :'rp_result' AS unreported_take;
+\set rp_result `:rp_client report-connect-option`
+SELECT :'rp_result' AS connect_option;
+
 DROP EXTENSION pg_txanchor;
 DROP ROLE regress_txa_report_user;

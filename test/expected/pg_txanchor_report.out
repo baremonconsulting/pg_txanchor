@@ -215,5 +215,84 @@ SELECT txanchor.arm(request_id => 'rp-named', delivery => 'report');
 (1 row)
 
 ROLLBACK;
+-- T19. The parameter exists once the library is loaded, starts empty, and
+-- has a row in neither SHOW ALL nor pg_settings, not even for a superuser.
+-- Only a role with the privileges of pg_read_all_settings may examine it.
+SHOW pg_txanchor.commit_token;
+ pg_txanchor.commit_token 
+--------------------------
+ 
+(1 row)
+
+SELECT count(*) AS settings_rows FROM pg_settings WHERE name LIKE 'pg_txanchor%';
+ settings_rows 
+---------------
+             0
+(1 row)
+
+SET ROLE regress_txa_report_user;
+SHOW pg_txanchor.commit_token;
+ERROR:  permission denied to examine "pg_txanchor.commit_token"
+DETAIL:  Only roles with privileges of the "pg_read_all_settings" role may examine this parameter.
+SELECT current_setting('pg_txanchor.commit_token');
+ERROR:  permission denied to examine "pg_txanchor.commit_token"
+DETAIL:  Only roles with privileges of the "pg_read_all_settings" role may examine this parameter.
+SELECT current_setting('pg_txanchor.commit_token', true);
+ERROR:  permission denied to examine "pg_txanchor.commit_token"
+DETAIL:  Only roles with privileges of the "pg_read_all_settings" role may examine this parameter.
+SELECT count(*) AS settings_rows FROM pg_settings WHERE name LIKE 'pg_txanchor%';
+ settings_rows 
+---------------
+             0
+(1 row)
+
+RESET ROLE;
+-- T20. No statement can set the parameter, and the prefix pg_txanchor is
+-- reserved.
+SET pg_txanchor.commit_token = 'R1:1:forged:TXA1';
+ERROR:  parameter "pg_txanchor.commit_token" cannot be changed
+RESET pg_txanchor.commit_token;
+ERROR:  parameter "pg_txanchor.commit_token" cannot be changed
+SELECT set_config('pg_txanchor.commit_token', 'R1:1:forged:TXA1', false);
+ERROR:  parameter "pg_txanchor.commit_token" cannot be changed
+-- ALTER SYSTEM and ALTER ROLE would keep a value that they accepted, so they
+-- run only after set_config has failed as it must.
+\if :ERROR
+ALTER SYSTEM SET pg_txanchor.commit_token = 'R1:1:forged:TXA1';
+ERROR:  parameter "pg_txanchor.commit_token" cannot be changed
+ALTER ROLE regress_txa_report_user SET pg_txanchor.commit_token = 'R1:1:forged:TXA1';
+ERROR:  parameter "pg_txanchor.commit_token" cannot be changed
+\endif
+SET pg_txanchor.anything = 'x';
+ERROR:  invalid configuration parameter name "pg_txanchor.anything"
+DETAIL:  "pg_txanchor" is a reserved prefix.
+SHOW pg_txanchor.commit_token;
+ pg_txanchor.commit_token 
+--------------------------
+ 
+(1 row)
+
+-- T24, T19, T20.  In a new backend that loads the library lazily and never
+-- arms with report, the server sends no ParameterStatus for the parameter
+-- and SHOW ALL has no row for it.  A value given with -c at connection
+-- start is a placeholder until the library loads; the load drops it with a
+-- warning, so the parameter starts empty, and it drops any other
+-- placeholder under the reserved prefix.
+\getenv abs_srcdir PG_ABS_SRCDIR
+\set rp_client 'python3 ' :abs_srcdir '/libpq_protocol_client.py ' :DBNAME
+\set rp_result `:rp_client report-unreported-take`
+SELECT :'rp_result' AS unreported_take;
+                                unreported_take                                 
+--------------------------------------------------------------------------------
+ status=None/None arm=ARMED take=UNAVAILABLE:NO_SUPPORTED_WRITE show_all_rows=0
+(1 row)
+
+\set rp_result `:rp_client report-connect-option`
+SELECT :'rp_result' AS connect_option;
+                                                                                             connect_option                                                                                             
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ notices=WARNING:  parameter "pg_txanchor.commit_token" cannot be changed | WARNING:  invalid configuration parameter name "pg_txanchor.other", removing it show='' status=None other=PGRES_FATAL_ERROR
+(1 row)
+
 DROP EXTENSION pg_txanchor;
 DROP ROLE regress_txa_report_user;

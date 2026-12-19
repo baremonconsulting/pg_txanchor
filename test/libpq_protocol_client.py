@@ -138,6 +138,11 @@ pq.lo_read.restype = ctypes.c_int
 pq.lo_read.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t]
 pq.lo_close.restype = ctypes.c_int
 pq.lo_close.argtypes = [ctypes.c_void_p, ctypes.c_int]
+pq.PQparameterStatus.restype = ctypes.c_char_p
+pq.PQparameterStatus.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+PQnoticeProcessor = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_char_p)
+pq.PQsetNoticeProcessor.restype = ctypes.c_void_p
+pq.PQsetNoticeProcessor.argtypes = [ctypes.c_void_p, PQnoticeProcessor, ctypes.c_void_p]
 
 
 def conninfo_value(value):
@@ -153,6 +158,34 @@ class Session:
 
     def finish(self):
         pq.PQfinish(self.conn)
+
+    def parameter(self, name):
+        """The value of a reported parameter as libpq last received it, or None if
+        the server never reported it on this connection."""
+        value = pq.PQparameterStatus(self.conn, name.encode())
+        return None if value is None else value.decode()
+
+    def collect_notices(self):
+        """Keep the server's notices and warnings, in order, in self.notices."""
+        self.notices = []
+
+        def keep(_arg, message):
+            self.notices.append(message.decode(errors="replace").strip())
+
+        self.notice_processor = PQnoticeProcessor(keep)
+        pq.PQsetNoticeProcessor(self.conn, self.notice_processor, None)
+
+    def rows(self, step, sql):
+        """The first column of every row of a simple-protocol query."""
+        res = pq.PQexec(self.conn, sql.encode())
+        status = pq.PQresStatus(pq.PQresultStatus(res)).decode()
+        if status != "PGRES_TUPLES_OK":
+            message = pq.PQresultErrorMessage(res).decode(errors="replace").strip()
+            pq.PQclear(res)
+            fail(step, "%s %s" % (status, message))
+        values = [pq.PQgetvalue(res, i, 0).decode() for i in range(pq.PQntuples(res))]
+        pq.PQclear(res)
+        return values
 
     def check(self, step, res):
         status = pq.PQresStatus(pq.PQresultStatus(res)).decode()
@@ -1265,6 +1298,38 @@ def deferred_sync_control(session):
     return "arm=%s take=%s" % (armed, exact(token))
 
 
+def report_unreported_take(s):
+    """TXA-44 T24 and T19: a backend that loads the library lazily reports no
+    pg_txanchor.commit_token, before or after a transaction armed for take, and
+    SHOW ALL has no row for the parameter."""
+    s.simple("load", "SELECT txanchor.capabilities()")
+    before = s.parameter("pg_txanchor.commit_token")
+    s.simple("begin", "BEGIN")
+    armed = s.simple("arm", "SELECT txanchor.arm('rp-unreported')")
+    s.simple("commit", "COMMIT")
+    take = s.simple("take", "SELECT txanchor.take_commit_token('rp-unreported')")
+    after = s.parameter("pg_txanchor.commit_token")
+    shown = [name for name in s.rows("show all", "SHOW ALL") if name.startswith("pg_txanchor")]
+    return "status=%s/%s arm=%s take=%s show_all_rows=%d" % (before, after, armed, take,
+                                                             len(shown))
+
+
+def report_connect_option(s):
+    """TXA-44 T20: values given with -c for pg_txanchor.commit_token and for another
+    name under the prefix are placeholders until the library loads.  The load
+    cannot apply the first to the internal parameter, so it starts empty, and the
+    reserved prefix removes the second."""
+    s.collect_notices()
+    s.simple("load", "SELECT txanchor.capabilities()")
+    shown = s.simple("show", "SHOW pg_txanchor.commit_token")
+    other = pq.PQexec(s.conn, b"SHOW pg_txanchor.other")
+    other_status = pq.PQresStatus(pq.PQresultStatus(other)).decode()
+    pq.PQclear(other)
+    return "notices=%s show=%r status=%s other=%s" % (
+        " | ".join(n.splitlines()[0] for n in s.notices), shown,
+        s.parameter("pg_txanchor.commit_token"), other_status)
+
+
 CASES = {
     "empty-before-begin": lambda s: before_begin(s, "", [INETOID]),
     "comment-before-begin": lambda s: before_begin(s, "/* only a comment */", [INETOID]),
@@ -1351,6 +1416,14 @@ CASES = {
     "multi-statement-write-first": lambda s: multi_statement_write(s, False),
     "multi-statement-write-last": lambda s: multi_statement_write(s, True),
     "long-call-texts": long_call_texts,
+    "report-unreported-take": report_unreported_take,
+    "report-connect-option": report_connect_option,
+}
+
+# Cases that connect with extra connection parameters.
+CONNECT_OPTIONS = {
+    "report-connect-option":
+        "options='-c pg_txanchor.commit_token=R1:1:forged:TXA1 -c pg_txanchor.other=1'",
 }
 
 # Cases whose messages go to the socket directly need a connection without encryption.
@@ -1372,7 +1445,7 @@ def main():
     if len(sys.argv) != 3 or sys.argv[2] not in CASES:
         raise SystemExit("usage: libpq_protocol_client.py DBNAME {%s}" % ",".join(CASES))
     session = Session(sys.argv[1], "sslmode=disable gssencmode=disable"
-                      if sys.argv[2] in RAW_CASES else "")
+                      if sys.argv[2] in RAW_CASES else CONNECT_OPTIONS.get(sys.argv[2], ""))
     try:
         print(CASES[sys.argv[2]](session))
     finally:

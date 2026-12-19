@@ -40,6 +40,7 @@ typedef struct TxaReplay
 PG_FUNCTION_INFO_V1(pg_txanchor_validate);
 PG_FUNCTION_INFO_V1(pg_txanchor_history);
 PG_FUNCTION_INFO_V1(pg_txanchor_capabilities);
+PG_FUNCTION_INFO_V1(pg_txanchor_capabilities_0_6);
 
 static bool
 parse_uint(const char *field, int radix, int max_digits, uint64 *result)
@@ -348,4 +349,15 @@ Datum
 pg_txanchor_capabilities(PG_FUNCTION_ARGS)
 {
     PG_RETURN_TEXT_P(cstring_to_text("pg_txanchor/0.5.0 txa-v2-exact direct-physical"));
+}
+
+/*
+ * Version 0.6.0 adds arm(text, text) with report delivery.  Each extension
+ * version names its own symbol, so a 0.5.0 installation that runs this library
+ * keeps reporting the profile of its own SQL objects.
+ */
+Datum
+pg_txanchor_capabilities_0_6(PG_FUNCTION_ARGS)
+{
+    PG_RETURN_TEXT_P(cstring_to_text("pg_txanchor/0.6.0 txa-v2-exact direct-physical token-report"));
 }

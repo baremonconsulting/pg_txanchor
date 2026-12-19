@@ -237,6 +237,7 @@ PG_FUNCTION_INFO_V1(pg_txanchor_probe_version);
 PG_FUNCTION_INFO_V1(pg_txanchor_arm);
 PG_FUNCTION_INFO_V1(pg_txanchor_arm_dml);
 PG_FUNCTION_INFO_V1(pg_txanchor_arm_v2);
+PG_FUNCTION_INFO_V1(pg_txanchor_arm_report);
 PG_FUNCTION_INFO_V1(pg_txanchor_capture_write);
 PG_FUNCTION_INFO_V1(pg_txanchor_take_commit_token);
 
@@ -1900,11 +1901,31 @@ pg_txanchor_probe_version(PG_FUNCTION_ARGS)
     PG_RETURN_TEXT_P(cstring_to_text("pg_txanchor/0.4.0 pg19-exact-capture-probe"));
 }
 
+/*
+ * Whether an outcome published at the end of the message that ends the
+ * transaction would reach the client.  Publication does not exist yet, so a
+ * report arm arms nothing.
+ */
+static bool
+txa_report_ready(void)
+{
+    return false;
+}
+
+/*
+ * arm(text, text) checks the request ID, then the delivery, then everything
+ * that arm(text) checks before HISTORY_UNKNOWN, then whether the outcome can
+ * be delivered.  The delivery checks come before arm writes to the capture
+ * state, so a refused report arm leaves nothing behind.
+ */
 static Datum
-txa_arm(FunctionCallInfo fcinfo, bool application_dml, bool token_v2)
+txa_arm(FunctionCallInfo fcinfo, bool application_dml, bool token_v2, bool report)
 {
     char *id = txa_request_id(PG_GETARG_DATUM(0));
+    Oid extension_oid;
 
+    if (report && strcmp(text_to_cstring(PG_GETARG_TEXT_PP(1)), "report") != 0)
+        PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:TOKEN_DELIVERY"));
     if (!server_qualified)
         PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:SERVER_VERSION_UNQUALIFIED"));
     if (!lifecycle_ready)
@@ -1929,9 +1950,13 @@ txa_arm(FunctionCallInfo fcinfo, bool application_dml, bool token_v2)
         (MyXactFlags & XACT_FLAGS_ACCESSEDTEMPNAMESPACE))
         PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS"));
 
-    capture.request.extension_oid = get_extension_oid("pg_txanchor", false);
+    extension_oid = get_extension_oid("pg_txanchor", false);
     if (application_dml && XLogRecPtrIsValid(XactLastRecEnd))
         PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS"));
+    if (report && !txa_report_ready())
+        PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:TOKEN_DELIVERY"));
+
+    capture.request.extension_oid = extension_oid;
     if (token_v2)
     {
         capture.timeline = GetWALInsertionTimeLine();
@@ -1950,19 +1975,25 @@ txa_arm(FunctionCallInfo fcinfo, bool application_dml, bool token_v2)
 Datum
 pg_txanchor_arm(PG_FUNCTION_ARGS)
 {
-    return txa_arm(fcinfo, false, false);
+    return txa_arm(fcinfo, false, false, false);
 }
 
 Datum
 pg_txanchor_arm_dml(PG_FUNCTION_ARGS)
 {
-    return txa_arm(fcinfo, true, false);
+    return txa_arm(fcinfo, true, false, false);
 }
 
 Datum
 pg_txanchor_arm_v2(PG_FUNCTION_ARGS)
 {
-    return txa_arm(fcinfo, true, true);
+    return txa_arm(fcinfo, true, true, false);
+}
+
+Datum
+pg_txanchor_arm_report(PG_FUNCTION_ARGS)
+{
+    return txa_arm(fcinfo, true, true, true);
 }
 
 Datum

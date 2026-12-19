@@ -33,7 +33,7 @@ class Txa2RepositoryContractTests(unittest.TestCase):
         self.assertEqual([], missing)
 
         control = (ROOT / "pg_txanchor.control").read_text()
-        self.assertIn("default_version = '0.5.0'", control)
+        self.assertIn("default_version = '0.6.0'", control)
 
         source = (ROOT / "src/pg_txanchor.c").read_text()
         for symbol in [

@@ -233,6 +233,10 @@ token. A later `take_commit_token` finds nothing.
 
 - Send no other statement in the message of the `COMMIT`, and no statement
   that clears the value before the Sync.
+- Keep one owner of the connection from `arm` until the client has read the
+  value after the ReadyForQuery of the `COMMIT`. The value stays in the
+  backend and in the driver's copy until the next value or clear, so run
+  `DISCARD ALL` before the connection passes to another application user.
 - `DISCARD ALL`, `RESET ALL` and every `SET` or `RESET` of `role` or
   `session_authorization` clear the value when they run. The end of a message
   also clears it when the role set by `SET ROLE` or the session user differs
@@ -251,19 +255,25 @@ token. A later `take_commit_token` finds nothing.
 
 To upgrade an installation, grant EXECUTE on `txanchor.arm(text, text)` to every
 role that has `txanchor.arm(text)`; a client without it stays with
+`take_commit_token`. Negotiation also needs EXECUTE on
+`txanchor.capabilities()`. A negotiation that fails with SQLSTATE 42501 (no
+privilege) or 42883 (a library without the function) also means
 `take_commit_token`. If the library is in `shared_preload_libraries`, restart
 the server after installing the new library and before
 `ALTER EXTENSION pg_txanchor UPDATE`. Every backend inherits the old library
 from the postmaster, so without the restart the update and a new
 `CREATE EXTENSION` fail with `could not find function "pg_txanchor_arm_report"`
-and change nothing.
+and change nothing. Without `shared_preload_libraries`, PostgreSQL keeps a
+loaded library for the life of a session, so sessions that loaded the old
+library must reconnect after the new library is installed; in such a session
+`ALTER EXTENSION pg_txanchor UPDATE` fails in the same way.
 
 `lab/token_report.py` holds these client rules. The reference client takes
 `delivery="report"` in `DirectSession.capture` and falls back to
-`take_commit_token` when negotiation refuses. `./lab/verify_report_capture.sh`
-runs the bulk sample of the capture matrix with the token report on the
-running lab, and `lab/verify_report_client.py` runs the reference client on its
-own disposable writer.
+`take_commit_token` when negotiation refuses or fails with 42501 or 42883.
+`./lab/verify_report_capture.sh` runs the bulk sample of the capture matrix with
+the token report on the running lab, and `lab/verify_report_client.py` runs the
+reference client on its own disposable writer.
 
 ## Direct read candidate
 
@@ -344,13 +354,14 @@ evidence checks.
 
 ## Validate TXA-7
 
-Build PostgreSQL at the pinned `REL_19_0` revision and install candidate 0.5.0
-using the lab setup above. For the seeded lineage run use the stock binary with
-debug symbols so GDB can stop the disposable startup process at the pinned
-source line. Set `TXA3_PG_SRC` to the clean PostgreSQL source checkout,
-`TXA3_GDB` to GDB and `TXA3_GDB_PREFIX` to the timeout and local permissions
-needed for attaching to that process. The script runs only against its own
-loopback clusters. Choose a free port block spanning 24 ports per seed.
+Build PostgreSQL at the pinned `REL_19_0` revision and install the candidate,
+the `default_version` of `pg_txanchor.control`, using the lab setup above. For
+the seeded lineage run use the stock binary with debug symbols so GDB can stop
+the disposable startup process at the pinned source line. Set `TXA3_PG_SRC` to
+the clean PostgreSQL source checkout, `TXA3_GDB` to GDB and `TXA3_GDB_PREFIX` to
+the timeout and local permissions needed for attaching to that process. The
+script runs only against its own loopback clusters. Choose a free port block
+spanning 24 ports per seed.
 
 ```bash
 export TXA7_ROOT="$(mktemp -d /var/tmp/pg_txanchor/txa-7.XXXXXX)"

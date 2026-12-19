@@ -1,6 +1,6 @@
 """TXA-44 checks of report delivery in the reference client: every eligible
 capture returns the exact token of its own transaction, and a role without
-arm(text, text) stays with take (T37)."""
+arm(text, text) or without capabilities() stays with take (T37)."""
 
 from contextlib import ExitStack
 from dataclasses import asdict
@@ -21,6 +21,7 @@ def report(fixture, cycles):
     fixture.declare(authority, writer, [])
     delivered(fixture, writer, cycles)
     take_only(fixture, writer)
+    take_without_capabilities(fixture, writer)
 
 
 def delivered(fixture, writer, cycles):
@@ -82,3 +83,28 @@ def take_only(fixture, writer):
             f"take-only role negotiated {negotiated}")
     require(len(took) == 1 and not reported, "take-only role did not stay with take")
     fixture.evidence.status("TXA44-take-only", outcome=result.outcome)
+
+
+def take_without_capabilities(fixture, writer):
+    """T37: a role without EXECUTE on capabilities(), as one provisioned before
+    0.5.0, cannot negotiate; the error means no token report, and the reference
+    client captures with take."""
+    with writer.connection() as conn:
+        query(conn, "REVOKE EXECUTE ON FUNCTION txanchor.capabilities() FROM txanchor_client")
+    try:
+        with fixture.client.open(writer=True) as session:
+            result = session.capture("report-no-capabilities", "op-report-no-capabilities",
+                                     delivery="report")
+            fixture.trace("TXA44-no-capabilities", session)
+            negotiated = events(session, "negotiated")
+            took = events(session, "before_take")
+            reported = events(session, "reported")
+    finally:
+        with writer.connection() as conn:
+            query(conn, "GRANT EXECUTE ON FUNCTION txanchor.capabilities() TO txanchor_client")
+    require(result.outcome == "EXACT", f"capture without capabilities() refused: {result.outcome}")
+    require(len(negotiated) == 1 and negotiated[0]["report"] is False and
+            negotiated[0].get("refused") == "42501",
+            f"role without capabilities() negotiated {negotiated}")
+    require(len(took) == 1 and not reported, "role without capabilities() did not stay with take")
+    fixture.evidence.status("TXA44-no-capabilities", outcome=result.outcome)

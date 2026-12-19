@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import re
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
@@ -12,10 +13,21 @@ from lineage import COVERED, TOKEN_LIMIT, parse_exact_token, parse_history
 from verify_direct_protocol import run_group
 from verify_lineage import check_loopback_ports
 
+CONTROL = Path(__file__).resolve().parents[1] / "pg_txanchor.control"
+
+
+def candidate_version():
+    """The candidate is the default_version of the control file in this tree."""
+    match = re.search(r"^default_version = '([0-9]+\.[0-9]+\.[0-9]+)'$",
+                      CONTROL.read_text(encoding="utf-8"), re.M)
+    require(match is not None, f"{CONTROL} names no default_version")
+    return match[1]
+
 
 def install_and_upgrade(fixture, writer):
+    version = candidate_version()
     with writer.connection() as conn:
-        require(value(conn, "SELECT extversion FROM pg_extension WHERE extname='pg_txanchor'") == "0.5.0",
+        require(value(conn, "SELECT extversion FROM pg_extension WHERE extname='pg_txanchor'") == version,
                 "fresh installation did not select the candidate")
         query(conn, "CREATE DATABASE txa6_upgrade")
 
@@ -29,21 +41,24 @@ def install_and_upgrade(fixture, writer):
         require(value(conn, "SELECT to_regprocedure('txanchor.validate(text)') IS NULL"),
                 "0.4.0 already exposes the candidate API")
         query(conn, "ALTER EXTENSION pg_txanchor UPDATE")
-        require(value(conn, "SELECT extversion FROM pg_extension WHERE extname='pg_txanchor'") == "0.5.0",
+        require(value(conn, "SELECT extversion FROM pg_extension WHERE extname='pg_txanchor'") == version,
                 "upgrade did not select the candidate")
         require(value(conn, "SELECT has_function_privilege('txanchor_client', 'txanchor.arm(text)', 'EXECUTE')"),
                 "upgrade discarded an existing app grant")
         require(not value(conn, """
             SELECT has_function_privilege('txanchor_client', 'txanchor.validate(text)', 'EXECUTE')
         """), "upgrade inherited a public grant for the validator")
+        require(not value(conn, """
+            SELECT has_function_privilege('public', 'txanchor.arm(text, text)', 'EXECUTE')
+        """), "upgrade granted report delivery to PUBLIC")
         require(value(conn, "SELECT op_id FROM txanchor.capture_receipts WHERE request_id='pre-upgrade'")
                 == "upgrade-witness", "upgrade changed an existing receipt")
-        require(value(conn, "SELECT txanchor.capabilities()").startswith("pg_txanchor/0.5.0 "),
+        require(value(conn, "SELECT txanchor.capabilities()").startswith(f"pg_txanchor/{version} "),
                 "wrong candidate library")
         query(conn, "DROP EXTENSION pg_txanchor")
         require(value(conn, "SELECT to_regnamespace('txanchor') IS NULL"), "uninstall left the extension schema")
 
-    fixture.evidence.status("T25-install", fresh="0.5.0", upgrade="0.4.0 to 0.5.0",
+    fixture.evidence.status("T25-install", fresh=version, upgrade=f"0.4.0 to {version}",
                             preserved=["receipt", "existing grant"], uninstall=True)
 
 

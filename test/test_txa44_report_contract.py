@@ -116,6 +116,28 @@ class ReportLabContractTests(unittest.TestCase):
         fixture = (ROOT / "lab/direct_fixture.py").read_text(encoding="utf-8")
         self.assertIn("txanchor.arm(text, text)", fixture)
 
+    def test_reference_client_stays_with_take_when_negotiation_fails(self):
+        """Rule 1: a negotiation that fails for a missing privilege or a function
+        the session's library lacks leaves the client with take."""
+        client = (ROOT / "lab/direct_client.py").read_text(encoding="utf-8")
+        body = client.split("def _report_delivery(self):", 1)[1].split("\n    def ", 1)[0]
+        self.assertIn("except psycopg2.Error as error:", body)
+        self.assertIn("token_report.negotiation_refused(error.pgcode)", body)
+        cases = (ROOT / "lab/direct_report_cases.py").read_text(encoding="utf-8")
+        self.assertIn("REVOKE EXECUTE ON FUNCTION txanchor.capabilities() FROM txanchor_client", cases)
+
+    def test_install_check_follows_the_control_file(self):
+        """The TXA-7 installation check expects the default version of the
+        control file, so a version step cannot leave it failing."""
+        tool = (ROOT / "lab/verify_candidate.py").read_text(encoding="utf-8")
+        self.assertIn("pg_txanchor.control", tool)
+        self.assertIn("default_version", tool)
+        for version in ("0.5.0", "0.6.0"):
+            self.assertNotIn(version, tool)
+        self.assertIn("txanchor.arm(text, text)", tool)
+        guide = read("lab/README.md")
+        self.assertNotIn("install candidate 0.5.0", guide)
+
 
 def read(path):
     return (ROOT / path).read_text(encoding="utf-8")
@@ -159,6 +181,43 @@ class ReportDocumentationTests(unittest.TestCase):
         self.assertIn("## Token report checks", read("docs/validation.md"))
         self.assertIn("`txanchor.arm(request_id, 'report')`", read("docs/architecture.md"))
 
+    def test_visibility_needs_pg_read_all_settings_and_the_arming_identity(self):
+        changelog = squeeze(read("CHANGELOG.md").split("## 0.6.0 — unreleased", 1)[1].split("\n## ", 1)[0])
+        architecture = squeeze(read("docs/architecture.md"))
+        for name, text in (("CHANGELOG.md", changelog), ("docs/architecture.md", architecture)):
+            with self.subTest(document=name):
+                self.assertIn("`pg_read_all_settings`", text)
+                self.assertIn("role and session user that armed", text)
+                self.assertNotIn("only to the role that armed", text)
+
+    def test_one_owner_until_the_value_is_read_and_clear_before_handing_over(self):
+        readme = squeeze(read("README.md"))
+        owner = readme.split("**One owner per session.**", 1)[1].split(" - **", 1)[0]
+        self.assertIn("until the client has read the value after the ReadyForQuery of its `COMMIT`", owner)
+        report = readme.split("**Token report.**", 1)[1].split(" - **", 1)[0]
+        guide = squeeze(read("lab/README.md").split("### Token report (experimental)", 1)[1].split("\n## ", 1)[0])
+        for name, text in (("README.md", report), ("lab/README.md", guide)):
+            with self.subTest(document=name):
+                self.assertIn("until the next value or clear", text)
+                self.assertIn("run `DISCARD ALL` before the connection passes to another application user", text)
+        self.assertIn("until the client has read the value after the ReadyForQuery of the `COMMIT`", guide)
+
+    def test_upgrade_notes_cover_the_negotiation_privilege_and_old_libraries(self):
+        changelog = squeeze(read("CHANGELOG.md").split("## 0.6.0 — unreleased", 1)[1].split("\n## ", 1)[0])
+        guide = squeeze(read("lab/README.md").split("### Token report (experimental)", 1)[1].split("\n## ", 1)[0])
+        for name, text in (("CHANGELOG.md", changelog), ("lab/README.md", guide)):
+            with self.subTest(document=name):
+                self.assertIn("EXECUTE on `txanchor.capabilities()`", text)
+                self.assertIn("must reconnect", text)
+        self.assertIn("42501", guide)
+        self.assertIn("42883", guide)
+
+    def test_validation_plan_names_the_startup_value_under_preload(self):
+        validation = squeeze(read("docs/validation.md"))
+        self.assertIn("including a logical replication connection, receives the empty value at startup",
+                      validation)
+        self.assertIn("A role without EXECUTE on `arm(text, text)` or on `capabilities()`", validation)
+
 
 class ReportClientRuleTests(unittest.TestCase):
     """The client rules of report delivery in the reference client (design 4.8)."""
@@ -176,6 +235,17 @@ class ReportClientRuleTests(unittest.TestCase):
         self.assertFalse(supported("pg_txanchor/0.5.0 txa-v2-exact direct-physical", None))
         self.assertFalse(supported("pg_txanchor/0.7.0 token-reporting", True))
         self.assertFalse(supported(None, True))
+
+    def test_a_negotiation_refused_by_privilege_or_function_means_take(self):
+        """Rule 1: insufficient privilege on capabilities() (42501) and a
+        function the session's library lacks (42883) offer no token report;
+        any other error stays an error."""
+        refused = self.rules.negotiation_refused
+        self.assertTrue(refused("42501"))
+        self.assertTrue(refused("42883"))
+        for code in (None, "", "08006", "57014", "57P01", "40001", "42P01", "XX000"):
+            with self.subTest(code=code):
+                self.assertFalse(refused(code))
 
     def test_only_armed_with_a_sequence_number_arms(self):
         sequence = self.rules.armed_sequence

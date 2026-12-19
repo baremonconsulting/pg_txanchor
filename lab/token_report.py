@@ -22,6 +22,13 @@ def report_supported(capabilities, allowed):
     return isinstance(capabilities, str) and "token-report" in capabilities.split() and allowed is True
 
 
+def negotiation_refused(sqlstate):
+    """Rule 1: a negotiation that fails for want of EXECUTE on capabilities()
+    (42501) or because the session still runs a library without the function
+    (42883) offers no token report either; any other error stays an error."""
+    return sqlstate in ("42501", "42883")
+
+
 def armed_sequence(reply):
     """Rule 2: the sequence number, as the string the server sent, of an arm
     that returned exactly ARMED:<seq>; None means the transaction is not armed."""

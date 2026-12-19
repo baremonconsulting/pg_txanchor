@@ -279,14 +279,23 @@ class DirectSession:
 
     def _report_delivery(self):
         """Whether this session may arm with report delivery, asked once while
-        the session is idle (rule 1).  A server or role without it stays with
-        take."""
+        the session is idle (rule 1).  A server or role without it, or a
+        negotiation refused for a missing privilege or function, stays with
+        take; the session is in autocommit mode, so it stays usable."""
         if self._report is None:
             self._idle()
-            capabilities, allowed = _send(self._bound(), token_report.NEGOTIATE_SQL)
-            self._report = token_report.report_supported(capabilities, allowed)
-            self._phase("negotiated", capabilities=capabilities, allowed=allowed,
-                        report=self._report)
+            try:
+                capabilities, allowed = _send(self._bound(), token_report.NEGOTIATE_SQL)
+            except psycopg2.Error as error:
+                if not token_report.negotiation_refused(error.pgcode):
+                    raise
+                self._report = False
+                self._phase("negotiated", capabilities=None, allowed=None, report=False,
+                            refused=error.pgcode)
+            else:
+                self._report = token_report.report_supported(capabilities, allowed)
+                self._phase("negotiated", capabilities=capabilities, allowed=allowed,
+                            report=self._report)
         return self._report
 
     def capture(self, request, operation, payload="txa4-receipt", *, delivery="take"):

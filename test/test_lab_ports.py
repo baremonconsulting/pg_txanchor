@@ -287,7 +287,7 @@ exit 0
 class LabPortAssignmentTests(unittest.TestCase):
     TXA2_OFFSETS = (0, 20, 21, 30, 31, 32)
     RUNNERS = ("start_lab.sh", "verify_exact_capture.sh", "verify_wal_boundaries.sh",
-               "verify_durability_rejection.sh", "verify_replay.sh")
+               "verify_durability_rejection.sh", "verify_replay.sh", "verify_report_capture.sh")
 
     def outside_default_range(self, port):
         return not DEFAULT_EPHEMERAL_RANGE[0] <= port <= DEFAULT_EPHEMERAL_RANGE[1]
@@ -317,6 +317,25 @@ class LabPortAssignmentTests(unittest.TestCase):
                                        (LAB / "lineage_lab.py").read_text(encoding="utf-8")).group(1))
         self.assertTrue(self.outside_default_range(first))
         self.assertTrue(self.outside_default_range(first + runs * ports_per_seed - 1))
+
+    def test_txa44_reference_client_ports_lie_apart_from_the_other_blocks(self):
+        # TXA-44: the reference client in report mode gets its own port block in CI.
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        first = int(re.search(r"lab/verify_report_client\.py \\\n +--root \S+ --port ([0-9]+)", ci).group(1))
+        per_seed = int(re.search(r"(?m)^PORTS_PER_SEED = ([0-9]+)$",
+                                 (LAB / "lineage_lab.py").read_text(encoding="utf-8")).group(1))
+        block = range(first, first + per_seed)
+        self.assertTrue(self.outside_default_range(block[0]) and self.outside_default_range(block[-1]))
+        lineage = (LAB / "verify_lineage.sh").read_text(encoding="utf-8")
+        txa3 = int(re.search(r"PORT=\$\{TXA3_PORT:-([0-9]+)\}", lineage).group(1))
+        runs = int(re.search(r"RUNS=\$\{TXA3_RUNS:-([0-9]+)\}", lineage).group(1))
+        others = {15491 + offset for offset in self.TXA2_OFFSETS} | {15492}
+        for name, variable in (("verify_unqualified_server.sh", "UNQUALIFIED_PORT"),
+                               ("verify_log_scan.sh", "CANARY_PORT")):
+            text = (LAB / name).read_text(encoding="utf-8")
+            others.add(int(re.search(r"%s=\$\{%s:-([0-9]+)\}" % (variable, variable), text).group(1)))
+        others.update(range(txa3, txa3 + runs * per_seed))
+        self.assertFalse(others & set(block), sorted(others & set(block)))
 
 
 if __name__ == "__main__":

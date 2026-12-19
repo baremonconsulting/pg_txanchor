@@ -297,6 +297,8 @@ elif "txanchor.capabilities()" in sql:
     print("pg_txanchor/0.5.0 txa-v2-exact direct-physical")
 elif "txanchor.history()" in sql:
     print(plan["history"])
+elif "txa44-report" in sql:
+    print("\\n".join([plan["report"], plan["parameter_absent"]]))
 elif "txa36-late" in sql:
     print(plan["late"])
     if plan["late_warning"]:
@@ -325,7 +327,8 @@ sys.exit(plan["scan_status"])
     def run_script(self, gdb_prefix="", **changes):
         plan = dict(version="190001", arm=REFUSED, late=REFUSED, late_warning=True, warning=WARNING,
                     log_warning=True, observe="UNSUPPORTED|t|t|t|f|6", validate="UNSUPPORTED",
-                    history="HISTORY_UNKNOWN|2", gdb=UNSET, gdb_status=0, scan_status=0)
+                    history="HISTORY_UNKNOWN|2", gdb=UNSET, gdb_status=0, scan_status=0,
+                    report=REFUSED, parameter_absent="t")
         plan.update(changes)
         (self.state / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
         qualified = self.installation("qualified", 190000)
@@ -349,6 +352,8 @@ sys.exit(plan["scan_status"])
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
         self.assertIn("refused capture", result.stdout)
         self.assertIn("postmaster: 12 of 12 hooks, callback lists and server_qualified unset\n", self.result())
+        self.assertIn(f"report delivery (extension 0.6.0): {REFUSED}, pg_txanchor.commit_token absent\n",
+                      self.result())
         gdb = json.loads((self.state / "gdb.json").read_text(encoding="utf-8"))
         self.assertEqual(["-p", "4242", "-batch", "-nx"], gdb[:4])
         self.assertIn("print 'pg_txanchor.c'::server_qualified", gdb)
@@ -357,6 +362,18 @@ sys.exit(plan["scan_status"])
         result = self.run_script(arm="UNSUPPORTED:LATE_LOAD")
         self.assertEqual(1, result.returncode, result.stdout + result.stderr)
         self.assertIn("FAIL: extension version 0.2.0 returned: UNSUPPORTED:LATE_LOAD", result.stderr)
+
+    def test_script_fails_when_a_report_arm_is_not_refused(self):
+        # TXA-44 T28: arm(text, text) refuses for the release as arm(text) does.
+        result = self.run_script(report="ARMED:7")
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn("FAIL: report delivery of extension version 0.6.0 returned: ARMED:7 t", result.stderr)
+
+    def test_script_fails_when_the_reported_parameter_exists(self):
+        # TXA-44 T28: the library defines pg_txanchor.commit_token only on the qualified release.
+        result = self.run_script(parameter_absent="f")
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn(f"FAIL: report delivery of extension version 0.6.0 returned: {REFUSED} f", result.stderr)
 
     def test_script_fails_when_history_answers(self):
         result = self.run_script(history="OBSERVED|0")

@@ -8,7 +8,8 @@ DATA = sql/pg_txanchor--0.1.0.sql \
 	sql/pg_txanchor--0.2.0--0.3.0.sql \
 	sql/pg_txanchor--0.4.0.sql \
 	sql/pg_txanchor--0.3.0--0.4.0.sql \
-	sql/pg_txanchor--0.4.0--0.5.0.sql
+	sql/pg_txanchor--0.4.0--0.5.0.sql \
+	sql/pg_txanchor--0.5.0--0.6.0.sql
 REGRESS =
 REGRESS_OPTS = --inputdir=test --schedule=test/serial_schedule
 

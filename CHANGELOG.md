@@ -4,6 +4,22 @@ All notable changes to `pg_txanchor` are documented in this file.
 
 No version has been released. The version numbers below are development steps of the extension's SQL interface on `main`. A version becomes a release only when a tag and release notes are published.
 
+## Unreleased (library only, SQL version 0.6.0)
+
+- Capture repeats less work in each transaction. The check of an API call remembers whether its function belongs to the extension, capture no longer parses again a statement text shorter than 1024 bytes, without a backslash before a quote, that is among the last eight texts it parsed again in the same connection, and `arm` reuses the digest of the timeline history while the history file keeps its identity. Tokens and refusals stay the same, except in the cases that the lab guide lists under remembered checks: a change of extension membership that another session commits can take effect later than before, an API call does not wait for another session's lock on `pg_depend`, and repeated parser notices are not sent again. The effect on throughput is measured separately.
+- The new regression suite `pg_txanchor_members` and section 26 of `pg_txanchor_pipeline` record when a call counts as an API call and how texts of `arm`, DML and `COMMIT` are judged. CI runs `lab/verify_call_cache.py` and `lab/verify_history_cache.py`.
+- The SQL interface does not change; the extension version stays 0.6.0.
+
+## 0.6.0 — unreleased
+
+- Added an experimental token report. `txanchor.arm(request_id, 'report')` returns `ARMED:<seq>`, and the end of the message that ends the transaction sets the reported parameter `pg_txanchor.commit_token` to `R1:<seq>:<request-id>:<outcome>`, where `<outcome>` is what `txanchor.take_commit_token` would have returned. The server sends the value with ParameterStatus before ReadyForQuery. `txanchor.capabilities()` adds the word `token-report`. The value format and the new signature may change.
+- The transaction callback still copies the result without allocating or raising an error; the value is published at the end of the message. `DISCARD ALL`, `RESET ALL` and changes of the role or the session user clear it. `SHOW` and `current_setting` need the privileges of `pg_read_all_settings` and show the value only to the role and session user that armed. One client must own the connection until it has read the value, and the value stays until the next value or clear.
+- Upgrade: grant EXECUTE on `txanchor.arm(text, text)` to every role that has `txanchor.arm(text)`. A client without it stays with `take_commit_token`. Negotiation also needs EXECUTE on `txanchor.capabilities()`; a client whose negotiation fails for lack of it stays with `take_commit_token` as well. Without `shared_preload_libraries`, PostgreSQL keeps a loaded library for the life of a session, so sessions that loaded the old library must reconnect after the new library is installed; in such a session the update fails and changes nothing. If the library is in `shared_preload_libraries`, restart the server after installing the new library and before `ALTER EXTENSION pg_txanchor UPDATE`. Without the restart, the update and a new `CREATE EXTENSION` fail with `could not find function` and change nothing.
+- The library reserves the `pg_txanchor` prefix for configuration parameters. In a session that has loaded it, `SET pg_txanchor.<name>` fails and placeholder values under the prefix, such as `-c` connection options, are removed with a warning. With the library preloaded, such an option makes the connection fail.
+- With the library preloaded, every connection receives `pg_txanchor.commit_token` with an empty value among its initial ParameterStatus messages.
+- In builds with assertions, a critical section around the commit, abort and prepare branch of the transaction callback makes an allocation or an error there fail loudly. A repository test checks that the branch and its callees call only listed functions.
+- CI runs the bulk sample of the capture matrix and the reference client with report delivery.
+
 ## 0.5.0 — unreleased
 
 - Added `txanchor.validate(token)`, which checks a v2 token against the local timeline history and completed replay with the caller's privileges. Added `txanchor.history()` and `txanchor.capabilities()`. ([#10](https://github.com/baremonconsulting/pg_txanchor/pull/10))
@@ -14,6 +30,7 @@ No version has been released. The version numbers below are development steps of
 - Allowed a client to pipeline `BEGIN` with `arm` and `COMMIT` with `take_commit_token`. Capture now refuses transactions with effects it has not observed. Fixed two uses of freed memory. ([#13](https://github.com/baremonconsulting/pg_txanchor/pull/13))
 - CI now scans the server logs for failed assertions, `PANIC` messages and crashed server processes, and builds the head of `REL_19_STABLE` as an early warning. The lab ports moved out of the Linux ephemeral port range. ([#14](https://github.com/baremonconsulting/pg_txanchor/pull/14), [#15](https://github.com/baremonconsulting/pg_txanchor/pull/15), [#16](https://github.com/baremonconsulting/pg_txanchor/pull/16))
 - On another PostgreSQL 19 minor release the library loads without hooks and refuses capture and protected reads, so a server that preloads it can start. ([#17](https://github.com/baremonconsulting/pg_txanchor/pull/17))
+- Capture no longer installs hooks on parse analysis and planning. Binds are classified at the end of each protocol message, `arm` rather than `BEGIN` checks the named prepared statements, and an API call qualifies only when the text of its statement parses again as one `SELECT` of one call whose arguments are untyped string literals or parameters of type `text`. A cast to `text` or a backslash before a quote in the call text now makes the call count as another statement, and a Bind of `EXPLAIN`, `DECLARE`, `CREATE TABLE AS` or `CALL` between `BEGIN` and `arm` counts even without an Execute. The lab guide describes the rules and the code, installable only by a superuser, that capture cannot see.
 
 ## 0.4.0 — unreleased
 

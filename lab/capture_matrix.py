@@ -22,17 +22,22 @@ LATE = "UNSUPPORTED:LATE_LOAD"
 EXPLICIT = "UNSUPPORTED:EXPLICIT_TOP_LEVEL_TRANSACTION_REQUIRED"
 
 
-def bulk(lab, workers, per_worker):
-    require(workers >= 32 and workers * per_worker >= 10000, "G1-C1 sample below minimum")
+def bulk(lab, workers, per_worker, report=False):
+    """G1-C1, or with report TXA-44 T27: the same sample with report delivery."""
+    case = "T27-report" if report else "G1-C1"
+    require(workers >= 32 and workers * per_worker >= 10000, f"{case} sample below minimum")
     barrier = threading.Barrier(workers, timeout=60)
+    positive = lab.positive_report if report else lab.positive
 
     def work(i):
         with lab.connect(f"txa2-client-{i:02d}") as conn, lab.connect() as observer:
             lab.warm(conn)
+            if report:
+                lab.negotiate(conn)
             barrier.wait()
             return [
-                lab.positive(conn, observer, "G1-C1", f"b-{i:03d}-{j:05d}",
-                             savepoints=j % 2, payload="concurrent logged INSERT")
+                positive(conn, observer, case, f"b-{i:03d}-{j:05d}",
+                         savepoints=j % 2, payload="concurrent logged INSERT")
                 for j in range(per_worker)
             ]
 
@@ -46,9 +51,17 @@ def bulk(lab, workers, per_worker):
         require(len({a.request for a in attempts}) == len(attempts), "duplicate request")
         require(len({a.top for a in attempts}) == len(attempts) and
                 all(a.top is not None for a in attempts), "missing or duplicate full XID")
+        if report:
+            # Each backend numbers its report arms one by one from its own start.
+            for group in groups:
+                numbers = [int(a.arm[len("ARMED:"):]) for a in group]
+                require(numbers == list(range(numbers[0], numbers[0] + len(numbers))),
+                        f"sequence numbers of backend {group[0].pid} are not consecutive")
+            require(len({int(group[0].arm[len("ARMED:"):]) for group in groups}) == workers,
+                    "two backends started at the same sequence number")
         lab.verify(control, attempts, start, end)
 
-    lab.evidence.status("G1-C1", expected=workers * per_worker, verified=len(attempts),
+    lab.evidence.status(case, expected=workers * per_worker, verified=len(attempts),
                         sessions=workers, with_savepoint=workers * (per_worker // 2),
                         scan_start=start, scan_end=end)
 
@@ -466,6 +479,11 @@ def main():
     lab = main_lab(Evidence(os.environ["TXA2_RUN_DIR"]))
     with lab.connect() as control:
         settle_catalogs(control)
+    if sys.argv[1:] == ["report"]:
+        bulk(lab, int(os.environ.get("CLIENTS", "32")),
+             int(os.environ.get("TRANSACTIONS_PER_CLIENT", "313")), report=True)
+        print(f"Report capture matrix validated in {lab.evidence.path}")
+        return
     if sys.argv[1:] != ["cases"]:
         bulk(lab, int(os.environ.get("CLIENTS", "32")),
              int(os.environ.get("TRANSACTIONS_PER_CLIENT", "313")))

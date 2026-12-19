@@ -91,8 +91,9 @@ class ProtocolFixture(Fixture):
             query(conn, "GRANT SELECT (request_id, op_id, full_xid) ON txanchor.capture_receipts TO txanchor_client")
             query(conn, """
                 GRANT EXECUTE ON FUNCTION txanchor.probe_version(), txanchor.capabilities(),
-                    txanchor.validate(text), txanchor.arm(text), txanchor.capture_write(text, text, text),
-                    txanchor.take_commit_token(text) TO txanchor_client
+                    txanchor.validate(text), txanchor.arm(text), txanchor.arm(text, text),
+                    txanchor.capture_write(text, text, text), txanchor.take_commit_token(text)
+                TO txanchor_client
             """)
             query(conn, "GRANT EXECUTE ON FUNCTION txanchor.history() TO txanchor_diagnostics")
             # Prove the client can operate when this PostgreSQL diagnostic is restricted.
@@ -149,9 +150,9 @@ class ProtocolFixture(Fixture):
             file.write("\n")
         os.replace(file.name, self.document)
 
-    def capture(self, request, *, operation=None):
+    def capture(self, request, *, operation=None, delivery="take"):
         with self.client.open(writer=True) as session:
-            result = session.capture(request, operation or f"op-{request}")
+            result = session.capture(request, operation or f"op-{request}", delivery=delivery)
             require(result.outcome == "EXACT", f"capture {request} refused: {result.outcome}")
             return result.token
 

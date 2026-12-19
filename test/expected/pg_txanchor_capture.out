@@ -354,5 +354,27 @@ SELECT txanchor.arm('implicit-request');
  UNSUPPORTED:EXPLICIT_TOP_LEVEL_TRANSACTION_REQUIRED
 (1 row)
 
+-- TXA-33: an argument that constant folding computed through a function, here one outside
+-- the D5 allow-list, makes a call uncontrolled although the plan holds only a constant.
+BEGIN;
+SELECT txanchor.arm('reg-folded');
+  arm  
+-------
+ ARMED
+(1 row)
+
+SELECT txanchor.capture_write('reg-folded', pg_catalog.reverse('dedlof-po'), 'payload');
+           capture_write            
+------------------------------------
+ UNAVAILABLE:TRANSACTION_INELIGIBLE
+(1 row)
+
+COMMIT;
+SELECT txanchor.take_commit_token('reg-folded');
+       take_commit_token        
+--------------------------------
+ UNAVAILABLE:UNSUPPORTED_EFFECT
+(1 row)
+
 DROP EXTENSION pg_txanchor CASCADE;
 DROP EXTENSION pg_walinspect;

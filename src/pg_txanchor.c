@@ -10,7 +10,9 @@
 #include "catalog/namespace.h"
 #include "catalog/objectaccess.h"
 #include "catalog/pg_am_d.h"
+#include "catalog/pg_authid_d.h"
 #include "catalog/pg_collation_d.h"
+#include "catalog/pg_depend_d.h"
 #include "catalog/pg_opfamily_d.h"
 #include "catalog/pg_proc_d.h"
 #include "catalog/pg_type_d.h"
@@ -20,19 +22,24 @@
 #include "fmgr.h"
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
-#include "optimizer/planner.h"
-#include "parser/analyze.h"
+#include "parser/parser.h"
 #include "parser/parsetree.h"
+#include "parser/scansup.h"
+#include "storage/lmgr.h"
+#include "storage/sinval.h"
 #include "tcop/pquery.h"
 #include "tcop/utility.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/fmgrprotos.h"
+#include "utils/guc.h"
+#include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/portal.h"
 #include "utils/rel.h"
 #include "utils/relcache.h"
+#include "utils/syscache.h"
 #include "utils/timestamp.h"
 
 #include "txa_dml.h"
@@ -42,7 +49,30 @@ PG_MODULE_MAGIC;
 
 #define TXA_ID_MAX 64
 #define TXA_PAYLOAD_MAX 4096
+
+/* Characters of the longest uint64 or int64, of a uint32 and of an LSN. */
+#define TXA_U64_CHARS 20
+#define TXA_U32_CHARS 10
+#define TXA_LSN_CHARS 17
+
+/*
+ * The longest v2 token: the system identifier, database OID, timeline, full
+ * XID, the start and end of the commit record, its time, the ancestry digest
+ * and the request ID, after the prefix and each followed by a colon but the
+ * last.
+ */
 #define TXA_TOKEN_V2_MAX 232
+StaticAssertDecl(TXA_TOKEN_V2_MAX ==
+                 sizeof("TXA1:v2:exact:") - 1 +
+                 3 * TXA_U64_CHARS + 2 * TXA_U32_CHARS + 2 * TXA_LSN_CHARS +
+                 TXA_ANCESTRY_HEX_LEN + TXA_ID_MAX + 8,
+                 "TXA_TOKEN_V2_MAX must be the length of the longest v2 token");
+
+/* The longest value of pg_txanchor.commit_token: R1:<seq>:<request ID>:<outcome> */
+#define TXA_REPORT_MAX 321
+StaticAssertDecl(TXA_REPORT_MAX ==
+                 sizeof("R1:") - 1 + TXA_U64_CHARS + 1 + TXA_ID_MAX + 1 + TXA_TOKEN_V2_MAX,
+                 "TXA_REPORT_MAX must be the length of the longest reported value");
 
 typedef enum TxaCall
 {
@@ -66,11 +96,18 @@ typedef enum TxaReason
     TXA_REASON_HISTORY
 } TxaReason;
 
+/*
+ * A report arm also records its sequence number and the session user, which
+ * publication compares with the identity at the end of the transaction.
+ */
 typedef struct TxaRequest
 {
     char id[TXA_ID_MAX + 1];
     Oid user_oid;
     Oid extension_oid;
+    bool report;
+    uint64 seq;
+    Oid session_user_oid;
 } TxaRequest;
 
 typedef struct TxaDmlState
@@ -129,6 +166,25 @@ typedef struct TxaResult
 /* False on a release this build is not qualified for: see _PG_init(). */
 static bool server_qualified;
 
+/*
+ * pg_txanchor.commit_token holds the outcome of the last report arm of this
+ * session.  Only the identity that the value was published for may see it:
+ * published_user and published_session are invalid while it is empty, or
+ * while a value that failed to replace it is left over.
+ */
+static char *commit_token;
+static config_handle *commit_token_handle;
+static Oid published_user = InvalidOid;
+static Oid published_session = InvalidOid;
+
+/*
+ * The sequence number of the last report arm of this backend.  The first one
+ * draws a random start below 2^52 (txa_arm), so that a value of another
+ * backend pairs with an arm only by chance, and every later one adds one.
+ */
+static uint64 report_seq;
+static bool report_seq_started;
+
 /* A result lives only until the next standalone API call on this backend. */
 static bool lifecycle_ready;
 static TxaCapture capture;
@@ -137,41 +193,112 @@ static TxaCall executing_call;
 static Oid executing_function;
 
 /*
- * Set when a protocol-level Parse declares a parameter type outside the
- * proved set, or when a Parse reached no hook at all (see the message watch
- * below).  pg_prepared_statements does not show the unnamed statement,
- * and exec_simple_query drops it, so only a top-level simple-protocol
- * statement clears this.  A backend that loaded us lazily has not seen the
- * Parses before the load, so it starts set unless the load happened inside a
- * simple-protocol statement.  A BEGIN over the extended protocol is proved
- * only while it is clear.
+ * Set when the watch below may have missed a Parse, and from the start in a
+ * backend that loaded us lazily, which has not seen the Parses before the
+ * load.  exec_simple_query drops the unnamed statement, so only a top-level
+ * simple-protocol statement clears this.  A BEGIN over the extended protocol
+ * is proved only while it is clear.
  */
 static bool unproved_parse_since_simple;
 
 /*
- * A Parse of an empty or comment-only statement skips parse analysis in
- * PostgreSQL 19.0's exec_parse_message, so no hook sees it, yet the statement
- * keeps its declared parameter types and a Bind runs their input functions.
- * Its one lasting trace is the CachedPlanSource that SaveCachedPlan moves
- * under CacheMemoryContext.  PostgresMain resets MessageContext before it
- * reads each frontend message: the reset deletes MessageContext's children
- * first and then runs MessageContext's own callbacks.  A callback on a child
+ * No hook runs for a Parse, so the parameter types of the unnamed statement
+ * are known only once a Bind of it has run their input functions.  The
+ * message watch finds its CachedPlanSource when the Parse ends and tracks it
+ * here until PostgreSQL drops it; unnamed_unproved stays set until a Bind of
+ * it shows proved parameter types.  While set, arm is unproved.  This also
+ * keeps arm from qualifying after an unnamed Parse whose analysis ran a type's
+ * input function: by arm the statement is still unbound, or its Bind counted
+ * as a statement (txa_classify_portal), or dropping it cleared
+ * protocol_proved.  No such state
+ * follows a named Parse (see lab/README.md).
+ */
+static MemoryContext unnamed_source;
+static bool unnamed_unproved;
+
+/*
+ * No hook runs for a Parse message: exec_parse_message analyses the statement
+ * without planning or executing it, and for an empty or comment-only
+ * statement it skips parse analysis too.  The statement's one lasting trace
+ * is the CachedPlanSource that SaveCachedPlan moves under
+ * CacheMemoryContext.  PostgresMain resets MessageContext before it reads
+ * each frontend message: the reset deletes MessageContext's children first
+ * and then runs MessageContext's own callbacks.  A callback on a child
  * registers one on MessageContext, and that one creates the next child, so
  * txa_message_end runs once after every message without registering a
- * callback on a context during that context's own reset.  A message that
- * saved a CachedPlanSource while none of our hooks ran was such a Parse.
+ * callback on a context during that context's own reset.
  */
 static bool preloaded;
 static bool message_watch_started;
 static bool message_watch_live;
-static bool message_observed;
+static bool message_folded;
+
+/*
+ * The last statement texts that txa_call_source() found to be plain API
+ * calls, replaced in turn, and the context in which it parses a text.  A
+ * client that prepares its calls alternates between a few texts.
+ */
+#define TXA_CALL_TEXTS 4
+
+typedef struct TxaCallText
+{
+    size_t length;
+    char text[1024];
+} TxaCallText;
+
+static TxaCallText call_texts[TXA_CALL_TEXTS];
+static int call_text_next;
+static MemoryContext call_text_context;
+
+/*
+ * The kinds of call that txa_member_call() found for the last functions of
+ * schema txanchor, replaced in turn.  Each entry holds what pg_depend and
+ * pg_proc showed while SharedInvalidMessageCounter was known_calls_counter;
+ * txa_known_call() says when an entry may stand in for them.
+ */
+#define TXA_KNOWN_CALLS 8
+
+typedef struct TxaKnownCall
+{
+    Oid function;               /* InvalidOid while the entry is free */
+    Oid extension;
+    TxaCall kind;
+} TxaKnownCall;
+
+static TxaKnownCall known_calls[TXA_KNOWN_CALLS];
+static int known_call_next;
+static uint64 known_calls_counter;
+
+/*
+ * Whether arm found the parameter types of every named prepared statement
+ * proved, with no CachedPlanSource other than the unnamed statement's created
+ * since (txa_new_plan_sources clears it).  DEALLOCATE and Close only remove
+ * statements, so a proved verdict stays proved until a statement is prepared
+ * or parsed; an unproved verdict is not kept.
+ */
+static bool prepared_proved;
 static MemoryContext plan_source_mark;
 static MemoryContextCallback message_child_callback;
 static MemoryContextCallback message_end_callback;
-static post_parse_analyze_hook_type previous_post_parse_analyze;
+
+/*
+ * A Bind creates its portal, runs the input functions of its parameters and
+ * plans its statement before any statement hook runs, and it starts the
+ * executor only of a SELECT.  In PostgreSQL 19.0 the context of every portal
+ * is a child named "PortalContext" of TopPortalContext, identified by the
+ * portal's name or "<unnamed>", and a new child is linked first.  portal_mark
+ * is moved back to the front of those children at the end of every message,
+ * so the children ahead of it are the portals created during the message that
+ * ends; txa_message_end classifies the ones that survive it.  The first message
+ * end after the watch starts classifies every portal (portal_scan_all), since
+ * no hook saw the messages before.
+ */
+static MemoryContext top_portal_context;
+static MemoryContext portal_mark;
+static MemoryContextCallback portal_mark_callback;
+static bool portal_scan_all;
 static needs_fmgr_hook_type previous_needs_fmgr;
 static fmgr_hook_type previous_fmgr;
-static planner_hook_type previous_planner;
 static ExecutorStart_hook_type previous_executor_start;
 static ExecutorRun_hook_type previous_executor_run;
 static ExecutorFinish_hook_type previous_executor_finish;
@@ -184,6 +311,7 @@ PG_FUNCTION_INFO_V1(pg_txanchor_probe_version);
 PG_FUNCTION_INFO_V1(pg_txanchor_arm);
 PG_FUNCTION_INFO_V1(pg_txanchor_arm_dml);
 PG_FUNCTION_INFO_V1(pg_txanchor_arm_v2);
+PG_FUNCTION_INFO_V1(pg_txanchor_arm_report);
 PG_FUNCTION_INFO_V1(pg_txanchor_capture_write);
 PG_FUNCTION_INFO_V1(pg_txanchor_take_commit_token);
 
@@ -352,9 +480,148 @@ txa_capture_relation_is_exact(Relation relation, Oid extension_oid)
 }
 
 /*
- * Accept a scalar SELECT of the installed API with literal/extern text
- * parameters only. Use both the unplanned expression (before folding can
- * execute expressions) and the executed plan (including cached plans).
+ * Which API call a function of schema txanchor makes: the one its name says,
+ * if it is a member of the extension.
+ */
+static TxaCall
+txa_member_call(Oid function, Oid extension)
+{
+    char *name;
+    TxaCall kind = TXA_CALL_OTHER;
+
+    if (getExtensionOfObject(ProcedureRelationId, function) != extension)
+        return TXA_CALL_OTHER;
+    name = get_func_name(function);
+    if (name != NULL)
+    {
+        if (strcmp(name, "arm") == 0)
+            kind = TXA_CALL_ARM;
+        else if (strcmp(name, "capture_write") == 0)
+            kind = TXA_CALL_WRITE;
+        else if (strcmp(name, "take_commit_token") == 0)
+            kind = TXA_CALL_TAKE;
+        pfree(name);
+    }
+    return kind;
+}
+
+static void
+txa_forget_known_calls(void)
+{
+    bool forgot = false;
+
+    for (int i = 0; i < TXA_KNOWN_CALLS; i++)
+    {
+        if (OidIsValid(known_calls[i].function))
+            forgot = true;
+        known_calls[i].function = InvalidOid;
+    }
+    if (forgot)
+        elog(DEBUG2, "pg_txanchor call check: forgot remembered results");
+}
+
+/*
+ * Every change of pg_proc also advances the message counter, except under
+ * debug_discard_caches, which runs the callbacks without messages.  The
+ * callback keeps the remembered calls out of use there too.
+ *
+ * The callback runs inside the processing of invalidation messages, so it
+ * must not report anything: a report that is sent can service an interrupt,
+ * and an error there would skip the callbacks that follow.  It only forgets;
+ * the call check logs nothing for it.
+ */
+static void
+txa_known_calls_callback(Datum arg, SysCacheIdentifier cacheid, uint32 hashvalue)
+{
+    for (int i = 0; i < TXA_KNOWN_CALLS; i++)
+        known_calls[i].function = InvalidOid;
+}
+
+/*
+ * txa_member_call(), or the kind of call it found before for the same
+ * function and extension.
+ *
+ * A change of pg_depend sends no catcache invalidation that a callback could
+ * see; it only makes the next catalog scan take a new snapshot.  What a scan
+ * of pg_depend finds is fixed, however, by the invalidation messages that this
+ * backend has accepted when it scans, and opening pg_depend accepts them,
+ * unless the transaction already holds its AccessShareLock (see
+ * LockRelationOid).  A backend that commits a change of pg_depend or pg_proc
+ * queues its messages before it releases its locks and before its client
+ * learns of the commit, and every accepted message advances
+ * SharedInvalidMessageCounter, also a message for another database and a
+ * reset of the queue.  The commit itself is visible earlier, from
+ * ProcArrayEndTransaction() until AtEOXact_Inval() queues the messages, a
+ * window that includes the transaction callbacks of that backend and has no
+ * upper bound.  A scan with a new snapshot sees the change there, while a
+ * remembered kind gives the result from before it until the messages arrive;
+ * COMMIT PREPARED and replay on a standby have the same window, and
+ * lab/README.md lists it among the exceptions.  So a remembered kind stands
+ * in for the lookup only where the lookup would accept messages, only while
+ * no message has been accepted since it was found, and never in a transaction
+ * that could have changed the catalogs itself: that needs an XID, which a
+ * subtransaction gets only after its top-level transaction has one.
+ */
+static TxaCall
+txa_known_call(Oid function, Oid extension)
+{
+    uint64 counter;
+    TxaCall kind;
+    TxaKnownCall *entry;
+
+    if (FullTransactionIdIsValid(GetTopFullTransactionIdIfAny()) ||
+        CheckRelationOidLockedByMe(DependRelationId, AccessShareLock, false))
+    {
+        elog(DEBUG2, "pg_txanchor call check: function %u checked without remembered results",
+             function);
+        return txa_member_call(function, extension);
+    }
+
+    /* Accept the messages that opening pg_depend would accept. */
+    AcceptInvalidationMessages();
+    counter = SharedInvalidMessageCounter;
+    if (counter != known_calls_counter)
+    {
+        txa_forget_known_calls();
+        known_calls_counter = counter;
+    }
+    for (int i = 0; i < TXA_KNOWN_CALLS; i++)
+    {
+        if (known_calls[i].function == function && known_calls[i].extension == extension)
+        {
+            elog(DEBUG2, "pg_txanchor call check: function %u from remembered result",
+                 function);
+            return known_calls[i].kind;
+        }
+    }
+
+    kind = txa_member_call(function, extension);
+
+    /*
+     * The lookup can accept messages after its scan of pg_depend, when it
+     * reads pg_proc: what it found need not reflect them.
+     */
+    if (SharedInvalidMessageCounter != counter)
+    {
+        elog(DEBUG2, "pg_txanchor call check: function %u checked, not remembered after an invalidation",
+             function);
+        return kind;
+    }
+    entry = &known_calls[known_call_next];
+    known_call_next = (known_call_next + 1) % TXA_KNOWN_CALLS;
+    entry->function = InvalidOid;
+    entry->extension = extension;
+    entry->kind = kind;
+    entry->function = function;
+    elog(DEBUG2, "pg_txanchor call check: function %u checked and remembered", function);
+    return kind;
+}
+
+/*
+ * Recognize a call of the installed API in a plan's target list: one call
+ * with constants or external parameters of type text for arguments.  The
+ * plan cannot show what parse analysis and the planner ran to produce those
+ * constants: see txa_call_source().
  */
 static TxaCall
 txa_target_call(List *targetlist)
@@ -364,8 +631,6 @@ txa_target_call(List *targetlist)
     ListCell *cell;
     Oid namespace_oid;
     Oid extension_oid;
-    char *name;
-    TxaCall kind = TXA_CALL_OTHER;
 
     if (list_length(targetlist) != 1)
         return TXA_CALL_OTHER;
@@ -391,21 +656,9 @@ txa_target_call(List *targetlist)
     if (!OidIsValid(namespace_oid) || get_func_namespace(call->funcid) != namespace_oid)
         return TXA_CALL_OTHER;
     extension_oid = get_extension_oid("pg_txanchor", true);
-    if (!OidIsValid(extension_oid) ||
-        getExtensionOfObject(ProcedureRelationId, call->funcid) != extension_oid)
+    if (!OidIsValid(extension_oid))
         return TXA_CALL_OTHER;
-    name = get_func_name(call->funcid);
-    if (name != NULL)
-    {
-        if (strcmp(name, "arm") == 0)
-            kind = TXA_CALL_ARM;
-        else if (strcmp(name, "capture_write") == 0)
-            kind = TXA_CALL_WRITE;
-        else if (strcmp(name, "take_commit_token") == 0)
-            kind = TXA_CALL_TAKE;
-        pfree(name);
-    }
-    return kind;
+    return txa_known_call(call->funcid, extension_oid);
 }
 
 static bool
@@ -416,43 +669,12 @@ txa_call_allowed(TxaCall call)
     return result.pending ? call == TXA_CALL_TAKE : call == TXA_CALL_ARM;
 }
 
-static TxaCall
-txa_query_call(Query *query)
-{
-    if (query->commandType == CMD_SELECT && query->rtable == NIL &&
-        query->jointree->fromlist == NIL && query->jointree->quals == NULL &&
-        query->cteList == NIL && query->rowMarks == NIL &&
-        query->limitOffset == NULL && query->limitCount == NULL &&
-        query->sortClause == NIL && query->distinctClause == NIL &&
-        query->groupClause == NIL && query->groupingSets == NIL &&
-        query->havingQual == NULL && !query->hasSubLinks &&
-        !query->hasAggs && !query->hasWindowFuncs && !query->hasTargetSRFs &&
-        query->setOperations == NULL)
-        return txa_target_call(query->targetList);
-    return TXA_CALL_OTHER;
-}
-
 static bool
 txa_ri_active(void)
 {
     return capture.dml != NULL && capture.dml->finishing &&
            capture.dml->foreign_key_peers != NIL &&
            DatumGetInt32(OidFunctionCall0(F_PG_TRIGGER_DEPTH)) > 0;
-}
-
-static bool
-txa_ri_query_allowed(Query *query)
-{
-    XLogRecPtr before;
-    bool allowed;
-
-    if (!txa_ri_active())
-        return false;
-    before = XactLastRecEnd;
-    allowed = txa_ri_query(query, capture.dml->foreign_key_peers);
-    if (XactLastRecEnd != before)
-        txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
-    return allowed;
 }
 
 static void
@@ -488,7 +710,7 @@ txa_note_simple_protocol(void)
         unproved_parse_since_simple = false;
 }
 
-/* Treat a Parse that no hook saw like one that declared an unproved type. */
+/* The message watch may have missed a Parse: assume it left an unproved statement. */
 static void
 txa_unobserved_parse(void)
 {
@@ -501,24 +723,289 @@ txa_unobserved_parse(void)
     }
 }
 
-/* Whether any CachedPlanSource was saved since the previous call. */
+/*
+ * Whether a CachedPlanSource belongs to the unnamed statement.  In PostgreSQL
+ * 19.0, exec_parse_message analyses an unnamed statement in a context named
+ * "unnamed prepared statement", which CompleteCachedPlan makes a child of the
+ * plan source; a named statement, PREPARE and SPI get a "CachedPlanQuery"
+ * child instead.
+ */
 static bool
-txa_new_plan_source(void)
+txa_unnamed_plan_source(MemoryContext source)
+{
+    MemoryContext child;
+
+    for (child = source->firstchild; child != NULL; child = child->nextchild)
+    {
+        if (strcmp(child->name, "unnamed prepared statement") == 0)
+            return true;
+    }
+    return false;
+}
+
+/*
+ * Whether every named prepared statement has proved parameter types, from
+ * the kept verdict when there is one.
+ */
+static bool
+txa_prepared_statements_proved(void)
+{
+    if (!prepared_proved)
+        prepared_proved = txa_dml_prepared_parameters();
+    return prepared_proved;
+}
+
+/* Tokens of a transaction statement, for txa_begin_text. */
+typedef enum TxaToken
+{
+    TXA_TOKEN_END,
+    TXA_TOKEN_WORD,
+    TXA_TOKEN_COMMA,
+    TXA_TOKEN_SEMICOLON,
+    TXA_TOKEN_OTHER
+} TxaToken;
+
+/* Longer than any keyword of a transaction statement. */
+#define TXA_WORD_LEN 16
+
+/*
+ * Read the next token of *text, skipping whitespace and comments as the core
+ * scanner does, and advance *text past it.  A word of ASCII letters is copied
+ * in lower case to word.  Anything a transaction statement cannot hold,
+ * including an unterminated comment, is TXA_TOKEN_OTHER.
+ */
+static TxaToken
+txa_next_token(const char **text, char *word)
+{
+    const char *p = *text;
+    int len = 0;
+
+    for (;;)
+    {
+        if (scanner_isspace(*p))
+            p++;
+        else if (p[0] == '-' && p[1] == '-')
+        {
+            while (*p != '\0' && *p != '\n' && *p != '\r')
+                p++;
+        }
+        else if (p[0] == '/' && p[1] == '*')
+        {
+            /* Comments nest, as in the core scanner. */
+            int depth = 0;
+
+            do
+            {
+                if (*p == '\0')
+                    return TXA_TOKEN_OTHER;
+                if (p[0] == '/' && p[1] == '*')
+                {
+                    depth++;
+                    p += 2;
+                }
+                else if (p[0] == '*' && p[1] == '/')
+                {
+                    depth--;
+                    p += 2;
+                }
+                else
+                    p++;
+            } while (depth > 0);
+        }
+        else
+            break;
+    }
+    if (*p == '\0')
+    {
+        *text = p;
+        return TXA_TOKEN_END;
+    }
+    if (*p == ',' || *p == ';')
+    {
+        *text = p + 1;
+        return *p == ',' ? TXA_TOKEN_COMMA : TXA_TOKEN_SEMICOLON;
+    }
+    /* An identifier as scan.l delimits it; a keyword is all ASCII letters. */
+    while ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z'))
+    {
+        if (len == TXA_WORD_LEN)
+            return TXA_TOKEN_OTHER;
+        word[len++] = pg_ascii_tolower((unsigned char) *p++);
+    }
+    if (len == 0 || IS_HIGHBIT_SET(*p) || *p == '_' || *p == '$' ||
+        (*p >= '0' && *p <= '9'))
+        return TXA_TOKEN_OTHER;
+    word[len] = '\0';
+    *text = p;
+    return TXA_TOKEN_WORD;
+}
+
+/* Whether the next token of *text is the word expected. */
+static bool
+txa_next_word(const char **text, char *word, const char *expected)
+{
+    return txa_next_token(text, word) == TXA_TOKEN_WORD && strcmp(word, expected) == 0;
+}
+
+/*
+ * Whether a statement text holds exactly one BEGIN or START TRANSACTION, by
+ * the TransactionStmt and TransactionStmtLegacy rules of the PostgreSQL 19.0
+ * grammar: BEGIN [WORK | TRANSACTION] or START TRANSACTION, then transaction
+ * modes separated by commas or blanks, with empty statements around it.  The
+ * text of a saved plan need not parse as a statement on its own (PL/pgSQL
+ * saves expressions and assignments), so this never calls the parser, which
+ * could raise an error here.  Any text it does not recognise counts.  A
+ * PL/pgSQL text that it takes for BEGIN does no harm: PL/pgSQL saves its plans
+ * while a function runs, in a statement that the hooks have counted already.
+ */
+static bool
+txa_begin_text(const char *source)
+{
+    const char *p = source;
+    char word[TXA_WORD_LEN + 1];
+    TxaToken token;
+    bool mode = false;
+
+    if (source == NULL)
+        return false;
+    while ((token = txa_next_token(&p, word)) == TXA_TOKEN_SEMICOLON)
+        ;
+    if (token != TXA_TOKEN_WORD)
+        return false;
+    if (strcmp(word, "begin") == 0)
+    {
+        token = txa_next_token(&p, word);
+        if (token == TXA_TOKEN_WORD &&
+            (strcmp(word, "work") == 0 || strcmp(word, "transaction") == 0))
+            token = txa_next_token(&p, word);
+    }
+    else if (strcmp(word, "start") == 0)
+    {
+        if (!txa_next_word(&p, word, "transaction"))
+            return false;
+        token = txa_next_token(&p, word);
+    }
+    else
+        return false;
+
+    for (;;)
+    {
+        /* A comma only separates two modes. */
+        if (token == TXA_TOKEN_COMMA)
+        {
+            if (!mode || txa_next_token(&p, word) != TXA_TOKEN_WORD)
+                return false;
+        }
+        else if (token != TXA_TOKEN_WORD)
+            break;
+        if (strcmp(word, "isolation") == 0)
+        {
+            if (!txa_next_word(&p, word, "level") ||
+                txa_next_token(&p, word) != TXA_TOKEN_WORD)
+                return false;
+            if (strcmp(word, "read") == 0)
+            {
+                if (txa_next_token(&p, word) != TXA_TOKEN_WORD ||
+                    (strcmp(word, "committed") != 0 && strcmp(word, "uncommitted") != 0))
+                    return false;
+            }
+            else if (strcmp(word, "repeatable") == 0)
+            {
+                if (!txa_next_word(&p, word, "read"))
+                    return false;
+            }
+            else if (strcmp(word, "serializable") != 0)
+                return false;
+        }
+        else if (strcmp(word, "read") == 0)
+        {
+            if (txa_next_token(&p, word) != TXA_TOKEN_WORD ||
+                (strcmp(word, "only") != 0 && strcmp(word, "write") != 0))
+                return false;
+        }
+        else if (strcmp(word, "not") == 0)
+        {
+            if (!txa_next_word(&p, word, "deferrable"))
+                return false;
+        }
+        else if (strcmp(word, "deferrable") != 0)
+            return false;
+        mode = true;
+        token = txa_next_token(&p, word);
+    }
+    while (token == TXA_TOKEN_SEMICOLON)
+        token = txa_next_token(&p, word);
+    return token == TXA_TOKEN_END;
+}
+
+/*
+ * The unnamed statement is gone.  If no Bind proved its parameter types and
+ * an explicit BEGIN came first, the transaction's arm is unproved, as it
+ * would be had the statement stayed.  Before BEGIN, or after arm, a
+ * statement that was never bound ran nothing.
+ */
+static void
+txa_unnamed_dropped(void *arg)
+{
+    if (arg != unnamed_source)
+        return;
+    unnamed_source = NULL;
+    if (unnamed_unproved)
+    {
+        unnamed_unproved = false;
+        if (capture.explicit_begin && !capture.armed)
+            capture.protocol_proved = false;
+    }
+}
+
+/* Track a new CachedPlanSource of the unnamed statement until it is dropped. */
+static void
+txa_track_unnamed(MemoryContext source)
+{
+    MemoryContextCallback *callback;
+
+    /* PostgreSQL drops the previous unnamed statement first. */
+    if (unnamed_source != NULL)
+        txa_unnamed_dropped(unnamed_source);
+    callback = MemoryContextAlloc(source, sizeof(MemoryContextCallback));
+    callback->func = txa_unnamed_dropped;
+    callback->arg = source;
+    MemoryContextRegisterResetCallback(source, callback);
+    unnamed_source = source;
+    unnamed_unproved = true;
+}
+
+/*
+ * Account for the CachedPlanSources saved since the previous call.  A named
+ * statement makes arm check the named statements again, and the unnamed one
+ * is tracked.  A statement other than BEGIN that a Parse saves ahead of an
+ * explicit BEGIN joins the transaction that BEGIN turns into a block, so it
+ * counts as an effect before arm, like any statement there.
+ */
+static void
+txa_new_plan_sources(void)
 {
     MemoryContext context;
-    bool found = false;
 
     for (context = CacheMemoryContext->firstchild; context != plan_source_mark;
          context = context->nextchild)
     {
         if (context == NULL)
         {
-            /* The mark is always a child; a lost mark is a change too. */
-            found = true;
+            /* The mark is always a child; a lost mark hides what was saved. */
+            prepared_proved = false;
+            txa_unobserved_parse();
             break;
         }
-        if (strcmp(context->name, "CachedPlanSource") == 0)
-            found = true;
+        if (strcmp(context->name, "CachedPlanSource") != 0)
+            continue;
+        if (txa_unnamed_plan_source(context))
+            txa_track_unnamed(context);
+        else
+            prepared_proved = false;
+        if (!capture.explicit_begin && IsTransactionState() &&
+            !txa_begin_text(context->ident))
+            txa_before_begin();
     }
     /* New children go first, so move the mark to the front again. */
     if (CacheMemoryContext->firstchild != plan_source_mark)
@@ -526,7 +1013,303 @@ txa_new_plan_source(void)
         MemoryContextSetParent(plan_source_mark, NULL);
         MemoryContextSetParent(plan_source_mark, CacheMemoryContext);
     }
-    return found;
+}
+
+/* Whether a portal holds exactly one BEGIN or START TRANSACTION. */
+static bool
+txa_portal_begins(Portal portal)
+{
+    PlannedStmt *stmt;
+
+    if (list_length(portal->stmts) != 1)
+        return false;
+    stmt = linitial_node(PlannedStmt, portal->stmts);
+    return stmt->commandType == CMD_UTILITY && txa_begin_statement(stmt->utilityStmt);
+}
+
+/*
+ * Whether a portal holds a planned statement that no hook has classified: the
+ * executor of a PORTAL_ONE_SELECT portal started in PortalStart, ProcessUtility
+ * classifies a utility statement when it runs, and an empty portal runs
+ * nothing.  DECLARE, EXPLAIN, CREATE TABLE AS and CALL are utility statements
+ * whose parse analysis transforms the statement they carry
+ * (stmt_requires_parse_analysis), which can run code that no hook sees, and
+ * their Bind need not be followed by an Execute; such a portal counts too.
+ */
+static bool
+txa_portal_unclassified(Portal portal)
+{
+    ListCell *cell;
+
+    if (portal->strategy == PORTAL_ONE_SELECT)
+        return false;
+    foreach(cell, portal->stmts)
+    {
+        PlannedStmt *stmt = lfirst_node(PlannedStmt, cell);
+
+        if (stmt->commandType != CMD_UTILITY ||
+            IsA(stmt->utilityStmt, DeclareCursorStmt) ||
+            IsA(stmt->utilityStmt, ExplainStmt) ||
+            IsA(stmt->utilityStmt, CreateTableAsStmt) ||
+            IsA(stmt->utilityStmt, CallStmt))
+            return true;
+    }
+    return false;
+}
+
+/*
+ * A portal of the one application DML statement that an armed capture
+ * checks when it runs.
+ */
+static bool
+txa_portal_armed_dml(Portal portal)
+{
+    return capture.armed && capture.application_dml && list_length(portal->stmts) == 1 &&
+           txa_dml_command(linitial_node(PlannedStmt, portal->stmts)->commandType);
+}
+
+/*
+ * A Bind of the unnamed statement with proved parameter types proves the
+ * statement: its parameter types never change.  Such a portal names no
+ * prepared statement, holds a cached plan and a copy of the statement's text,
+ * and has a parameter list without fetch hooks, if any.
+ */
+static void
+txa_unnamed_bound(Portal portal)
+{
+    ParamListInfo params = portal->portalParams;
+
+    if (unnamed_unproved && portal->status != PORTAL_FAILED &&
+        portal->prepStmtName == NULL && portal->cplan != NULL &&
+        portal->sourceText != NULL && unnamed_source->ident != NULL &&
+        strcmp(portal->sourceText, unnamed_source->ident) == 0 &&
+        (params == NULL ||
+         (params->paramFetch == NULL && params->paramCompile == NULL &&
+          txa_dml_parameter_types(params))))
+        unnamed_unproved = false;
+}
+
+/*
+ * Classify a portal that a message created and left behind; before BEGIN and
+ * in a block this is how a Bind without an Execute is counted.  A portal that
+ * DECLARE or SPI created belongs to a statement that a hook classified
+ * already, and classifying it again changes nothing.
+ */
+static void
+txa_classify_portal(Portal portal)
+{
+    ParamListInfo params = portal->portalParams;
+
+    if (portal->status == PORTAL_FAILED)
+        return;
+
+    /*
+     * A Bind has run the input function of every parameter type, which does
+     * not report itself; outside the proved types that is code of unknown
+     * effect, a statement of its own.  A parameter list with fetch hooks did
+     * not come from a Bind.
+     */
+    if (params != NULL && params->paramFetch == NULL && params->paramCompile == NULL &&
+        !txa_dml_parameter_types(params))
+        txa_other_statement();
+    else
+        txa_unnamed_bound(portal);
+    if (!txa_portal_begins(portal))
+        txa_before_begin();
+    if ((IsTransactionBlock() || result.pending) && !capture.writing &&
+        txa_portal_unclassified(portal) && !txa_portal_armed_dml(portal))
+        txa_other_statement();
+}
+
+/* The portal that owns a "PortalContext" child of TopPortalContext, or NULL. */
+static Portal
+txa_context_portal(MemoryContext context)
+{
+    Portal portal;
+
+    if (context->ident == NULL)
+        return NULL;
+    portal = GetPortalByName(strcmp(context->ident, "<unnamed>") == 0 ? "" : context->ident);
+    if (PortalIsValid(portal) && portal->portalContext == context)
+        return portal;
+    /* A portal can be named "<unnamed>" too. */
+    portal = GetPortalByName(context->ident);
+    if (PortalIsValid(portal) && portal->portalContext == context)
+        return portal;
+    return NULL;
+}
+
+/*
+ * Classify the portals created since the previous call, or with classify
+ * false only skip them, and move the mark to the front.  A portal that cannot
+ * be found, a lost mark and a missing TopPortalContext count as a statement
+ * that could not be classified.  PostgreSQL 19.0 deletes children of
+ * TopPortalContext only with their portal and never resets it, so the mark
+ * lives as long as the backend; a reset callback still clears portal_mark
+ * if it is deleted.
+ */
+static void
+txa_new_portals(bool classify)
+{
+    MemoryContext context;
+    bool found = false;
+
+    if (top_portal_context == NULL || portal_mark == NULL)
+    {
+        txa_other_statement();
+        return;
+    }
+    for (context = top_portal_context->firstchild; context != NULL;
+         context = context->nextchild)
+    {
+        if (context == portal_mark)
+        {
+            found = true;
+            if (!portal_scan_all)
+                break;
+        }
+        else if (strcmp(context->name, "PortalContext") == 0)
+        {
+            Portal portal = txa_context_portal(context);
+
+            if (!classify)
+            {
+                /*
+                 * In a failed block exec_bind_message binds only a COMMIT,
+                 * PREPARE TRANSACTION, ROLLBACK or ROLLBACK TO, and only
+                 * without parameters, so such a Bind can only prove the
+                 * unnamed statement.
+                 */
+                if (portal != NULL && IsAbortedTransactionBlockState())
+                    txa_unnamed_bound(portal);
+            }
+            else if (portal == NULL)
+                txa_other_statement();
+            else
+                txa_classify_portal(portal);
+        }
+    }
+    portal_scan_all = false;
+    /* A mark that is no child cannot be moved; every message then counts. */
+    if (!found)
+        txa_other_statement();
+    else if (top_portal_context->firstchild != portal_mark)
+    {
+        MemoryContextSetParent(portal_mark, NULL);
+        MemoryContextSetParent(portal_mark, top_portal_context);
+    }
+}
+
+static void
+txa_portal_mark_deleted(void *arg)
+{
+    portal_mark = NULL;
+}
+
+/*
+ * Writes the outcome that take returns for a result, a token or UNAVAILABLE
+ * and the reason, into buf, which holds size bytes, and returns its length,
+ * or -1 if it does not fit.  take and publication both call this, and
+ * publication runs at the end of a message, after the client may have
+ * received the CommandComplete of COMMIT, so it allocates nothing and raises
+ * no error.
+ */
+static int
+txa_format_outcome(const TxaResult *taken, char *buf, size_t size)
+{
+    int length;
+
+    /* txa_request_id admits no colon, so the first three of a value split it. */
+    Assert(strchr(taken->request.id, ':') == NULL);
+    if (taken->reason != TXA_REASON_NONE)
+        length = snprintf(buf, size, "UNAVAILABLE:%s", txa_reason_name(taken->reason));
+    else if (taken->token_v2)
+        length = snprintf(buf, size,
+                          "TXA1:v2:exact:" UINT64_FORMAT ":%u:%u:" UINT64_FORMAT
+                          ":%X/%X:%X/%X:" INT64_FORMAT ":%s:%s",
+                          taken->system_identifier, taken->database_oid, taken->timeline,
+                          U64FromFullTransactionId(taken->full_xid),
+                          LSN_FORMAT_ARGS(taken->commit_start),
+                          LSN_FORMAT_ARGS(taken->commit_end),
+                          taken->commit_time, taken->ancestry, taken->request.id);
+    else
+        length = snprintf(buf, size,
+                          "TXA1:v1:exact:" UINT64_FORMAT ":%u:%u:" UINT64_FORMAT ":%X/%X:%s",
+                          taken->system_identifier, taken->database_oid, taken->timeline,
+                          U64FromFullTransactionId(taken->full_xid),
+                          LSN_FORMAT_ARGS(taken->commit_end), taken->request.id);
+    if (length < 0 || (size_t) length >= size)
+        return -1;
+    return length;
+}
+
+/* Whether pg_txanchor.commit_token exists and holds a value. */
+static inline bool
+txa_commit_token_held(void)
+{
+    return commit_token != NULL && commit_token[0] != '\0';
+}
+
+/*
+ * Sets pg_txanchor.commit_token to value, visible to the given user and
+ * session user only, or to no identity if the value is empty or the set
+ * fails.  Every set uses the same source: a lower one would leave a published
+ * value in place, and a higher one would change only the reset value of every
+ * later set.  PGC_S_OVERRIDE also keeps the value out of the GUC stack, so a
+ * rollback leaves it.  The end of a message passes WARNING and holds
+ * interrupts, since there nothing may raise an error and a WARNING checks for
+ * interrupts.
+ */
+static void
+txa_set_commit_token(const char *value, Oid user, Oid session, int elevel)
+{
+    Assert(elevel >= ERROR || InterruptHoldoffCount > 0);
+    published_user = InvalidOid;
+    published_session = InvalidOid;
+    if (set_config_with_handle("pg_txanchor.commit_token", commit_token_handle, value,
+                               PGC_INTERNAL, PGC_S_OVERRIDE, BOOTSTRAP_SUPERUSERID,
+                               GUC_ACTION_SET, true, elevel, false) > 0 &&
+        value[0] != '\0')
+    {
+        published_user = user;
+        published_session = session;
+    }
+}
+
+/*
+ * Publishes the outcome of a transaction armed with report at the end of the
+ * message that ended it; PostgresMain reports the parameter to the client
+ * with the ReadyForQuery that follows.  The outcome is consumed in any case.
+ * If the user or the session user is no longer the one that armed, the value
+ * is empty, so that no other identity sees the outcome and the client finds
+ * no token.  The value is formatted on the stack; only the copy that
+ * set_config makes can fail, with a WARNING, and then the client finds the
+ * previous value, whose sequence number is not its own.
+ */
+static void
+txa_publish(void)
+{
+    TxaResult published = result;
+    char value[TXA_REPORT_MAX + 1];
+
+    HOLD_INTERRUPTS();
+    txa_clear_result();
+    if (GetOuterUserId() != published.request.user_oid ||
+        GetSessionUserId() != published.request.session_user_oid)
+        value[0] = '\0';
+    else
+    {
+        int prefix = snprintf(value, sizeof(value), "R1:" UINT64_FORMAT ":%s:",
+                              published.request.seq, published.request.id);
+
+        /* Give the outcome the room that take gives it. */
+        Assert(prefix > 0 && sizeof(value) - prefix >= TXA_TOKEN_V2_MAX + 1);
+        if (txa_format_outcome(&published, value + prefix, TXA_TOKEN_V2_MAX + 1) < 0)
+            strlcpy(value + prefix, "UNAVAILABLE:COMMIT_LINKAGE_UNPROVED", TXA_TOKEN_V2_MAX + 1);
+    }
+    txa_set_commit_token(value, published.request.user_oid,
+                         published.request.session_user_oid, WARNING);
+    RESUME_INTERRUPTS();
 }
 
 static void
@@ -545,12 +1328,30 @@ static void
 txa_message_end(void *arg)
 {
     message_watch_live = false;
-    if (txa_new_plan_source() && !message_observed)
-        txa_unobserved_parse();
+    txa_new_plan_sources();
+    /* Nothing in an aborted block runs before it ends. */
+    txa_new_portals(!IsAbortedTransactionBlockState());
     /* Without a Sync the next message joins this transaction. */
     if (IsTransactionState())
         capture.open_after_message = true;
-    message_observed = false;
+    message_folded = false;
+    /* The accounting above may have discarded the outcome: publish after it. */
+    if (result.pending && result.request.report)
+        txa_publish();
+
+    /*
+     * A change of identity that a function made and that outlasts the message
+     * reaches no hook, so empty a value whose identity is no longer the
+     * current one.  That includes a value whose identity a failed set left
+     * invalid.
+     */
+    if (txa_commit_token_held() &&
+        (GetOuterUserId() != published_user || GetSessionUserId() != published_session))
+    {
+        HOLD_INTERRUPTS();
+        txa_set_commit_token("", InvalidOid, InvalidOid, WARNING);
+        RESUME_INTERRUPTS();
+    }
     txa_watch_next_message();
 }
 
@@ -561,15 +1362,14 @@ txa_message_child_deleted(void *arg)
 }
 
 /*
- * Every hook calls this: it records that the current message reached a hook
- * and, in a regular backend, makes sure the message watch is running.
+ * Every hook calls this: in a regular backend it makes sure the message watch
+ * is running.
  */
 static void
 txa_observe_message(void)
 {
     MemoryContext context;
 
-    message_observed = true;
     if (message_watch_live || !AmRegularBackendProcess() ||
         MessageContext == NULL || CacheMemoryContext == NULL)
         return;
@@ -577,10 +1377,12 @@ txa_observe_message(void)
     if (!message_watch_started)
     {
         /*
-         * A preloaded library has run its hooks since the backend started,
-         * so a CachedPlanSource that already exists came from a Parse no hook
-         * saw, or from work before the first message.  A lazy load is
-         * covered by unproved_parse_since_simple's initial value.
+         * A preloaded library has run its hooks since the backend started, so
+         * a CachedPlanSource that already exists came from a Parse before the
+         * watch started, or from work before the first message.  A lazy load
+         * is covered by unproved_parse_since_simple's initial value. Likewise
+         * a portal that exists now came from a Bind no hook saw, or from the
+         * current message; the first message end classifies them all.
          */
         if (preloaded)
         {
@@ -594,6 +1396,22 @@ txa_observe_message(void)
         plan_source_mark = AllocSetContextCreate(CacheMemoryContext,
                                                  "pg_txanchor plan source mark",
                                                  ALLOCSET_SMALL_SIZES);
+        for (context = TopMemoryContext->firstchild; context != NULL;
+             context = context->nextchild)
+        {
+            if (strcmp(context->name, "TopPortalContext") == 0)
+                top_portal_context = context;
+        }
+        /* Without it every message counts as a statement. */
+        if (top_portal_context != NULL)
+        {
+            portal_mark = AllocSetContextCreate(top_portal_context,
+                                                "pg_txanchor portal mark",
+                                                ALLOCSET_SMALL_SIZES);
+            portal_mark_callback.func = txa_portal_mark_deleted;
+            MemoryContextRegisterResetCallback(portal_mark, &portal_mark_callback);
+        }
+        portal_scan_all = true;
         message_child_callback.func = txa_message_child_deleted;
         message_end_callback.func = txa_message_end;
         message_watch_started = true;
@@ -603,53 +1421,17 @@ txa_observe_message(void)
         /* The watch stopped (an error in txa_message_end); messages went unchecked. */
         txa_unobserved_parse();
         capture.open_after_message = true;
-        (void) txa_new_plan_source();
+        txa_new_plan_sources();
+        txa_other_statement();
+        txa_new_portals(false);
     }
     txa_watch_next_message();
 }
 
-static void
-txa_post_parse_analyze(ParseState *pstate, Query *query, const JumbleState *jstate)
-{
-    if (previous_post_parse_analyze)
-        previous_post_parse_analyze(pstate, query, jstate);
-
-    txa_observe_message();
-    if (query->commandType != CMD_UTILITY || !txa_begin_statement(query->utilityStmt))
-        txa_before_begin();
-    if (txa_ri_query_allowed(query))
-        return;
-    /* Only a protocol-level Parse can leave a statement for a later Bind. */
-    if (!capture.writing && pstate->p_sourcetext != NULL &&
-        pstate->p_sourcetext == debug_query_string &&
-        !txa_dml_parse_parameters(pstate))
-        unproved_parse_since_simple = true;
-    if (capture.explicit_begin && !capture.writing && !txa_dml_parse_parameters(pstate))
-    {
-        capture.protocol_proved = false;
-        if (capture.application_dml)
-            txa_invalidate(TXA_REASON_UNSUPPORTED_EFFECT);
-    }
-    if (capture.armed && capture.application_dml && !capture.writing)
-    {
-        txa_observe_between_writes();
-        if (txa_dml_command(query->commandType))
-        {
-            if (capture.dml != NULL ||
-                !txa_dml_query(query, pstate->p_sourcetext, false))
-                txa_other_statement();
-        }
-        else if (query->commandType != CMD_UTILITY &&
-                 !txa_call_allowed(txa_query_call(query)))
-            txa_other_statement();
-        txa_observe_between_writes();
-    }
-}
-
 /*
  * Parse and Bind can invoke user-defined type I/O or domain checks without
- * entering the statement's executor. Observe user function entry during that
- * interval as well as checking resolved expressions and parameter types.
+ * entering the statement's executor.  Once armed for application DML, observe
+ * the entry of every user-defined function, those included.
  */
 static bool
 txa_needs_fmgr(Oid function)
@@ -673,8 +1455,8 @@ txa_fmgr(FmgrHookEventType event, FmgrInfo *function, Datum *arg)
 /*
  * A FunctionCall message, the fastpath interface behind libpq's PQfn and its
  * large-object functions, calls one function outside any statement: no
- * parser, planner, executor or utility hook runs, and fmgr_info() resolves a
- * built-in function before it consults needs_fmgr_hook.  PostgreSQL 19.0's
+ * parser, executor or utility hook runs, and fmgr_info() resolves a built-in
+ * function before it consults needs_fmgr_hook.  PostgreSQL 19.0's
  * HandleFunctionRequest reports the call as OAT_FUNCTION_EXECUTE before it
  * makes it.  Expressions, aggregates, CALL and the foreign-key fast path
  * report their functions the same way, but the message of a statement sets
@@ -687,21 +1469,27 @@ txa_fmgr(FmgrHookEventType event, FmgrInfo *function, Datum *arg)
  * trigger, cannot run in an armed transaction, and the transaction callback
  * clears what they mark.
  *
- * exec_bind_message runs the input function of every parameter before it
- * plans or starts the bound statement, and a domain's CHECK reports its
- * functions there while debug_query_string is set.  The Bind of an empty or
- * utility statement, or of DML that reuses a generic plan, reaches no other
- * hook, and a Close can remove the statement before an extended BEGIN checks
- * the prepared statements.  Every statement hook records its message before
- * PostgreSQL reports the statement's functions, so an execution reported
- * before any hook in its message, or while the message watch is not running,
- * counts as a statement of its own too.  A hook can still record the message
- * first for another statement: a Bind replaces the unnamed portal, and the
- * cleanup of the old portal can finish its executor.  Before BEGIN that hook
- * counts a statement itself, and the protocol checks of application DML keep
- * a domain-typed parameter out of a proved transaction block.  The 0.2.0 arm
- * skips those checks, so after an extended-protocol arm it can miss such a
- * CHECK.
+ * Within the message of a statement, functions are reported while a Bind
+ * reads its parameters (a domain's CHECK), while the planner folds constants
+ * (evaluate_expr reaches ExecInitFunc) and while a portal starts or runs.
+ * PostgreSQL 19.0 sets ActivePortal only in PortalStart, PortalRun,
+ * PortalRunFetch and PersistHoldablePortal, and restores it when they return
+ * or fail.  A portal that starts or runs executes a statement that
+ * ExecutorStart or ProcessUtility has classified, so the functions it reports
+ * need nothing more.  Any other
+ * function runs before the next statement of the message is classified, and
+ * ExecutorStart classifies a statement by its plan, in which a folded call is
+ * a constant.  So such a function marks the message as folded until
+ * ExecutorStart has classified the next statement, the message ends or the
+ * transaction ends: an API call classified while the mark is set is not a
+ * controlled call, since a function computed one of its arguments.  A
+ * function that the D5 expression check admits (txa_dml_function_allowed)
+ * keeps the folded constants of application DML exact; any other function
+ * counts as a statement of its own, whatever ran earlier in the message.  An
+ * executor that starts while the planner folds a constant, in the body of
+ * the function that it evaluates, clears the mark, but that function has
+ * counted already: the D5 check admits no function that starts an executor.
+ * The Bind itself is classified when its message ends (txa_new_portals).
  */
 static void
 txa_object_access(ObjectAccessType access, Oid class_id, Oid object_id,
@@ -709,38 +1497,18 @@ txa_object_access(ObjectAccessType access, Oid class_id, Oid object_id,
 {
     if (previous_object_access)
         previous_object_access(access, class_id, object_id, sub_id, arg);
-    if (access == OAT_FUNCTION_EXECUTE && AmRegularBackendProcess() &&
-        (debug_query_string == NULL || !message_observed || !message_watch_live))
+    if (access != OAT_FUNCTION_EXECUTE || !AmRegularBackendProcess())
+        return;
+    if (debug_query_string != NULL && message_watch_live)
     {
-        txa_observe_message();
-        txa_other_statement();
+        if (ActivePortal != NULL)
+            return;
+        message_folded = true;
+        if (txa_dml_function_allowed(object_id))
+            return;
     }
-}
-
-static PlannedStmt *
-txa_planner(Query *query, const char *query_string, int cursor_options,
-            ParamListInfo bound_params, ExplainState *es)
-{
     txa_observe_message();
-    txa_before_begin();
-    if (!capture.writing && (IsTransactionBlock() || result.pending))
-    {
-        txa_observe_between_writes();
-        if (capture.armed && capture.application_dml && capture.dml == NULL &&
-            txa_dml_command(query->commandType))
-        {
-            if (!txa_dml_query(query, query_string, true))
-                txa_other_statement();
-        }
-        else if (!(txa_ri_query_allowed(query)) &&
-                 !txa_call_allowed(txa_query_call(query)))
-            txa_other_statement();
-        txa_observe_between_writes();
-    }
-
-    if (previous_planner)
-        return previous_planner(query, query_string, cursor_options, bound_params, es);
-    return standard_planner(query, query_string, cursor_options, bound_params, es);
+    txa_other_statement();
 }
 
 static TxaCall
@@ -754,6 +1522,171 @@ txa_plan_call(PlannedStmt *stmt)
         ((Result *) plan)->resconstantqual != NULL)
         return TXA_CALL_OTHER;
     return txa_target_call(plan->targetlist);
+}
+
+/*
+ * Whether a raw statement is one SELECT of one function call whose arguments
+ * are untyped string literals or parameters, by position.  Parse analysis of
+ * such a call runs no code for a literal but the input function of text; a
+ * parameter's input function runs at Bind, and txa_call_source checks the
+ * parameter types.
+ */
+static bool
+txa_plain_call(Node *node)
+{
+    SelectStmt *select;
+    ResTarget *target;
+    FuncCall *call;
+    ListCell *cell;
+
+    if (!IsA(node, SelectStmt))
+        return false;
+    select = (SelectStmt *) node;
+    if (select->op != SETOP_NONE || select->distinctClause != NIL ||
+        select->intoClause != NULL || select->fromClause != NIL ||
+        select->whereClause != NULL || select->groupClause != NIL ||
+        select->havingClause != NULL || select->windowClause != NIL ||
+        select->valuesLists != NIL || select->sortClause != NIL ||
+        select->limitOffset != NULL || select->limitCount != NULL ||
+        select->lockingClause != NIL || select->withClause != NULL ||
+        list_length(select->targetList) != 1)
+        return false;
+    target = linitial_node(ResTarget, select->targetList);
+    if (target->indirection != NIL || !IsA(target->val, FuncCall))
+        return false;
+    call = (FuncCall *) target->val;
+    if (call->agg_order != NIL || call->agg_filter != NULL || call->over != NULL ||
+        call->agg_within_group || call->agg_star || call->agg_distinct ||
+        call->func_variadic)
+        return false;
+    foreach(cell, call->args)
+    {
+        Node *arg = lfirst(cell);
+
+        if (IsA(arg, A_Const) && IsA(&((A_Const *) arg)->val, String))
+            continue;
+        if (!IsA(arg, ParamRef))
+            return false;
+    }
+    return true;
+}
+
+/*
+ * The plan of an API call shows only the constants that parse analysis and
+ * planning left of its arguments.  On the way they can run code for an
+ * argument that no hook of this extension sees: the input or typmod function
+ * of a typed literal, a SQL function that the planner inlines, a planner
+ * support function, the comparison behind GREATEST or a subscripting handler.
+ * Of the functions that run while the planner works, only one that it
+ * evaluates reports itself (txa_object_access).  So a call qualifies only
+ * when its own text leaves parse analysis nothing to run but the input
+ * function of text (txa_plain_call), when its parameters are of type text,
+ * and when its plan names no function but the call's that is not built in.
+ * Inlining records the function that it removes, so a SQL function inlined
+ * around the call does not qualify; a support function of the call itself
+ * can replace the call and records nothing, which lab/README.md lists with
+ * the other C code that only a superuser can install.
+ *
+ * Only a statement of the active portal qualifies.  PostgreSQL parsed its
+ * text as a whole statement, so the text parses again without an error,
+ * which need not hold for a statement that a function runs through SPI:
+ * PL/pgSQL parses an expression in a mode of its own.  Such a statement
+ * counts here.  A cursor that a function opens is a portal of its own, whose
+ * text PL/pgSQL parsed as a whole statement; a call in it is judged by that
+ * text, and the statement that ran the function has counted already.  No
+ * setting changes what the lexer reads from a text, but backslash_quote
+ * decides whether a backslash before a quote in an escape string raises an
+ * error, so a text that holds one does not qualify: parsing it again here
+ * could raise that error after the client's own parse succeeded.  The last
+ * few texts that qualified are kept, so the prepared calls of a client are
+ * not parsed again.
+ */
+static bool
+txa_call_source(QueryDesc *desc)
+{
+    PlannedStmt *stmt = desc->plannedstmt;
+    ParamListInfo params = desc->params;
+    FuncExpr *call;
+    uint32 hash;
+    ListCell *cell;
+    const char *call_text;
+    size_t length;
+    List *raw;
+    bool plain;
+    MemoryContext old_context;
+
+    if (ActivePortal == NULL || desc->sourceText == NULL ||
+        desc->sourceText != ActivePortal->sourceText ||
+        !list_member_ptr(ActivePortal->stmts, stmt) || stmt->stmt_location < 0 ||
+        (size_t) stmt->stmt_location > strlen(desc->sourceText))
+        return false;
+
+    /*
+     * A parameter of another type reaches the call through a coercion, which
+     * a custom plan folds into a constant and a generic plan keeps, so the
+     * same call would qualify or count by the plan cache's choice.  Only
+     * parameters of type text qualify.  A parameter list with fetch hooks
+     * does not show the types of its parameters.
+     */
+    if (params != NULL)
+    {
+        if (params->paramFetch != NULL || params->paramCompile != NULL)
+            return false;
+        for (int i = 0; i < params->numParams; i++)
+        {
+            if (params->params[i].ptype != TEXTOID)
+                return false;
+        }
+    }
+
+    call = castNode(FuncExpr,
+                    linitial_node(TargetEntry, stmt->planTree->targetlist)->expr);
+    hash = GetSysCacheHashValue1(PROCOID, ObjectIdGetDatum(call->funcid));
+    foreach(cell, stmt->invalItems)
+    {
+        PlanInvalItem *item = lfirst_node(PlanInvalItem, cell);
+
+        if (item->cacheId == PROCOID && item->hashValue != hash)
+            return false;
+    }
+
+    call_text = desc->sourceText + stmt->stmt_location;
+    if (stmt->stmt_len > 0)
+        length = strnlen(call_text, stmt->stmt_len);
+    else
+        length = strlen(call_text);
+    for (size_t i = 1; i < length; i++)
+    {
+        if (call_text[i] == '\'' && call_text[i - 1] == '\\')
+            return false;
+    }
+    if (length == 0)
+        return false;
+    for (int i = 0; i < TXA_CALL_TEXTS; i++)
+    {
+        if (call_texts[i].length == length &&
+            memcmp(call_texts[i].text, call_text, length) == 0)
+            return true;
+    }
+
+    if (call_text_context == NULL)
+        call_text_context = AllocSetContextCreate(TopMemoryContext,
+                                                  "TXAnchor call text",
+                                                  ALLOCSET_SMALL_SIZES);
+    old_context = MemoryContextSwitchTo(call_text_context);
+    raw = raw_parser(pnstrdup(call_text, length), RAW_PARSE_DEFAULT);
+    plain = list_length(raw) == 1 && txa_plain_call(linitial_node(RawStmt, raw)->stmt);
+    MemoryContextSwitchTo(old_context);
+    MemoryContextReset(call_text_context);
+    if (plain && length <= sizeof(call_texts[0].text))
+    {
+        TxaCallText *entry = &call_texts[call_text_next];
+
+        memcpy(entry->text, call_text, length);
+        entry->length = length;
+        call_text_next = (call_text_next + 1) % TXA_CALL_TEXTS;
+    }
+    return plain;
 }
 
 static TxaDmlState *
@@ -826,13 +1759,16 @@ txa_executor_start(QueryDesc *desc, int eflags)
     }
     else if ((IsTransactionBlock() || result.pending) &&
              !(txa_ri_active() && txa_ri_plan(stmt, capture.dml->foreign_key_peers)) &&
-             !txa_call_allowed(txa_plan_call(stmt)))
+             !(txa_call_allowed(message_folded ? TXA_CALL_OTHER : txa_plan_call(stmt)) &&
+               txa_call_source(desc)))
         txa_other_statement();
 
     if (previous_executor_start)
         previous_executor_start(desc, eflags);
     else
         standard_ExecutorStart(desc, eflags);
+    /* Functions that executor startup reports belong to this statement. */
+    message_folded = false;
 
     state = txa_tracked_dml(desc);
     if (state != NULL &&
@@ -846,6 +1782,8 @@ txa_executor_run(QueryDesc *desc, ScanDirection direction, uint64 count)
     TxaDmlState *state = txa_tracked_dml(desc);
     TxaCall saved_call = executing_call;
     Oid saved_function = executing_function;
+    TxaCall call = executing_call;
+    Oid function = InvalidOid;
 
     txa_observe_message();
     txa_before_begin();
@@ -868,18 +1806,28 @@ txa_executor_run(QueryDesc *desc, ScanDirection direction, uint64 count)
     }
 
     if (capture.writing || saved_call != TXA_CALL_OTHER || !ScanDirectionIsForward(direction))
-        executing_call = TXA_CALL_OTHER;
+        call = TXA_CALL_OTHER;
     else if (capture.explicit_begin || result.pending)
-        executing_call = txa_plan_call(desc->plannedstmt);
-    executing_function = InvalidOid;
-    if (executing_call != TXA_CALL_OTHER)
+        call = txa_plan_call(desc->plannedstmt);
+    if (call != TXA_CALL_OTHER)
     {
         TargetEntry *entry = linitial_node(TargetEntry,
                                             desc->plannedstmt->planTree->targetlist);
 
-        executing_function = castNode(FuncExpr, entry->expr)->funcid;
+        function = castNode(FuncExpr, entry->expr)->funcid;
     }
 
+    /* Without a change there is nothing to restore after an error. */
+    if (call == saved_call && function == saved_function)
+    {
+        if (previous_executor_run)
+            previous_executor_run(desc, direction, count);
+        else
+            standard_ExecutorRun(desc, direction, count);
+        return;
+    }
+    executing_call = call;
+    executing_function = function;
     PG_TRY();
     {
         if (previous_executor_run)
@@ -919,8 +1867,15 @@ txa_executor_finish(QueryDesc *desc)
 
     txa_observe_message();
     txa_before_begin();
-    if (state != NULL)
-        state->finishing = true;
+    if (state == NULL)
+    {
+        if (previous_executor_finish)
+            previous_executor_finish(desc);
+        else
+            standard_ExecutorFinish(desc);
+        return;
+    }
+    state->finishing = true;
 
     PG_TRY();
     {
@@ -931,12 +1886,12 @@ txa_executor_finish(QueryDesc *desc)
     }
     PG_FINALLY();
     {
-        if (state != NULL && capture.dml == state)
+        if (capture.dml == state)
             state->finishing = false;
     }
     PG_END_TRY();
 
-    if (state != NULL && capture.dml == state)
+    if (capture.dml == state)
     {
         if (capture.reason == TXA_REASON_NONE)
         {
@@ -985,6 +1940,30 @@ txa_utility_allowed(Node *utility)
     return false;
 }
 
+/*
+ * Whether a utility statement empties pg_txanchor.commit_token: DISCARD ALL
+ * and RESET ALL, which reset the session, and every SET, SET LOCAL and RESET
+ * of role or session_authorization, which SET ROLE and SET SESSION
+ * AUTHORIZATION are too.  A quoted name keeps its case, and the GUC code finds
+ * the parameter regardless, so the names compare without regard to case.
+ */
+static bool
+txa_clearing_statement(Node *node)
+{
+    if (IsA(node, DiscardStmt))
+        return ((DiscardStmt *) node)->target == DISCARD_ALL;
+    if (IsA(node, VariableSetStmt))
+    {
+        VariableSetStmt *set = (VariableSetStmt *) node;
+
+        return set->kind == VAR_RESET_ALL ||
+               (set->name != NULL &&
+                (pg_strcasecmp(set->name, "role") == 0 ||
+                 pg_strcasecmp(set->name, "session_authorization") == 0));
+    }
+    return false;
+}
+
 static void
 txa_process_utility(PlannedStmt *stmt, const char *query_string,
                     bool read_only_tree, ProcessUtilityContext context,
@@ -993,6 +1972,7 @@ txa_process_utility(PlannedStmt *stmt, const char *query_string,
 {
     Node *node = stmt->utilityStmt;
     bool begin = txa_begin_statement(node);
+    bool block_before = IsTransactionBlock();
 
     txa_observe_message();
     if (!begin)
@@ -1006,6 +1986,15 @@ txa_process_utility(PlannedStmt *stmt, const char *query_string,
         (IsTransactionBlock() && (!begin || capture.explicit_begin) &&
          !txa_utility_allowed(node)))
         txa_other_statement();
+
+    /*
+     * Empty the value before the statement runs, at any level, so that it
+     * stays empty even if the statement then fails or its transaction rolls
+     * back.  ResetAllOptions skips PGC_INTERNAL parameters, so RESET ALL and
+     * DISCARD ALL would leave it.
+     */
+    if (txa_commit_token_held() && txa_clearing_statement(node))
+        txa_set_commit_token("", InvalidOid, InvalidOid, ERROR);
 
     if (previous_process_utility)
         previous_process_utility(stmt, query_string, read_only_tree, context,
@@ -1025,23 +2014,27 @@ txa_process_utility(PlannedStmt *stmt, const char *query_string,
     if (begin && !capture.explicit_begin && context == PROCESS_UTILITY_TOPLEVEL &&
         IsTransactionBlock() && GetCurrentTransactionNestLevel() == 1)
     {
-        XLogRecPtr before = XactLastRecEnd;
+        bool simple = txa_simple_protocol_portal();
 
         capture.explicit_begin = true;
+
         /*
          * A simple-protocol BEGIN follows the drop of the unnamed statement;
          * it is recognised by the same test that clears the condition.  An
-         * extended-protocol BEGIN qualifies only when no unproved
-         * protocol-level Parse, seen by a hook or found after its message,
-         * has happened since the last simple-protocol statement, so the
-         * unnamed statement is proved too.
+         * extended-protocol BEGIN qualifies only when the watch has missed no
+         * Parse since the last simple-protocol statement; arm checks the
+         * unnamed statement and the named ones.  BEGIN must be the only
+         * statement of its text: a Parse holds one statement, and
+         * exec_simple_query opens an implicit block before each statement of
+         * a longer string, so a simple-protocol BEGIN outside a block is
+         * alone; inside one (a longer string, or pipelined messages before
+         * it) its text is parsed again.  arm checks the named prepared
+         * statements.
          */
         capture.protocol_proved = ActivePortal != NULL &&
-                                  (txa_simple_protocol_portal() ||
-                                   !unproved_parse_since_simple) &&
-                                  txa_dml_single_statement(query_string) &&
-                                  txa_dml_prepared_parameters() &&
-                                  XactLastRecEnd == before;
+                                  (simple || !unproved_parse_since_simple) &&
+                                  (!simple || !block_before ||
+                                   txa_dml_single_statement(query_string));
 
         /*
          * A simple-protocol BEGIN has also dropped the unnamed statement, so
@@ -1165,6 +2158,16 @@ txa_xact_callback(XactEvent event, void *arg)
     else if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT ||
              event == XACT_EVENT_PREPARE)
     {
+        /*
+         * The outcome of the transaction is decided, so nothing here may
+         * allocate or raise an error.  Checked builds hold a critical section
+         * to make either fail loudly.
+         */
+#ifdef USE_ASSERT_CHECKING
+        START_CRIT_SECTION();
+#endif
+        /* Deferred triggers report their functions while COMMIT runs. */
+        message_folded = false;
         txa_clear_result();
         if (capture.armed)
         {
@@ -1182,6 +2185,9 @@ txa_xact_callback(XactEvent event, void *arg)
         }
         memset(&capture, 0, sizeof(capture));
         lifecycle_ready = true;
+#ifdef USE_ASSERT_CHECKING
+        END_CRIT_SECTION();
+#endif
     }
 }
 
@@ -1191,9 +2197,33 @@ txa_subxact_callback(SubXactEvent event, SubTransactionId my_subid,
 {
     if (event == SUBXACT_EVENT_ABORT_SUB)
     {
+        /*
+         * The message of a failed Bind ends in an aborted subtransaction,
+         * where its portal is not classified, and a rollback hides what ran
+         * in the subtransaction.  Before arm it counts as an effect.
+         */
+        if (!capture.armed)
+            capture.prearm_effect_seen = true;
         txa_invalidate(TXA_REASON_SUBXACT_ABORT);
         capture.dml = NULL;
     }
+}
+
+/*
+ * Show hook of pg_txanchor.commit_token, used by SHOW, current_setting() and
+ * the ParameterStatus message alike.  It tests for an empty value first, so
+ * the report of the initial value under shared_preload_libraries calls no
+ * function that needs an established session.  It allocates nothing and
+ * raises no error.
+ */
+static const char *
+txa_show_commit_token(void)
+{
+    if (commit_token == NULL || commit_token[0] == '\0')
+        return "";
+    if (GetUserId() != published_user || GetSessionUserId() != published_session)
+        return "";
+    return commit_token;
 }
 
 void
@@ -1219,25 +2249,38 @@ _PG_init(void)
         return;
     }
     server_qualified = true;
-    txa_dml_init();
+
+    /*
+     * Only the extension sets the parameter, at the end of a message and in
+     * ProcessUtility, so it is internal, like in_hot_standby, and SET, ALTER
+     * SYSTEM, the configuration file and connection options cannot change it.
+     * It is reported to the client, which reads the outcome there.
+     */
+    DefineCustomStringVariable("pg_txanchor.commit_token",
+                               "Outcome of the last transaction armed with report delivery.",
+                               NULL,
+                               &commit_token,
+                               "",
+                               PGC_INTERNAL,
+                               GUC_REPORT | GUC_SUPERUSER_ONLY | GUC_NO_SHOW_ALL |
+                               GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE,
+                               NULL, NULL, txa_show_commit_token);
+    MarkGUCPrefixReserved("pg_txanchor");
+    commit_token_handle = get_config_handle("pg_txanchor.commit_token");
 
     /* A backend that loaded us mid-transaction must finish that transaction. */
     lifecycle_ready = !IsTransactionState();
-    /* Parses before a lazy load were not observed; a preload sees them all. */
+    /* The watch missed the Parses before a lazy load; a preload checks them. */
     preloaded = process_shared_preload_libraries_in_progress;
     unproved_parse_since_simple = !preloaded;
     txa_note_simple_protocol();
     /* A lazy load inside a backend watches messages from now on. */
     txa_observe_message();
 
-    previous_post_parse_analyze = post_parse_analyze_hook;
-    post_parse_analyze_hook = txa_post_parse_analyze;
     previous_needs_fmgr = needs_fmgr_hook;
     needs_fmgr_hook = txa_needs_fmgr;
     previous_fmgr = fmgr_hook;
     fmgr_hook = txa_fmgr;
-    previous_planner = planner_hook;
-    planner_hook = txa_planner;
     previous_executor_start = ExecutorStart_hook;
     ExecutorStart_hook = txa_executor_start;
     previous_executor_run = ExecutorRun_hook;
@@ -1250,6 +2293,7 @@ _PG_init(void)
     object_access_hook = txa_object_access;
     RegisterXactCallback(txa_xact_callback, NULL);
     RegisterSubXactCallback(txa_subxact_callback, NULL);
+    CacheRegisterSyscacheCallback(PROCOID, txa_known_calls_callback, (Datum) 0);
 }
 
 Datum
@@ -1258,11 +2302,34 @@ pg_txanchor_probe_version(PG_FUNCTION_ARGS)
     PG_RETURN_TEXT_P(cstring_to_text("pg_txanchor/0.4.0 pg19-exact-capture-probe"));
 }
 
+/*
+ * Whether the end of the message that ends a transaction armed now would
+ * publish its outcome: only while the message watch runs, which
+ * txa_observe_message starts in a regular backend only, and only where the
+ * parameter exists.
+ */
+static bool
+txa_report_ready(void)
+{
+    return message_watch_live && commit_token_handle != NULL;
+}
+
+/*
+ * arm(text, text) checks the request ID, then the delivery, then everything
+ * that arm(text) checks before HISTORY_UNKNOWN, then whether the outcome can
+ * be delivered, and draws the start of the sequence numbers on its first use.
+ * All of that comes before arm writes to the capture state, so a refused
+ * report arm leaves nothing behind and takes no sequence number.
+ */
 static Datum
-txa_arm(FunctionCallInfo fcinfo, bool application_dml, bool token_v2)
+txa_arm(FunctionCallInfo fcinfo, bool application_dml, bool token_v2, bool report)
 {
     char *id = txa_request_id(PG_GETARG_DATUM(0));
+    Oid extension_oid;
+    uint64 seq = 0;
 
+    if (report && strcmp(text_to_cstring(PG_GETARG_TEXT_PP(1)), "report") != 0)
+        PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:TOKEN_DELIVERY"));
     if (!server_qualified)
         PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:SERVER_VERSION_UNQUALIFIED"));
     if (!lifecycle_ready)
@@ -1276,8 +2343,10 @@ txa_arm(FunctionCallInfo fcinfo, bool application_dml, bool token_v2)
         PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:WRITER_REQUIRED"));
     if (capture.armed)
         PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:ALREADY_ARMED"));
-    if (application_dml && (!capture.protocol_proved || ActivePortal == NULL ||
-                            !txa_dml_single_statement(ActivePortal->sourceText)))
+    if (application_dml && (!capture.protocol_proved || unnamed_unproved ||
+                            ActivePortal == NULL ||
+                            !txa_dml_single_statement(ActivePortal->sourceText) ||
+                            !txa_prepared_statements_proved()))
         PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:PROTOCOL_UNPROVED"));
     /* Catalog lookups can prune a page without assigning an XID. */
     if (capture.prearm_effect_seen ||
@@ -1285,9 +2354,28 @@ txa_arm(FunctionCallInfo fcinfo, bool application_dml, bool token_v2)
         (MyXactFlags & XACT_FLAGS_ACCESSEDTEMPNAMESPACE))
         PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS"));
 
-    capture.request.extension_oid = get_extension_oid("pg_txanchor", false);
+    extension_oid = get_extension_oid("pg_txanchor", false);
     if (application_dml && XLogRecPtrIsValid(XactLastRecEnd))
         PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS"));
+    if (report)
+    {
+        if (!txa_report_ready())
+            PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:TOKEN_DELIVERY"));
+
+        /*
+         * Drawn here, not in _PG_init: under shared_preload_libraries every
+         * backend would inherit the postmaster's start.  Below 2^52 every
+         * number is exact in a double, for a client that converts it anyway.
+         */
+        if (report_seq_started)
+            seq = report_seq + 1;
+        else if (pg_strong_random(&seq, sizeof(seq)))
+            seq >>= 12;
+        else
+            PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:TOKEN_DELIVERY"));
+    }
+
+    capture.request.extension_oid = extension_oid;
     if (token_v2)
     {
         capture.timeline = GetWALInsertionTimeLine();
@@ -1295,30 +2383,48 @@ txa_arm(FunctionCallInfo fcinfo, bool application_dml, bool token_v2)
             PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:HISTORY_UNKNOWN"));
     }
     capture.request.user_oid = GetOuterUserId();
+    capture.request.session_user_oid = GetSessionUserId();
     strlcpy(capture.request.id, id, sizeof(capture.request.id));
     capture.observed_end = XactLastRecEnd;
     capture.application_dml = application_dml;
     capture.token_v2 = token_v2;
+    if (!report)
+    {
+        capture.armed = true;
+        PG_RETURN_TEXT_P(cstring_to_text("ARMED"));
+    }
+
+    /* The number is used once, even if the reply below fails. */
+    capture.request.report = true;
+    capture.request.seq = seq;
+    report_seq = seq;
+    report_seq_started = true;
     capture.armed = true;
-    PG_RETURN_TEXT_P(cstring_to_text("ARMED"));
+    PG_RETURN_TEXT_P(cstring_to_text(psprintf("ARMED:" UINT64_FORMAT, seq)));
 }
 
 Datum
 pg_txanchor_arm(PG_FUNCTION_ARGS)
 {
-    return txa_arm(fcinfo, false, false);
+    return txa_arm(fcinfo, false, false, false);
 }
 
 Datum
 pg_txanchor_arm_dml(PG_FUNCTION_ARGS)
 {
-    return txa_arm(fcinfo, true, false);
+    return txa_arm(fcinfo, true, false, false);
 }
 
 Datum
 pg_txanchor_arm_v2(PG_FUNCTION_ARGS)
 {
-    return txa_arm(fcinfo, true, true);
+    return txa_arm(fcinfo, true, true, false);
+}
+
+Datum
+pg_txanchor_arm_report(PG_FUNCTION_ARGS)
+{
+    return txa_arm(fcinfo, true, true, true);
 }
 
 Datum
@@ -1416,7 +2522,8 @@ pg_txanchor_take_commit_token(PG_FUNCTION_ARGS)
 {
     char *id = txa_request_id(PG_GETARG_DATUM(0));
     TxaResult taken = result;
-    char *token;
+    char outcome[TXA_TOKEN_V2_MAX + 1];
+    int length;
 
     txa_clear_result();
     if (!taken.pending)
@@ -1426,30 +2533,8 @@ pg_txanchor_take_commit_token(PG_FUNCTION_ARGS)
     if (strcmp(taken.request.id, id) != 0 || taken.request.user_oid != GetOuterUserId() ||
         taken.request.extension_oid != get_extension_oid("pg_txanchor", true))
         PG_RETURN_TEXT_P(cstring_to_text("UNAVAILABLE:REQUEST_MISMATCH"));
-    if (taken.reason != TXA_REASON_NONE)
-        token = psprintf("UNAVAILABLE:%s", txa_reason_name(taken.reason));
-    else if (taken.token_v2)
-    {
-        char encoded[TXA_TOKEN_V2_MAX + 1];
-        int size;
-
-        size = snprintf(encoded, sizeof(encoded),
-                        "TXA1:v2:exact:" UINT64_FORMAT ":%u:%u:" UINT64_FORMAT
-                        ":%X/%X:%X/%X:" INT64_FORMAT ":%s:%s",
-                        taken.system_identifier, taken.database_oid, taken.timeline,
-                        U64FromFullTransactionId(taken.full_xid),
-                        LSN_FORMAT_ARGS(taken.commit_start), LSN_FORMAT_ARGS(taken.commit_end),
-                        taken.commit_time, taken.ancestry, taken.request.id);
-        if (size < 0 || size >= sizeof(encoded))
-            PG_RETURN_TEXT_P(cstring_to_text("UNAVAILABLE:COMMIT_LINKAGE_UNPROVED"));
-        PG_RETURN_TEXT_P(cstring_to_text_with_len(encoded, size));
-    }
-    else
-        token = psprintf("TXA1:v1:exact:" UINT64_FORMAT ":%u:%u:" UINT64_FORMAT
-                         ":%X/%X:%s",
-                         taken.system_identifier, taken.database_oid, taken.timeline,
-                         U64FromFullTransactionId(taken.full_xid),
-                         LSN_FORMAT_ARGS(taken.commit_end), taken.request.id);
-
-    PG_RETURN_TEXT_P(cstring_to_text(token));
+    length = txa_format_outcome(&taken, outcome, sizeof(outcome));
+    if (length < 0)
+        PG_RETURN_TEXT_P(cstring_to_text("UNAVAILABLE:COMMIT_LINKAGE_UNPROVED"));
+    PG_RETURN_TEXT_P(cstring_to_text_with_len(outcome, length));
 }

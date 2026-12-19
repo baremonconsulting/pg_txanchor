@@ -1,0 +1,546 @@
+-- TXA-52: changes of the extension's members while connections call the API.
+-- The extension recognises an API call only when the called function is a
+-- member of pg_txanchor in schema txanchor.  ALTER EXTENSION ADD and DROP
+-- FUNCTION change only pg_depend.  These cases record how the connection
+-- that calls the API sees such changes, made by itself (M-4, M-4b) or by
+-- another connection (the members cases of libpq_protocol_client.py), and
+-- that a run of captures in one connection stays exact (M-7).  A later change
+-- may make these checks cheaper, but it must not change any of the results.
+--
+-- The suite runs in two databases of its own, one with version 0.6.0 and one
+-- with version 0.2.0, which keeps receipts.  Every case of the client puts the
+-- API functions back into schema txanchor and into the extension when it
+-- ends, also when it fails, and the suite checks the members of both
+-- databases before it drops anything.
+SET client_min_messages = warning;
+DROP DATABASE IF EXISTS regression_txa_members WITH (FORCE);
+DROP DATABASE IF EXISTS regression_txa_members_receipt WITH (FORCE);
+RESET client_min_messages;
+CREATE DATABASE regression_txa_members;
+CREATE DATABASE regression_txa_members_receipt;
+\set mb_home :DBNAME
+\getenv abs_srcdir PG_ABS_SRCDIR
+\set mb_client 'python3 ' :abs_srcdir '/libpq_protocol_client.py regression_txa_members '
+\set mb_receipt 'python3 ' :abs_srcdir '/libpq_protocol_client.py regression_txa_members_receipt '
+-- After a change of the members, VACUUM of the touched catalogues sets every
+-- hint bit and removes the dead tuples, so that no catalogue lookup of a
+-- later arm() can write WAL before the arm.  VACUUM also sends invalidation
+-- messages, which every connection reads at the start of its next
+-- transaction.
+\set mb_vacuum 'VACUUM pg_catalog.pg_depend, pg_catalog.pg_proc, pg_catalog.pg_namespace, pg_catalog.pg_extension, pg_catalog.pg_class, pg_catalog.pg_type, pg_catalog.pg_attribute'
+\c regression_txa_members_receipt
+CREATE EXTENSION pg_txanchor VERSION '0.2.0';
+:mb_vacuum;
+\c regression_txa_members
+CREATE EXTENSION pg_txanchor;
+:mb_vacuum;
+-- One whole capture warms this new backend's caches, so that no cold
+-- catalogue lookup writes WAL in a transaction that a case checks.
+\o /dev/null
+BEGIN;
+SELECT txanchor.arm('mb-warm');
+SELECT txanchor.capture_write('mb-warm', 'op', 'payload');
+COMMIT;
+SELECT txanchor.take_commit_token('mb-warm');
+\o
+-- An armed transaction that rolls back leaves its outcome for take.  Any
+-- other statement discards it and counts as an effect before arm in its own
+-- transaction, which for BEGIN is the next block.  So every armed block below
+-- that rolls back is followed by take.
+-- M-4 a) The connection's own DROP of arm(text) and a call in the same
+--    transaction, just after a call of arm(text) in a transaction of its own:
+--    the call sees the DROP and refuses as a call of a function outside the
+--    extension, not as an arm after an effect.
+BEGIN;
+SELECT txanchor.arm('m4a-warm') AS m4a_warm;
+ m4a_warm 
+----------
+ ARMED
+(1 row)
+
+ROLLBACK;
+SELECT txanchor.take_commit_token('m4a-warm') AS m4a_warm_take;
+    m4a_warm_take    
+---------------------
+ UNAVAILABLE:ABORTED
+(1 row)
+
+BEGIN;
+ALTER EXTENSION pg_txanchor DROP FUNCTION txanchor.arm(text);
+SELECT txanchor.arm('m4a') AS m4a_dropped;
+             m4a_dropped              
+--------------------------------------
+ UNSUPPORTED:CONTROLLED_CALL_REQUIRED
+(1 row)
+
+ROLLBACK;
+-- M-4 b) The same, then a call in the next transaction, where the
+--    rolled-back DROP is gone.  The VACUUM after the first call comes before
+--    the case, so that the case starts from new invalidation messages.
+BEGIN;
+SELECT txanchor.arm('m4b-warm') AS m4b_warm;
+ m4b_warm 
+----------
+ ARMED
+(1 row)
+
+ROLLBACK;
+SELECT txanchor.take_commit_token('m4b-warm') AS m4b_warm_take;
+    m4b_warm_take    
+---------------------
+ UNAVAILABLE:ABORTED
+(1 row)
+
+:mb_vacuum;
+BEGIN;
+ALTER EXTENSION pg_txanchor DROP FUNCTION txanchor.arm(text);
+SELECT txanchor.arm('m4b') AS m4b_dropped;
+             m4b_dropped              
+--------------------------------------
+ UNSUPPORTED:CONTROLLED_CALL_REQUIRED
+(1 row)
+
+ROLLBACK;
+BEGIN;
+SELECT txanchor.arm('m4b-next') AS m4b_next;
+ m4b_next 
+----------
+ ARMED
+(1 row)
+
+ROLLBACK;
+SELECT txanchor.take_commit_token('m4b-next') AS m4b_next_take;
+    m4b_next_take    
+---------------------
+ UNAVAILABLE:ABORTED
+(1 row)
+
+-- M-4 c) The connection's own committed DROP, a call in the next
+--    transaction, ADD, and a whole capture.
+BEGIN;
+SELECT txanchor.arm('m4c-warm') AS m4c_warm;
+ m4c_warm 
+----------
+ ARMED
+(1 row)
+
+ROLLBACK;
+SELECT txanchor.take_commit_token('m4c-warm') AS m4c_warm_take;
+    m4c_warm_take    
+---------------------
+ UNAVAILABLE:ABORTED
+(1 row)
+
+ALTER EXTENSION pg_txanchor DROP FUNCTION txanchor.arm(text);
+BEGIN;
+SELECT txanchor.arm('m4c') AS m4c_dropped;
+             m4c_dropped              
+--------------------------------------
+ UNSUPPORTED:CONTROLLED_CALL_REQUIRED
+(1 row)
+
+ROLLBACK;
+ALTER EXTENSION pg_txanchor ADD FUNCTION txanchor.arm(text);
+:mb_vacuum;
+BEGIN;
+SELECT txanchor.arm('m4c-added') AS m4c_added;
+ m4c_added 
+-----------
+ ARMED
+(1 row)
+
+SELECT txanchor.capture_write('m4c-added', 'op', 'payload') AS m4c_write;
+ m4c_write 
+-----------
+ CAPTURED
+(1 row)
+
+COMMIT;
+SELECT txanchor.take_commit_token('m4c-added') AS mb_token \gset
+SELECT split_part(:'mb_token', ':', 1) || ':' || split_part(:'mb_token', ':', 2) || ':' ||
+       split_part(:'mb_token', ':', 3) AS m4c_token;
+   m4c_token   
+---------------
+ TXA1:v2:exact
+(1 row)
+
+-- M-4 b, twin) arm(text) is not a member.  The connection's own ADD and a
+--    call in the same transaction, then a call in the next transaction, where
+--    the rolled-back ADD is gone.
+ALTER EXTENSION pg_txanchor DROP FUNCTION txanchor.arm(text);
+:mb_vacuum;
+BEGIN;
+SELECT txanchor.arm('m4t-warm') AS m4t_warm;
+               m4t_warm               
+--------------------------------------
+ UNSUPPORTED:CONTROLLED_CALL_REQUIRED
+(1 row)
+
+ROLLBACK;
+:mb_vacuum;
+BEGIN;
+ALTER EXTENSION pg_txanchor ADD FUNCTION txanchor.arm(text);
+SELECT txanchor.arm('m4t') AS m4t_added;
+              m4t_added               
+--------------------------------------
+ UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS
+(1 row)
+
+ROLLBACK;
+BEGIN;
+SELECT txanchor.arm('m4t-next') AS m4t_next;
+               m4t_next               
+--------------------------------------
+ UNSUPPORTED:CONTROLLED_CALL_REQUIRED
+(1 row)
+
+ROLLBACK;
+-- M-4b) The twin with a savepoint between the ADD and the call.
+BEGIN;
+SELECT txanchor.arm('m4s-warm') AS m4s_warm;
+               m4s_warm               
+--------------------------------------
+ UNSUPPORTED:CONTROLLED_CALL_REQUIRED
+(1 row)
+
+ROLLBACK;
+:mb_vacuum;
+BEGIN;
+ALTER EXTENSION pg_txanchor ADD FUNCTION txanchor.arm(text);
+SAVEPOINT s;
+SELECT txanchor.arm('m4s') AS m4s_added;
+                      m4s_added                      
+-----------------------------------------------------
+ UNSUPPORTED:EXPLICIT_TOP_LEVEL_TRANSACTION_REQUIRED
+(1 row)
+
+ROLLBACK;
+BEGIN;
+SELECT txanchor.arm('m4s-next') AS m4s_next;
+               m4s_next               
+--------------------------------------
+ UNSUPPORTED:CONTROLLED_CALL_REQUIRED
+(1 row)
+
+ROLLBACK;
+ALTER EXTENSION pg_txanchor ADD FUNCTION txanchor.arm(text);
+:mb_vacuum;
+-- M-4b, mirror) arm(text) is a member again.  The connection's own DROP, a
+--    savepoint and a call, then a call in the next transaction.
+BEGIN;
+SELECT txanchor.arm('m4m-warm') AS m4m_warm;
+ m4m_warm 
+----------
+ ARMED
+(1 row)
+
+ROLLBACK;
+SELECT txanchor.take_commit_token('m4m-warm') AS m4m_warm_take;
+    m4m_warm_take    
+---------------------
+ UNAVAILABLE:ABORTED
+(1 row)
+
+:mb_vacuum;
+BEGIN;
+ALTER EXTENSION pg_txanchor DROP FUNCTION txanchor.arm(text);
+SAVEPOINT s;
+SELECT txanchor.arm('m4m') AS m4m_dropped;
+                     m4m_dropped                     
+-----------------------------------------------------
+ UNSUPPORTED:EXPLICIT_TOP_LEVEL_TRANSACTION_REQUIRED
+(1 row)
+
+ROLLBACK;
+BEGIN;
+SELECT txanchor.arm('m4m-next') AS m4m_next;
+ m4m_next 
+----------
+ ARMED
+(1 row)
+
+ROLLBACK;
+SELECT txanchor.take_commit_token('m4m-next') AS m4m_next_take;
+    m4m_next_take    
+---------------------
+ UNAVAILABLE:ABORTED
+(1 row)
+
+-- M-7) Three whole captures in a row in one connection, each with an exact
+--    token.
+:mb_vacuum;
+BEGIN;
+SELECT txanchor.arm('m7-1') AS m7_1_arm;
+ m7_1_arm 
+----------
+ ARMED
+(1 row)
+
+SELECT txanchor.capture_write('m7-1', 'op', 'payload') AS m7_1_write;
+ m7_1_write 
+------------
+ CAPTURED
+(1 row)
+
+COMMIT;
+SELECT txanchor.take_commit_token('m7-1') AS mb_token \gset
+SELECT split_part(:'mb_token', ':', 1) || ':' || split_part(:'mb_token', ':', 2) || ':' ||
+       split_part(:'mb_token', ':', 3) AS m7_1_token;
+  m7_1_token   
+---------------
+ TXA1:v2:exact
+(1 row)
+
+BEGIN;
+SELECT txanchor.arm('m7-2') AS m7_2_arm;
+ m7_2_arm 
+----------
+ ARMED
+(1 row)
+
+SELECT txanchor.capture_write('m7-2', 'op', 'payload') AS m7_2_write;
+ m7_2_write 
+------------
+ CAPTURED
+(1 row)
+
+COMMIT;
+SELECT txanchor.take_commit_token('m7-2') AS mb_token \gset
+SELECT split_part(:'mb_token', ':', 1) || ':' || split_part(:'mb_token', ':', 2) || ':' ||
+       split_part(:'mb_token', ':', 3) AS m7_2_token;
+  m7_2_token   
+---------------
+ TXA1:v2:exact
+(1 row)
+
+BEGIN;
+SELECT txanchor.arm('m7-3') AS m7_3_arm;
+ m7_3_arm 
+----------
+ ARMED
+(1 row)
+
+SELECT txanchor.capture_write('m7-3', 'op', 'payload') AS m7_3_write;
+ m7_3_write 
+------------
+ CAPTURED
+(1 row)
+
+COMMIT;
+SELECT txanchor.take_commit_token('m7-3') AS mb_token \gset
+SELECT split_part(:'mb_token', ':', 1) || ':' || split_part(:'mb_token', ':', 2) || ':' ||
+       split_part(:'mb_token', ':', 3) AS m7_3_token;
+  m7_3_token   
+---------------
+ TXA1:v2:exact
+(1 row)
+
+-- Changes made by a second connection B while connection A calls the API, in
+-- version 0.6.0.
+\set mb_result `:mb_client members-between`
+SELECT :'mb_result' AS members_between;
+                                                                                                                                 members_between                                                                                                                                  
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ arm_dropped=UNSUPPORTED:CONTROLLED_CALL_REQUIRED arm_added=ARMED/CAPTURED/TXA1:v2:exact arm_report_dropped=UNSUPPORTED:CONTROLLED_CALL_REQUIRED arm_report_added=ARMED:n/CAPTURED/EXACT take_dropped=ARMED/CAPTURED/UNAVAILABLE:NO_TOKEN take_added=ARMED/CAPTURED/TXA1:v2:exact
+(1 row)
+
+\set mb_result `:mb_client members-bind-execute`
+SELECT :'mb_result' AS members_bind_execute;
+                    members_bind_execute                    
+------------------------------------------------------------
+ dropped=UNSUPPORTED:CONTROLLED_CALL_REQUIRED control=ARMED
+(1 row)
+
+\set mb_result `:mb_client members-unrelated`
+SELECT :'mb_result' AS members_unrelated;
+                           members_unrelated                            
+------------------------------------------------------------------------
+ first=ARMED/CAPTURED/TXA1:v2:exact second=ARMED/CAPTURED/TXA1:v2:exact
+(1 row)
+
+\set mb_result `:mb_client members-moved-arm`
+SELECT :'mb_result' AS members_moved_arm;
+                                                members_moved_arm                                                
+-----------------------------------------------------------------------------------------------------------------
+ set_schema=UNSUPPORTED:CONTROLLED_CALL_REQUIRED/ARMED:n rename=UNSUPPORTED:CONTROLLED_CALL_REQUIRED/ERROR 3F000
+(1 row)
+
+\set mb_result `:mb_client members-stale-name`
+SELECT :'mb_result' AS members_stale_name;
+                                         members_stale_name                                          
+-----------------------------------------------------------------------------------------------------
+ outside=UNSUPPORTED:CONTROLLED_CALL_REQUIRED stale=UNSUPPORTED:CONTROLLED_CALL_REQUIRED after=ARMED
+(1 row)
+
+\set mb_result `:mb_client members-moved-bind-execute`
+SELECT :'mb_result' AS members_moved_bind_execute;
+  members_moved_bind_execute   
+-------------------------------
+ set_schema=ARMED rename=ARMED
+(1 row)
+
+\set mb_result `:mb_client members-user-function`
+SELECT :'mb_result' AS members_user_function;
+              members_user_function               
+--------------------------------------------------
+ warm=old:w before=old:0 during=old:1 after=new:2
+(1 row)
+
+\set mb_result `:mb_client members-depend-locked`
+SELECT :'mb_result' AS members_depend_locked;
+                                 members_depend_locked                                  
+----------------------------------------------------------------------------------------
+ first=UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS second=UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS
+(1 row)
+
+\set mb_result `:mb_client members-many-functions`
+SELECT :'mb_result' AS members_many_functions;
+                                                                                                members_many_functions                                                                                                 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ round0=x1,x2,x3,x4,x5,x6,x7,x8,x9,x10/ARMED/CAPTURED/TXA1:v2:exact round1=x1,x2,x3,x4,x5,x6,x7,x8,x9,x10/ARMED/CAPTURED/TXA1:v2:exact dropped=UNSUPPORTED:CONTROLLED_CALL_REQUIRED added=ARMED/CAPTURED/TXA1:v2:exact
+(1 row)
+
+\set mb_result `:mb_client members-recreate`
+SELECT :'mb_result' AS members_recreate;
+                                                                                                                                      members_recreate                                                                                                                                       
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ before_protocol=ARMED/CAPTURED/TXA1:v2:exact before_sql=UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS/UNAVAILABLE:REQUEST_MISMATCH/UNAVAILABLE:NO_TOKEN after_protocol=ARMED/CAPTURED/TXA1:v2:exact after_sql=UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS/UNAVAILABLE:REQUEST_MISMATCH/UNAVAILABLE:NO_TOKEN
+(1 row)
+
+-- A case that fails after B removed arm(text) still puts it back.
+\set mb_result `:mb_client members-failed-case`
+SELECT :'mb_result' AS members_failed_case;
+                          members_failed_case                          
+-----------------------------------------------------------------------
+ ERROR deliberate: this case fails on purpose after removing arm(text)
+(1 row)
+
+SELECT EXISTS (SELECT FROM pg_catalog.pg_depend
+               WHERE classid = 'pg_catalog.pg_proc'::pg_catalog.regclass
+                 AND objid = 'txanchor.arm(text)'::pg_catalog.regprocedure
+                 AND deptype = 'e') AS arm_restored;
+ arm_restored 
+--------------
+ t
+(1 row)
+
+-- The same in version 0.2.0, for capture_write with a receipt.
+\set mb_result `:mb_receipt members-between-receipt`
+SELECT :'mb_result' AS members_between_receipt;
+                                                    members_between_receipt                                                     
+--------------------------------------------------------------------------------------------------------------------------------
+ write_dropped=ARMED/UNAVAILABLE:TRANSACTION_INELIGIBLE/UNAVAILABLE:UNSUPPORTED_EFFECT write_added=ARMED/CAPTURED/TXA1:v1:exact
+(1 row)
+
+\set mb_result `:mb_receipt members-in-transaction-rc`
+SELECT :'mb_result' AS members_in_transaction_rc;
+                                              members_in_transaction_rc                                               
+----------------------------------------------------------------------------------------------------------------------
+ control=ARMED/CAPTURED/TXA1:v1:exact dropped=ARMED/UNAVAILABLE:TRANSACTION_INELIGIBLE/UNAVAILABLE:UNSUPPORTED_EFFECT
+(1 row)
+
+\set mb_result `:mb_receipt members-in-transaction-rr`
+SELECT :'mb_result' AS members_in_transaction_rr;
+                                              members_in_transaction_rr                                               
+----------------------------------------------------------------------------------------------------------------------
+ control=ARMED/CAPTURED/TXA1:v1:exact dropped=ARMED/UNAVAILABLE:TRANSACTION_INELIGIBLE/UNAVAILABLE:UNSUPPORTED_EFFECT
+(1 row)
+
+\set mb_result `:mb_receipt members-moved-write`
+SELECT :'mb_result' AS members_moved_write;
+                                                                members_moved_write                                                                 
+----------------------------------------------------------------------------------------------------------------------------------------------------
+ set_schema=ARMED/UNAVAILABLE:CONTROLLED_CALL_REQUIRED/UNAVAILABLE:UNSUPPORTED_EFFECT rename=ARMED/UNAVAILABLE:CONTROLLED_CALL_REQUIRED/ERROR 3F000
+(1 row)
+
+\set mb_result `:mb_receipt members-prepared`
+SELECT :'mb_result' AS members_prepared;
+                                                    members_prepared                                                     
+-------------------------------------------------------------------------------------------------------------------------
+ prepared=ARMED/CAPTURED/TXA1:v1:exact committed=ARMED/UNAVAILABLE:TRANSACTION_INELIGIBLE/UNAVAILABLE:UNSUPPORTED_EFFECT
+(1 row)
+
+\set mb_result `:mb_receipt members-queue-reset`
+SELECT :'mb_result' AS members_queue_reset;
+                                               members_queue_reset                                                
+------------------------------------------------------------------------------------------------------------------
+ after=ARMED/UNAVAILABLE:TRANSACTION_INELIGIBLE/UNAVAILABLE:UNSUPPORTED_EFFECT final=ARMED/CAPTURED/TXA1:v1:exact
+(1 row)
+
+-- Every function of schema txanchor and whether it is a member, then
+-- anything a case left behind elsewhere.  Only then the extensions go.
+SELECT p.oid::pg_catalog.regprocedure AS function,
+       EXISTS (SELECT FROM pg_catalog.pg_depend d
+               WHERE d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass
+                 AND d.objid = p.oid AND d.deptype = 'e') AS member
+FROM pg_catalog.pg_proc p
+WHERE p.pronamespace = 'txanchor'::pg_catalog.regnamespace
+ORDER BY p.oid::pg_catalog.regprocedure::text;
+                function                | member 
+----------------------------------------+--------
+ txanchor.arm(text)                     | t
+ txanchor.arm(text,text)                | t
+ txanchor.capabilities()                | t
+ txanchor.capture_write(text,text,text) | t
+ txanchor.history()                     | t
+ txanchor.probe_version()               | t
+ txanchor.take_commit_token(text)       | t
+ txanchor.validate(text)                | t
+(8 rows)
+
+SELECT count(*) AS left_behind FROM pg_catalog.pg_proc
+WHERE (proname IN ('arm', 'capture_write', 'take_commit_token') AND
+       pronamespace <> 'txanchor'::pg_catalog.regnamespace) OR
+      proname IN ('m8e_fn') OR proname LIKE 'm12\_f%';
+ left_behind 
+-------------
+           0
+(1 row)
+
+SELECT pg_catalog.to_regnamespace('txanchor_moved') IS NULL AS schema_back;
+ schema_back 
+-------------
+ t
+(1 row)
+
+DROP EXTENSION pg_txanchor CASCADE;
+\c regression_txa_members_receipt
+SELECT p.oid::pg_catalog.regprocedure AS function,
+       EXISTS (SELECT FROM pg_catalog.pg_depend d
+               WHERE d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass
+                 AND d.objid = p.oid AND d.deptype = 'e') AS member
+FROM pg_catalog.pg_proc p
+WHERE p.pronamespace = 'txanchor'::pg_catalog.regnamespace
+ORDER BY p.oid::pg_catalog.regprocedure::text;
+                function                | member 
+----------------------------------------+--------
+ txanchor.arm(text)                     | t
+ txanchor.capture_write(text,text,text) | t
+ txanchor.probe_version()               | t
+ txanchor.take_commit_token(text)       | t
+(4 rows)
+
+SELECT count(*) AS left_behind FROM pg_catalog.pg_proc
+WHERE proname IN ('arm', 'capture_write', 'take_commit_token') AND
+      pronamespace <> 'txanchor'::pg_catalog.regnamespace;
+ left_behind 
+-------------
+           0
+(1 row)
+
+SELECT pg_catalog.to_regnamespace('txanchor_moved') IS NULL AS schema_back;
+ schema_back 
+-------------
+ t
+(1 row)
+
+SELECT count(*) AS prepared_left FROM pg_catalog.pg_prepared_xacts;
+ prepared_left 
+---------------
+             0
+(1 row)
+
+DROP EXTENSION pg_txanchor CASCADE;
+\c :mb_home
+DROP DATABASE regression_txa_members WITH (FORCE);
+DROP DATABASE regression_txa_members_receipt WITH (FORCE);

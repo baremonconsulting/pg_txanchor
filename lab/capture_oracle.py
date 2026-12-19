@@ -10,6 +10,7 @@ from pathlib import Path
 
 import psycopg2
 
+import token_report
 from lineage import (
     HistoryError, TokenError, ancestry_digest, history_bytes, parse_exact_token, parse_history,
     parse_lsn as lsn, wal_commit_time_us,
@@ -89,6 +90,12 @@ class Attempt:
     note: str | None = None
 
 
+@dataclass
+class ReportAttempt(Attempt):
+    """An attempt armed with report delivery, with the reported value."""
+    reported: str | None = None
+
+
 class Evidence:
     def __init__(self, path):
         self.path = Path(path)
@@ -128,7 +135,7 @@ class Lab:
              extension, prepared) = settings
             require(Path(actual_dir).resolve() == self.data_dir and actual_port == self.port,
                     f"wrong lab server: {settings}")
-            require(not recovery and version_number == 190000 and extension in {"0.4.0", "0.5.0"} and
+            require(not recovery and version_number == 190000 and extension in {"0.4.0", "0.5.0", "0.6.0"} and
                     actual_fsync == ("on" if fsync else "off") and wal_level == "replica",
                     f"unexpected lab settings: {settings}")
             query(control, "CREATE EXTENSION IF NOT EXISTS pg_walinspect WITH SCHEMA public")
@@ -180,6 +187,41 @@ class Lab:
                               request or attempt.request)
         attempt.second = value(conn, "SELECT txanchor.take_commit_token(%s)", attempt.request)
         self.evidence.save("attempts", asdict(attempt))
+
+    def negotiate(self, conn):
+        """Rule 1 of report delivery, before the first use on a connection."""
+        capabilities, allowed = query(conn, token_report.NEGOTIATE_SQL)[0]
+        require(token_report.report_supported(capabilities, allowed),
+                f"report delivery not offered: {capabilities!r} {allowed!r}")
+
+    def positive_report(self, conn, observer, case, suffix, savepoints=0, payload="logged-dml"):
+        """One eligible transaction armed with report delivery.  The outcome
+        arrives as the reported parameter with COMMIT's ReadyForQuery; the
+        client accepts it only for its own sequence number and request ID,
+        compared as strings.  take afterwards finds nothing."""
+        a = ReportAttempt(**asdict(self.attempt(conn, case, suffix)))
+        query(conn, "BEGIN")
+        a.arm = value(conn, token_report.ARM_SQL, a.request)
+        sequence = token_report.armed_sequence(a.arm)
+        if sequence is None:
+            self.check_step(a, a.arm, "ARMED:<seq>")
+        for i in range(savepoints):
+            query(conn, f"SAVEPOINT txa_{i}")
+        self.write(conn, a, payload)
+        a.top = xid(conn)
+        for i in reversed(range(savepoints)):
+            query(conn, f"RELEASE SAVEPOINT txa_{i}")
+        query(conn, "COMMIT")
+        # The independent session samples local flush after COMMIT's
+        # ReadyForQuery, which carried the value.
+        a.flush = value(observer, FLUSH_SQL)
+        a.reported = conn.get_parameter_status(token_report.PARAMETER)
+        a.token = token_report.reported_outcome(a.reported, sequence, a.request)
+        a.second = value(conn, "SELECT txanchor.take_commit_token(%s)", a.request)
+        self.evidence.save("attempts", asdict(a))
+        if a.token is None:
+            self.check_step(a, a.reported, f"R1:{sequence}:{a.request}:<outcome>")
+        return a
 
     def positive(self, conn, observer, case, suffix, savepoints=0, payload="logged-dml"):
         a = self.attempt(conn, case, suffix)

@@ -129,6 +129,23 @@ check_capture txa36_v020 0.2.0
 check_capture txa36_v030 0.3.0
 check_capture txa36_v050 0.5.0
 
+# TXA-44 T28: extension version 0.6.0 adds arm(text, text), which refuses for the same
+# reason, and the library defines the reported parameter pg_txanchor.commit_token only on
+# the qualified release.
+query postgres "CREATE DATABASE txa36_v060" > /dev/null
+query txa36_v060 "CREATE EXTENSION pg_txanchor VERSION '0.6.0'" > /dev/null
+report=$(session txa36_v060 <<'SQL'
+BEGIN;
+SELECT txanchor.arm('txa44-report', 'report');
+ROLLBACK;
+SELECT pg_catalog.current_setting('pg_txanchor.commit_token', true) IS NULL;
+SQL
+) || fail "the report session of extension version 0.6.0 failed"
+[[ $report == "$(printf '%s\n' "$REFUSED" t)" ]] ||
+  fail "report delivery of extension version 0.6.0 returned: ${report//$'\n'/ }"
+printf 'report delivery (extension 0.6.0): %s, pg_txanchor.commit_token absent\n' "$REFUSED" \
+  >> "$UNQUALIFIED_ROOT/result.txt"
+
 # The read functions do not use the internals that the version check protects.
 # The read functions refuse as well, because their replay and history reads rest on recovery
 # behaviour that was verified only on the qualified release. validate() still reports the

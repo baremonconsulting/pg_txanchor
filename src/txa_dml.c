@@ -17,13 +17,14 @@
 #include "commands/trigger.h"
 #include "executor/executor.h"
 #include "funcapi.h"
+#include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/readfuncs.h"
-#include "parser/parse_param.h"
 #include "parser/parser.h"
 #include "parser/parsetree.h"
 #include "tcop/tcopprot.h"
 #include "utils/array.h"
+#include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
@@ -34,44 +35,70 @@
 
 #include "txa_dml.h"
 
-static ParseParamRefHook core_fixed_paramref;
-static ParseParamRefHook core_variable_paramref;
-static CoerceParamHook core_variable_coerce;
+/*
+ * What txa_text_facts() reads from the parse of a statement text: whether it
+ * is one statement and, of that statement, its node tag and, for INSERT,
+ * UPDATE and DELETE, whether it has the shape that txa_source_target()
+ * accepts and the name of its target, by value.  A name that the statement
+ * leaves out is empty, which no identifier can be.
+ */
+typedef struct TxaTextFacts
+{
+    bool single;
+    NodeTag tag;
+    bool shape;
+    NameData catalog;
+    NameData schema;
+    NameData relation;
+    char persistence;
+} TxaTextFacts;
+
+/*
+ * The facts of the last statement texts that txa_text_facts() parsed,
+ * replaced in turn, by the exact bytes of the text.  What raw_parser() makes
+ * of a text depends only on its bytes and on what is fixed for a backend, the
+ * database encoding and LC_CTYPE, except for a backslash before a quote,
+ * which backslash_quote and the client encoding decide on: such a text is
+ * never remembered.  text_fact_context holds one parse at a time.
+ */
+#define TXA_TEXT_FACTS 8
+#define TXA_TEXT_FACTS_MAX 1024
+
+typedef struct TxaTextEntry
+{
+    size_t length;              /* 0 while the entry is free */
+    char text[TXA_TEXT_FACTS_MAX];
+    TxaTextFacts facts;
+} TxaTextEntry;
+
+static TxaTextEntry text_facts[TXA_TEXT_FACTS];
+static int text_fact_next;
+static MemoryContext text_fact_context;
 
 /*
  * Whether the server reports the server_version_num of the release this build is for.
- * Capture relies on internals of that release: VarParamState and the node shapes that the
- * D5 checks read, the memory contexts of a message and of a saved plan, where a
- * transaction takes its start time and when a function call reaches object_access_hook.
- * The read functions rely on the order in which recovery publishes replay positions. Each
- * of them is reviewed again for a new minor release. On another release _PG_init()
- * installs no hook and arm(), validate() and history() refuse.
+ * Capture relies on internals of that release: the node shapes that the D5 checks read;
+ * the grammar's shape of an API call, and backslash_quote as the only lexer setting, which
+ * can only make the lexer raise an error at a backslash before a quote; which utility
+ * statements parse analysis transforms (stmt_requires_parse_analysis); the memory contexts
+ * of a message, of a saved plan (CachedPlanSource, "unnamed prepared statement") and of
+ * the portals (TopPortalContext, PortalHoldContext), with new children linked first; the
+ * reset of MessageContext at the top of the main loop; where ActivePortal is set, and that
+ * a portal's statements, a cursor's included, were parsed as whole statements in the
+ * default mode from its text; which statements a failed block binds; that inlining a SQL
+ * function records it in the plan and skips a function that needs the fmgr hook, that a
+ * plan records a function from FirstUnpinnedObjectId on as the PROCOID hash of its OID,
+ * and that a support function's simplification records nothing; where a transaction takes
+ * its start time; and when a function call reaches object_access_hook. The read functions
+ * rely on the order in which recovery publishes replay positions. Each of them is reviewed
+ * again for a new minor release. On another release _PG_init() installs no hook and arm(),
+ * validate() and history() refuse.
  */
 bool
 txa_dml_server_qualified(const char **server_version)
 {
     *server_version = GetConfigOption("server_version_num", true, false);
     return *server_version != NULL && strcmp(*server_version, CppAsString2(PG_VERSION_NUM)) == 0;
-}
-
-/* Call only after txa_dml_server_qualified() returned true. */
-void
-txa_dml_init(void)
-{
-    ParseState *pstate;
-    Oid *types = NULL;
-    int count = 0;
-
-    /* The setup functions expose the identities of the core static callbacks. */
-    pstate = make_parsestate(NULL);
-    setup_parse_fixed_parameters(pstate, NULL, 0);
-    core_fixed_paramref = pstate->p_paramref_hook;
-    pfree(pstate->p_ref_hook_state);
-    setup_parse_variable_parameters(pstate, &types, &count);
-    core_variable_paramref = pstate->p_paramref_hook;
-    core_variable_coerce = pstate->p_coerce_param_hook;
-    pfree(pstate->p_ref_hook_state);
-    free_parsestate(pstate);
 }
 
 bool
@@ -129,40 +156,6 @@ txa_declared_types(const Oid *types, int count)
     return true;
 }
 
-/*
- * The PG19.0 wire Parse path installs VarParamState in parse_param.c.
- * Read it only on the client's original source during core variable-param
- * analysis. The fixed-param path reuses already checked declarations.
- */
-bool
-txa_dml_parse_parameters(ParseState *pstate)
-{
-    struct
-    {
-        Oid **types;
-        int *count;
-    } declared;
-
-    if (pstate->parentParseState != NULL || pstate->p_pre_columnref_hook != NULL ||
-        pstate->p_post_columnref_hook != NULL)
-        return false;
-    if (pstate->p_paramref_hook == NULL && pstate->p_coerce_param_hook == NULL)
-        return pstate->p_ref_hook_state == NULL;
-    if (pstate->p_paramref_hook == core_fixed_paramref &&
-        pstate->p_coerce_param_hook == NULL)
-        return pstate->p_ref_hook_state != NULL;
-    if (pstate->p_paramref_hook != core_variable_paramref ||
-        pstate->p_coerce_param_hook != core_variable_coerce ||
-        pstate->p_sourcetext == NULL || pstate->p_sourcetext != debug_query_string ||
-        pstate->p_ref_hook_state == NULL)
-        return false;
-
-    memcpy(&declared, pstate->p_ref_hook_state, sizeof(declared));
-    if (declared.types == NULL || declared.count == NULL)
-        return false;
-    return txa_declared_types(*declared.types, *declared.count);
-}
-
 static bool
 txa_prepared_parameter_array(const ArrayType *types)
 {
@@ -188,11 +181,10 @@ txa_prepared_parameter_array(const ArrayType *types)
 }
 
 /*
- * A simple BEGIN drops PostgreSQL's unnamed statement; an extended BEGIN
- * relies on pg_txanchor.c's unproved_parse_since_simple for it.  A client can
- * still bind a named statement without executing it, so check existing
- * declarations, including unused parameters, before any application effects
- * can qualify.
+ * pg_txanchor.c tracks the unnamed statement (unnamed_unproved).  A client can
+ * bind a named statement without executing it, so arm checks the declared
+ * parameter types of every named statement, including unused parameters,
+ * before any application effects can qualify.
  */
 bool
 txa_dml_prepared_parameters(void)
@@ -248,8 +240,9 @@ cleanup:
 }
 
 /*
- * Check identities before planner evaluation and again on the executed plan.
- * Volatility markings alone cannot certify effects or type support.
+ * Check the identity of a function in an executed plan, or of one that the
+ * planner calls to fold an expression.  Volatility markings alone cannot
+ * certify effects or type support.
  */
 static bool
 txa_function(Oid function)
@@ -315,6 +308,79 @@ txa_function(Oid function)
 #undef TXA_COMPARISONS
 #undef TXA_INT_ARITHMETIC
     return false;
+}
+
+/*
+ * The input and output functions of the proved types.  The planner folds an
+ * I/O coercion between them, which the D5 expression check admits, by calling
+ * both.
+ */
+static bool
+txa_io_function(Oid function)
+{
+    switch (function)
+    {
+        case F_BOOLIN:
+        case F_BOOLOUT:
+        case F_INT2IN:
+        case F_INT2OUT:
+        case F_INT4IN:
+        case F_INT4OUT:
+        case F_INT8IN:
+        case F_INT8OUT:
+        case F_FLOAT4IN:
+        case F_FLOAT4OUT:
+        case F_FLOAT8IN:
+        case F_FLOAT8OUT:
+        case F_NUMERIC_IN:
+        case F_NUMERIC_OUT:
+        case F_TEXTIN:
+        case F_TEXTOUT:
+        case F_VARCHARIN:
+        case F_VARCHAROUT:
+        case F_BPCHARIN:
+        case F_BPCHAROUT:
+        case F_BYTEAIN:
+        case F_BYTEAOUT:
+        case F_UUID_IN:
+        case F_UUID_OUT:
+        case F_JSON_IN:
+        case F_JSON_OUT:
+        case F_JSONB_IN:
+        case F_JSONB_OUT:
+        case F_DATE_IN:
+        case F_DATE_OUT:
+        case F_TIME_IN:
+        case F_TIME_OUT:
+        case F_TIMESTAMP_IN:
+        case F_TIMESTAMP_OUT:
+        case F_TIMESTAMPTZ_IN:
+        case F_TIMESTAMPTZ_OUT:
+        case F_INTERVAL_IN:
+        case F_INTERVAL_OUT:
+        case F_NAMEIN:
+        case F_NAMEOUT:
+        case F_OIDIN:
+        case F_OIDOUT:
+        case F_TIDIN:
+        case F_TIDOUT:
+        case F_XIDIN:
+        case F_XIDOUT:
+        case F_XID8IN:
+        case F_XID8OUT:
+            return true;
+    }
+    return false;
+}
+
+/*
+ * Whether the D5 expression check admits a call of this function, or the
+ * planner calls it to fold an expression that the check admits.
+ */
+bool
+txa_dml_function_allowed(Oid function)
+{
+    return txa_function(function) || txa_io_function(function);
 }
 
 static bool
@@ -389,72 +455,173 @@ txa_expression(Node *node)
     return !txa_unproved_expression(node, NULL);
 }
 
-static RawStmt *
-txa_raw_statement(const char *source)
+static void
+txa_read_facts(List *raw, TxaTextFacts *facts)
 {
+    Node *stmt;
+    RangeVar *target = NULL;
+
+    memset(facts, 0, sizeof(*facts));
+    facts->single = list_length(raw) == 1;
+    if (!facts->single)
+        return;
+    stmt = linitial_node(RawStmt, raw)->stmt;
+    facts->tag = nodeTag(stmt);
+    switch (facts->tag)
+    {
+        case T_InsertStmt:
+            {
+                InsertStmt *insert = (InsertStmt *) stmt;
+
+                facts->shape = !(insert->withClause || insert->onConflictClause ||
+                                 (insert->selectStmt != NULL &&
+                                  (!IsA(insert->selectStmt, SelectStmt) ||
+                                   ((SelectStmt *) insert->selectStmt)->valuesLists == NIL)));
+                target = insert->relation;
+                break;
+            }
+        case T_UpdateStmt:
+            {
+                UpdateStmt *update = (UpdateStmt *) stmt;
+
+                facts->shape = !(update->withClause || update->fromClause != NIL);
+                target = update->relation;
+                break;
+            }
+        case T_DeleteStmt:
+            {
+                DeleteStmt *delete = (DeleteStmt *) stmt;
+
+                facts->shape = !(delete->withClause || delete->usingClause != NIL);
+                target = delete->relation;
+                break;
+            }
+        default:
+            break;
+    }
+    if (target != NULL)
+    {
+        if (target->catalogname != NULL)
+            namestrcpy(&facts->catalog, target->catalogname);
+        if (target->schemaname != NULL)
+            namestrcpy(&facts->schema, target->schemaname);
+        namestrcpy(&facts->relation, target->relname);
+        facts->persistence = target->relpersistence;
+    }
+}
+
+/*
+ * Read the facts of a statement text from its parse, or from the facts
+ * remembered for the same text.  False for no text.
+ */
+static bool
+txa_text_facts(const char *source, TxaTextFacts *facts)
+{
+    size_t length;
+    bool remember;
     List *raw;
+    MemoryContext old_context;
+    TxaTextEntry *entry;
 
     if (source == NULL)
-        return NULL;
+        return false;
+
+    /* The bound first, so that no longer text is read any further. */
+    length = strnlen(source, TXA_TEXT_FACTS_MAX);
+    remember = length > 0 && length < TXA_TEXT_FACTS_MAX;
+    for (size_t i = 1; remember && i < length; i++)
+    {
+        if (source[i] == '\'' && source[i - 1] == '\\')
+            remember = false;
+    }
+    if (remember)
+    {
+        for (int i = 0; i < TXA_TEXT_FACTS; i++)
+        {
+            if (text_facts[i].length == length &&
+                memcmp(text_facts[i].text, source, length) == 0)
+            {
+                *facts = text_facts[i].facts;
+                return true;
+            }
+        }
+    }
+
+    if (text_fact_context == NULL)
+        text_fact_context = AllocSetContextCreate(TopMemoryContext,
+                                                  "TXAnchor statement text",
+                                                  ALLOCSET_DEFAULT_SIZES);
+    /* An error in a previous parse may have left its allocations. */
+    MemoryContextReset(text_fact_context);
+    old_context = MemoryContextSwitchTo(text_fact_context);
     raw = raw_parser(source, RAW_PARSE_DEFAULT);
-    return list_length(raw) == 1 ? linitial_node(RawStmt, raw) : NULL;
+    txa_read_facts(raw, facts);
+    MemoryContextSwitchTo(old_context);
+    MemoryContextReset(text_fact_context);
+
+    if (remember)
+    {
+        entry = &text_facts[text_fact_next];
+        text_fact_next = (text_fact_next + 1) % TXA_TEXT_FACTS;
+        entry->length = 0;
+        memcpy(entry->text, source, length);
+        entry->facts = *facts;
+        entry->length = length;
+    }
+    return true;
 }
 
 bool
 txa_dml_single_statement(const char *source)
 {
-    return txa_raw_statement(source) != NULL;
+    TxaTextFacts facts;
+
+    return txa_text_facts(source, &facts) && facts.single;
 }
 
-/* Recover the named target even when execution uses a previously cached plan. */
+static char *
+txa_fact_name(NameData *name)
+{
+    return NameStr(*name)[0] != '\0' ? NameStr(*name) : NULL;
+}
+
+/*
+ * Recover the named target even when execution uses a previously cached plan.
+ * The name is looked up again on every call, so that the search path and the
+ * relations of the moment decide as they did when the text was parsed.
+ */
 static bool
 txa_source_target(const char *source, CmdType command, Oid relid)
 {
-    RawStmt *raw = txa_raw_statement(source);
-    RangeVar *target = NULL;
+    TxaTextFacts facts;
+    RangeVar *target;
 
-    if (raw == NULL)
+    if (!txa_text_facts(source, &facts) || !facts.single)
         return false;
     switch (command)
     {
         case CMD_INSERT:
-            if (IsA(raw->stmt, InsertStmt))
-            {
-                InsertStmt *insert = (InsertStmt *) raw->stmt;
-
-                if (insert->withClause || insert->onConflictClause ||
-                    (insert->selectStmt != NULL &&
-                     (!IsA(insert->selectStmt, SelectStmt) ||
-                      ((SelectStmt *) insert->selectStmt)->valuesLists == NIL)))
-                    return false;
-                target = insert->relation;
-            }
+            if (facts.tag != T_InsertStmt)
+                return false;
             break;
         case CMD_UPDATE:
-            if (IsA(raw->stmt, UpdateStmt))
-            {
-                UpdateStmt *update = (UpdateStmt *) raw->stmt;
-
-                if (update->withClause || update->fromClause != NIL)
-                    return false;
-                target = update->relation;
-            }
+            if (facts.tag != T_UpdateStmt)
+                return false;
             break;
         case CMD_DELETE:
-            if (IsA(raw->stmt, DeleteStmt))
-            {
-                DeleteStmt *delete = (DeleteStmt *) raw->stmt;
-
-                if (delete->withClause || delete->usingClause != NIL)
-                    return false;
-                target = delete->relation;
-            }
+            if (facts.tag != T_DeleteStmt)
+                return false;
             break;
         default:
-            break;
+            return false;
     }
+    if (!facts.shape || txa_fact_name(&facts.relation) == NULL)
+        return false;
+    target = makeRangeVar(txa_fact_name(&facts.schema), txa_fact_name(&facts.relation), -1);
+    target->catalogname = txa_fact_name(&facts.catalog);
+    target->relpersistence = facts.persistence;
     /* The analysed query or plan has already locked this relation. */
-    return target != NULL && RangeVarGetRelid(target, NoLock, true) == relid;
+    return RangeVarGetRelid(target, NoLock, true) == relid;
 }
 
 static bool
@@ -725,29 +892,6 @@ txa_range_table(List *table, Index target)
     return true;
 }
 
-bool
-txa_dml_query(Query *query, const char *source, bool rewritten)
-{
-    RangeTblEntry *target;
-
-    if (!txa_dml_command(query->commandType) || query->querySource != QSRC_ORIGINAL ||
-        !query->canSetTag || query->resultRelation <= 0 ||
-        query->resultRelation > list_length(query->rtable) ||
-        query->hasModifyingCTE || query->cteList != NIL || query->hasSubLinks ||
-        query->hasAggs || query->hasWindowFuncs || query->hasTargetSRFs ||
-        query->hasRowSecurity || query->onConflict != NULL ||
-        query->withCheckOptions != NIL || query->rowMarks != NIL ||
-        !txa_range_table(query->rtable, query->resultRelation))
-        return false;
-    target = rt_fetch(query->resultRelation, query->rtable);
-    return target->rtekind == RTE_RELATION &&
-           txa_source_target(source, query->commandType, target->relid) &&
-           txa_expression((Node *) query->targetList) &&
-           txa_expression((Node *) query->returningList) &&
-           txa_expression(query->jointree->quals) &&
-           (!rewritten || txa_relation(target->relid, query->commandType, NULL));
-}
-
 static bool
 txa_scan_plan(Plan *plan, Index target)
 {
@@ -819,19 +963,27 @@ txa_scan_plan(Plan *plan, Index target)
     return txa_scan_plan(plan->lefttree, target) && txa_scan_plan(plan->righttree, target);
 }
 
-static bool
-txa_parameters(ParamListInfo params)
+/* Whether every parameter of a list without fetch hooks has a proved type. */
+bool
+txa_dml_parameter_types(ParamListInfo params)
 {
     if (params == NULL)
         return true;
-    if (params->paramFetch != NULL || params->paramCompile != NULL)
-        return false;
     for (int i = 0; i < params->numParams; i++)
     {
         if (!txa_type(params->params[i].ptype))
             return false;
     }
     return true;
+}
+
+/* Whether every parameter value came through the I/O of a proved type. */
+bool
+txa_dml_parameters(ParamListInfo params)
+{
+    if (params != NULL && (params->paramFetch != NULL || params->paramCompile != NULL))
+        return false;
+    return txa_dml_parameter_types(params);
 }
 
 bool
@@ -844,7 +996,7 @@ txa_dml_plan(QueryDesc *desc, List **foreign_key_peers)
 
     if (!txa_dml_command(stmt->commandType) || !stmt->canSetTag ||
         stmt->hasModifyingCTE || stmt->subplans != NIL || stmt->rowMarks != NIL ||
-        !IsA(stmt->planTree, ModifyTable) || !txa_parameters(desc->params))
+        !IsA(stmt->planTree, ModifyTable) || !txa_dml_parameters(desc->params))
         return false;
     modify = (ModifyTable *) stmt->planTree;
     if (modify->operation != stmt->commandType || !modify->canSetTag ||
@@ -907,17 +1059,6 @@ txa_ri_relations(List *table, List *peers)
         }
     }
     return found;
-}
-
-/* Called only inside an approved core RI trigger during ExecutorFinish. */
-bool
-txa_ri_query(Query *query, List *peers)
-{
-    return query->commandType == CMD_SELECT && !query->hasModifyingCTE &&
-           !query->hasSubLinks && query->cteList == NIL && !query->hasRowSecurity &&
-           txa_ri_relations(query->rtable, peers) &&
-           txa_expression((Node *) query->targetList) &&
-           txa_expression(query->jointree->quals);
 }
 
 bool

@@ -44,7 +44,7 @@ Stage the public copies and run `python3 test/check_public_evidence.py`. The che
 
 The GitHub workflow runs the build, the TXA-2 matrix, PGXS regression, the replay proof and the TXA-3 matrix in two jobs. The `REL_19_0` job builds the pinned source above. Only this job is evidence for a release. After the regression and replay proof, it also builds the pinned source with the version in `configure` set to 19.1, so that the server reports `server_version_num` 190001, and runs `lab/verify_unqualified_server.sh` against that server with the extension that the job installed. The `REL_19_STABLE` job builds the current head of the PostgreSQL 19 maintenance branch as an early warning for the next minor release. Its results are not release evidence. The workflow also runs every Monday and can be started manually. A failed `REL_19_STABLE` job does not fail the workflow for a push or pull request, but it fails the weekly and manual runs, so GitHub reports it. When the maintenance branch reports 19.1, the job will fail at the extension build until the extension is qualified for that release, because the extension builds only against PostgreSQL 19.0.
 
-CI runs `lab/scan_server_logs.py` after the TXA-2 matrix, after the regression and replay proof once the lab servers have stopped, and after the TXA-3 matrix. Each scan reads every `*.log` file below the lab or TXA-3 root, so a line can be reported by more than one scan. A line that starts with `TRAP:` (a failed assertion) or has severity `PANIC` fails the step. So does the postmaster's message that a server process was terminated by a signal or exited with an exit code other than 0, such as `client backend (PID 4245) was terminated by signal 11: Segmentation fault` or `client backend (PID 4246) exited with exit code 2` (a backend exits so after `SIGQUIT`). Exit code 1 of a background worker is not reported: it asks the postmaster to restart the worker, and the logical replication launcher exits with it at every shutdown. After such a crash PostgreSQL restarts, so a test that does not watch the crashed process can still pass. A failed assertion aborts its process, so the termination by signal 6 that follows a `TRAP:` line of the same process belongs to that line and is not reported again, unless the server reinitialized, shut down or started in between. An immediate shutdown, as in the T06 durability control, logs no such message. `lab/known_server_log_issues.json` lists known PostgreSQL defects, the refs on which each one is accepted, and a link to the upstream fix. A line that matches an entry's pattern is reported as a warning instead. The only entry is the PostgreSQL 19.0 assertion at the end of recovery that upstream fixed in `REL_19_STABLE` commit `5fb0166`. It matches only that assertion's site, `procarray.c` line 2071, and only on `REL_19_0`, so the maintenance-branch job fails if it appears there. A directory or log file that cannot be read also fails the step. The TXA-3 artifact includes the server logs of every node.
+CI runs `lab/scan_server_logs.py` after the TXA-2 matrix, after the regression and replay proof once the lab servers have stopped, after the TXA-3 matrix and after the checks of the remembered results. Each scan reads every `*.log` file below the lab or TXA-3 root, so a line can be reported by more than one scan. A line that starts with `TRAP:` (a failed assertion) or has severity `PANIC` fails the step. So does the postmaster's message that a server process was terminated by a signal or exited with an exit code other than 0, such as `client backend (PID 4245) was terminated by signal 11: Segmentation fault` or `client backend (PID 4246) exited with exit code 2` (a backend exits so after `SIGQUIT`). Exit code 1 of a background worker is not reported: it asks the postmaster to restart the worker, and the logical replication launcher exits with it at every shutdown. After such a crash PostgreSQL restarts, so a test that does not watch the crashed process can still pass. A failed assertion aborts its process, so the termination by signal 6 that follows a `TRAP:` line of the same process belongs to that line and is not reported again, unless the server reinitialized, shut down or started in between. An immediate shutdown, as in the T06 durability control, logs no such message. `lab/known_server_log_issues.json` lists known PostgreSQL defects, the refs on which each one is accepted, and a link to the upstream fix. A line that matches an entry's pattern is reported as a warning instead. The only entry is the PostgreSQL 19.0 assertion at the end of recovery that upstream fixed in `REL_19_STABLE` commit `5fb0166`. It matches only that assertion's site, `procarray.c` line 2071, and only on `REL_19_0`, so the maintenance-branch job fails if it appears there. A directory or log file that cannot be read also fails the step. The TXA-3 artifact includes the server logs of every node.
 
 ```bash
 python3 lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json \
@@ -59,27 +59,41 @@ PG_CONFIG=/path/to/pg_config CANARY_ROOT=/tmp/log-scan-canary ./lab/verify_log_s
 
 ## Exact capture protocol
 
-On an operator-provisioned direct connection, preload the probe with a standalone
-simple-query `SELECT txanchor.probe_version()`. Send each command as a separate statement.
-Start the transaction with a simple-query `BEGIN`, or with an extended-protocol
-`BEGIN` when no protocol-level Parse has declared or inferred an unsupported
-parameter type since the backend's last simple-query statement. Either `BEGIN`
-qualifies only while no named prepared statement has an unsupported parameter
-type. A backend that
-loaded the library through the extended protocol has not seen the earlier
-Parses, so it must run one simple-query statement first. The same applies to a
-load through `session_preload_libraries` or `local_preload_libraries`. A
-preload through `shared_preload_libraries` or a load by a simple-query
-statement needs nothing more. A Parse of an empty or comment-only statement
-counts as unproved, with or without parameters, because PostgreSQL keeps its
-declared parameter types without parse analysis and the extension cannot see
-them: it blocks an extended `BEGIN` until the next simple-query statement, and
-inside a transaction armed for application writes it makes the capture
-unsupported. A client that
-checks its connection with an empty extended-protocol statement must therefore
-run a simple-query statement before the next extended `BEGIN`. The probe
-supports bound parameters and cached DML plans when it can verify the original
-statement, the resolved parameter types and the executed target.
+On an operator-provisioned direct connection, preload the probe with a
+standalone simple-query `SELECT txanchor.probe_version()`. Send each command as
+a separate statement. Pass the arguments of an API call by position, as untyped
+string literals or as parameters of type `text` or of no declared type, which
+PostgreSQL resolves to `text`. The extension sees neither parse analysis nor
+planning, so it judges a call by its text as well: a call with another argument,
+such as a cast, an expression or a function call, a parameter declared with
+another type, such as `varchar`, a call through another function, and a text
+with a backslash before a quote count as another statement. A planner support
+function, which only a superuser can install, can replace a call of another
+function with an API call; the extension cannot see that, so such a call
+qualifies. Start the transaction with a simple-query `BEGIN`, or with an
+extended-protocol `BEGIN`. The extension sees no Parse: it learns the parameter
+types of the unnamed statement only from a Bind of it. `arm` therefore qualifies
+only while no named prepared statement has an unsupported parameter type and no
+unnamed statement, including an empty or comment-only one, waits unbound: a Bind
+with supported parameter types proves it, and the next unnamed Parse, a Close or
+a simple-query statement removes it. An unnamed statement removed between
+`BEGIN` and `arm` without a Bind makes `arm` return
+`UNSUPPORTED:PROTOCOL_UNPROVED` too. A backend that loaded the library through
+the extended protocol has not seen the earlier Parses, so it must run one
+simple-query statement first. The same applies to a load through
+`session_preload_libraries` or `local_preload_libraries`. A preload through
+`shared_preload_libraries` or a load by a simple-query statement needs nothing
+more. A client that checks its connection with an empty extended-protocol
+statement must bind it, replace it with another unnamed statement or run a
+simple-query statement before `BEGIN`. After `arm`, a Parse executes no
+statement and does not count by itself. A Bind is judged with the statement it
+binds. A Bind of `EXPLAIN`, `DECLARE`, `CREATE TABLE AS` or `CALL` counts even
+without an Execute, because parse analysis transforms the statement it carries.
+A Bind with an unsupported parameter type makes the capture unsupported, as does
+a function that is not built in, such as the input function of a type, when
+parse analysis or a Bind runs it. The probe supports bound parameters and cached
+DML plans when it can verify the original statement, the resolved parameter
+types and the executed target.
 
 A client can pipeline `BEGIN` with `arm` and `COMMIT` with `take_commit_token`,
 one statement per Parse, so that capture adds no network exchange. If the
@@ -89,15 +103,19 @@ starts with `BEGIN`. Without a Sync, statements before `BEGIN` in the segment
 run in the transaction that `BEGIN` turns into a block, and `arm` returns
 `UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS`. This includes the `take` of the
 previous transaction, the rest of a procedure after its `COMMIT`, a Parse of a
-later statement sent ahead of `BEGIN`, a Bind whose parameter value passes the
-`CHECK` of a domain, even if a Close removes its statement before `BEGIN`, and
+later statement sent ahead of `BEGIN`, a Bind of any statement other than
+`BEGIN`, even if a Close removes its statement or portal before `BEGIN`, and
 a simple-query `BEGIN` sent after extended-protocol messages that had no Sync.
 A statement whose transaction a `COMMIT` or `ROLLBACK` ends before `BEGIN`
 does not count. The refusal covers only what the extension observes. It misses
-an Execute of a cursor held from an earlier transaction, and C code that a
-superuser installed for a parameter type, such as the input or receive
-function of a base type, when a Bind runs it for a statement that a Close
-removes before `BEGIN`. Only the Sync before `BEGIN` excludes them.
+an Execute of a cursor held from an earlier transaction; only the Sync before
+`BEGIN` excludes it. Before `arm`, it also misses C code that a superuser
+installed for a data type, such as the input or typmod function of a base type,
+when parse analysis runs it in the transaction of `arm` for a named Parse after
+`BEGIN`, or for a Describe that analyses a prepared statement again after an
+invalidation. In a database whose encoding is not UTF8, it also misses a
+default conversion from UTF8 that a superuser installed, when the parser runs
+it for a Unicode escape in the text of an API call.
 
 ```sql
 BEGIN;
@@ -136,8 +154,10 @@ once to insert an explicit receipt and verify its `CAPTURED` outcome.
 The result belongs to that request and physical backend. Consume it once, in
 the first standalone statement after COMMIT. A mismatched request discards
 it. Savepoint rollback, 2PC, an ineligible receipt table and asynchronous
-commits are refused. Abort and durability outcomes follow the existing
-transaction lifecycle.
+commits are refused. A savepoint rollback between `BEGIN` and `arm`, including
+the one after a failed Bind, makes `arm` return
+`UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS`. Abort and durability outcomes follow
+the existing transaction lifecycle.
 
 The schema and API are restricted by default. See the [candidate role grants](#direct-read-candidate) for the application and diagnostics interfaces.
 
@@ -165,6 +185,73 @@ of current timeline history when arming and refuses missing or malformed
 history with `UNSUPPORTED:HISTORY_UNKNOWN`. At COMMIT it checks the saved
 timeline and copies the precomputed digest, record pointers and timestamp.
 
+### Remembered checks
+
+A backend remembers the results of three checks between statements, so that
+each captured transaction repeats less work:
+
+- The kind of API call of the last eight functions of schema `txanchor`, that
+  is, whether the function belongs to the extension and which call its name
+  makes. Every invalidation message that the backend accepts forgets them,
+  also a message for another database or for a temporary table, and so does a
+  change of `pg_proc`, so frequent catalog changes leave little to save. In a
+  transaction that has an XID, or that holds a lock on `pg_depend` from another
+  statement, the full check runs as before. The schema check and the lookup of
+  the extension run on every call.
+- What the parse of a statement text showed, for the last eight texts that
+  capture parses again after PostgreSQL: the text of `arm`, of application DML
+  and of a utility statement in an armed transaction. Only texts shorter than
+  1024 bytes without a backslash before a quote are remembered. The DML target
+  is still looked up by name every time, so the search path and the tables of
+  the moment decide.
+- The digest of the history file of the current timeline, while `lstat` shows a
+  regular file with the device, inode, size, modification time and inode change
+  time of the file last read. This assumes `pg_wal` on a local POSIX file
+  system, where a write, truncation, change of mode, replacement or removal
+  changes one of them, unless it keeps the size and falls within the same tick
+  of the file system clock as the previous change; a new file created in that
+  tick can also get the inode number of the removed one. Validation reads the
+  file every time.
+
+Tokens and refusals stay the same, with these exceptions:
+
+- A change of extension membership is visible to new snapshots as soon as its
+  commit is, but the committing backend queues its invalidation messages only
+  later in the commit, after its transaction callbacks have run. Until then a
+  remembered kind gives the result from before the change, while the full
+  check with a new catalog snapshot, as every statement in READ COMMITTED
+  takes, already sees it. The window is usually microseconds long but has no
+  upper limit, because callbacks of other extensions run in it. The same holds
+  for `COMMIT PREPARED` and for replay on a standby. Only the owner of the
+  extension or a superuser can change membership.
+- An API call with a remembered kind neither reads nor locks `pg_depend`. It
+  does not wait for another session's lock on `pg_depend` or its index, so it
+  neither fails with a lock timeout, statement timeout, deadlock or cancel
+  during that wait nor sees a membership change that the holder of the lock
+  commits at its end: it gives the result from before that commit. An
+  `UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS` that the catalog read itself causes,
+  by pruning a page or writing a page image for hint bits, becomes rarer.
+- A repeated text does not send the parser's notices and warnings again, such
+  as the notice that an identifier longer than 63 bytes is truncated. A
+  second parse that would fail for lack of memory does not run.
+- While the history file keeps its identity, `arm` does not open or read it.
+  A transient failure to open or read it no longer makes `arm` return
+  `UNSUPPORTED:HISTORY_UNKNOWN`, and the statement no longer fails when the
+  backend has reached its limit of open files or cannot allocate the buffer
+  for the file. A change of its content that keeps its identity, which
+  PostgreSQL never makes, is not seen by `arm` until the identity changes or
+  the connection ends.
+
+None of these exceptions gives a token to a transaction that the code before
+the change refuses for an effect of the application. Each result is one that
+the code before the change also gives under some timing, page state or
+environment.
+
+With `client_min_messages` or `log_min_messages` at `debug2`, lines that start
+with `pg_txanchor call check:` and `pg_txanchor history:` name the path of
+each check. `lab/verify_call_cache.py` and `lab/verify_history_cache.py` check
+the paths on a disposable writer and standby.
+
 The full matrix checks at least 10,000 eligible application transactions across
 at least 32 direct sessions and reruns the receipt-only controls. It matches
 operation IDs, heap WAL and the top-level COMMIT independently of the token.
@@ -173,6 +260,87 @@ ancestry digest with the decoded WAL and writer history.
 The paired WAL test compares armed and unarmed application writes. T12a and
 T12b also match the completed replay end on separate paused inclusive recovery
 targets. [Evidence and recorded commands](../evidence/TXA-2/result.md)
+
+### Token report (experimental)
+
+Version 0.6.0 adds an experimental way to receive the result without
+`take_commit_token`. The value format and the new signature may change.
+
+On a direct connection, negotiate once, outside a transaction block, before the
+first use:
+
+```sql
+SELECT txanchor.capabilities(),
+       pg_catalog.has_function_privilege(
+           pg_catalog.to_regprocedure('txanchor.arm(text, text)'), 'EXECUTE');
+```
+
+Use the token report only if the first column contains the word `token-report`
+and the second is true. Otherwise use `take_commit_token`. Arm with
+`SELECT txanchor.arm('request-1', 'report')`. Only the reply `ARMED:<seq>` arms
+the transaction. Any other reply refuses it, as for `arm(text)`. `<seq>` is a
+decimal number that each backend counts up by one from a random start below
+2^52.
+
+At the end of the message that ends the transaction, the server sets the
+reported parameter `pg_txanchor.commit_token` to
+
+```text
+R1:<seq>:<request-id>:<outcome>
+```
+
+`<outcome>` is what `take_commit_token` would have returned: a v2 token or an
+`UNAVAILABLE:` result. The server sends the value with ParameterStatus before
+ReadyForQuery. Read it after the ReadyForQuery of the `COMMIT`, or of the Sync
+that ends a pipeline segment with the `COMMIT`. Accept it only if its `<seq>`
+and `<request-id>` equal those of your own `arm` reply and request ID, compared
+as strings. Never convert `<seq>` to a floating-point number. An empty value,
+the value of another `arm` and no value all mean that the transaction has no
+token. A later `take_commit_token` finds nothing.
+
+- Send no other statement in the message of the `COMMIT`, and no statement
+  that clears the value before the Sync.
+- Keep one owner of the connection from `arm` until the client has read the
+  value after the ReadyForQuery of the `COMMIT`. The value stays in the
+  backend and in the driver's copy until the next value or clear, so run
+  `DISCARD ALL` before the connection passes to another application user.
+- `DISCARD ALL`, `RESET ALL` and every `SET` or `RESET` of `role` or
+  `session_authorization` clear the value when they run. The end of a message
+  also clears it when the role set by `SET ROLE` or the session user differs
+  from the one that armed, for example after `set_config('role', ...)`.
+- The value reaches the client in ParameterStatus. `SHOW` and
+  `current_setting` need the privileges of `pg_read_all_settings` and show it
+  only to the role and session user that armed; others see an empty string.
+  No statement can set the parameter, and it has no row in `SHOW ALL` or
+  `pg_settings`.
+- A backend that loads the library on demand reports the parameter only after
+  its first value. With the library in `shared_preload_libraries`, every
+  connection receives it with an empty value at startup.
+- A logical replication connection (`replication=database`) refuses
+  `arm(text, text)` with `UNSUPPORTED:TOKEN_DELIVERY`.
+- The library reserves the `pg_txanchor` prefix for configuration parameters.
+
+To upgrade an installation, grant EXECUTE on `txanchor.arm(text, text)` to every
+role that has `txanchor.arm(text)`; a client without it stays with
+`take_commit_token`. Negotiation also needs EXECUTE on
+`txanchor.capabilities()`. A negotiation that fails with SQLSTATE 42501 (no
+privilege) or 42883 (a library without the function) also means
+`take_commit_token`. If the library is in `shared_preload_libraries`, restart
+the server after installing the new library and before
+`ALTER EXTENSION pg_txanchor UPDATE`. Every backend inherits the old library
+from the postmaster, so without the restart the update and a new
+`CREATE EXTENSION` fail with `could not find function "pg_txanchor_arm_report"`
+and change nothing. Without `shared_preload_libraries`, PostgreSQL keeps a
+loaded library for the life of a session, so sessions that loaded the old
+library must reconnect after the new library is installed; in such a session
+`ALTER EXTENSION pg_txanchor UPDATE` fails in the same way.
+
+`lab/token_report.py` holds these client rules. The reference client takes
+`delivery="report"` in `DirectSession.capture` and falls back to
+`take_commit_token` when negotiation refuses or fails with 42501 or 42883.
+`./lab/verify_report_capture.sh` runs the bulk sample of the capture matrix with
+the token report on the running lab, and `lab/verify_report_client.py` runs the
+reference client on its own disposable writer.
 
 ## Direct read candidate
 
@@ -193,11 +361,13 @@ CREATE ROLE txanchor_client NOLOGIN;
 CREATE ROLE txanchor_diagnostics NOLOGIN;
 GRANT USAGE ON SCHEMA txanchor TO txanchor_client, txanchor_diagnostics;
 GRANT EXECUTE ON FUNCTION txanchor.probe_version(), txanchor.capabilities(),
-    txanchor.arm(text), txanchor.capture_write(text, text, text),
+    txanchor.arm(text), txanchor.arm(text, text), txanchor.capture_write(text, text, text),
     txanchor.take_commit_token(text), txanchor.validate(text) TO txanchor_client;
 GRANT SELECT (request_id, op_id, full_xid) ON txanchor.capture_receipts TO txanchor_client;
 GRANT EXECUTE ON FUNCTION txanchor.history() TO txanchor_diagnostics;
 ```
+
+Version 0.5.0 has no `txanchor.arm(text, text)`; leave it out there.
 
 `validate(token)` runs with the caller's privileges. It returns a local outcome,
 target identity, two paired replay positions and the normalized history used in
@@ -251,13 +421,14 @@ evidence checks.
 
 ## Validate TXA-7
 
-Build PostgreSQL at the pinned `REL_19_0` revision and install candidate 0.5.0
-using the lab setup above. For the seeded lineage run use the stock binary with
-debug symbols so GDB can stop the disposable startup process at the pinned
-source line. Set `TXA3_PG_SRC` to the clean PostgreSQL source checkout,
-`TXA3_GDB` to GDB and `TXA3_GDB_PREFIX` to the timeout and local permissions
-needed for attaching to that process. The script runs only against its own
-loopback clusters. Choose a free port block spanning 24 ports per seed.
+Build PostgreSQL at the pinned `REL_19_0` revision and install the candidate,
+the `default_version` of `pg_txanchor.control`, using the lab setup above. For
+the seeded lineage run use the stock binary with debug symbols so GDB can stop
+the disposable startup process at the pinned source line. Set `TXA3_PG_SRC` to
+the clean PostgreSQL source checkout, `TXA3_GDB` to GDB and `TXA3_GDB_PREFIX` to
+the timeout and local permissions needed for attaching to that process. The
+script runs only against its own loopback clusters. Choose a free port block
+spanning 24 ports per seed.
 
 ```bash
 export TXA7_ROOT="$(mktemp -d /var/tmp/pg_txanchor/txa-7.XXXXXX)"

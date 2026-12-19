@@ -2105,9 +2105,9 @@ _PG_init(void)
 
     /*
      * Only the extension sets the parameter, at the end of a message and in
-     * ProcessUtility, so it is internal, like in_hot_standby, and SET,
-     * ALTER SYSTEM, the configuration file and connection options cannot
-     * change it.  It is reported to the client, which reads the outcome there.
+     * ProcessUtility, so it is internal, like in_hot_standby, and SET, ALTER
+     * SYSTEM, the configuration file and connection options cannot change it.
+     * It is reported to the client, which reads the outcome there.
      */
     DefineCustomStringVariable("pg_txanchor.commit_token",
                                "Outcome of the last transaction armed with report delivery.",

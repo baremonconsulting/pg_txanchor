@@ -1096,6 +1096,13 @@ txa_format_outcome(const TxaResult *taken, char *buf, size_t size)
     return length;
 }
 
+/* Whether pg_txanchor.commit_token exists and holds a value. */
+static inline bool
+txa_commit_token_held(void)
+{
+    return commit_token != NULL && commit_token[0] != '\0';
+}
+
 /*
  * Sets pg_txanchor.commit_token to value, visible to the given user and
  * session user only, or to no identity if the value is empty or the set
@@ -1184,6 +1191,20 @@ txa_message_end(void *arg)
     /* The accounting above may have discarded the outcome: publish after it. */
     if (result.pending && result.request.report)
         txa_publish();
+
+    /*
+     * A change of identity that a function made and that outlasts the message
+     * reaches no hook, so empty a value whose identity is no longer the
+     * current one.  That includes a value whose identity a failed set left
+     * invalid.
+     */
+    if (txa_commit_token_held() &&
+        (GetOuterUserId() != published_user || GetSessionUserId() != published_session))
+    {
+        HOLD_INTERRUPTS();
+        txa_set_commit_token("", InvalidOid, InvalidOid, WARNING);
+        RESUME_INTERRUPTS();
+    }
     txa_watch_next_message();
 }
 
@@ -1772,6 +1793,30 @@ txa_utility_allowed(Node *utility)
     return false;
 }
 
+/*
+ * Whether a utility statement empties pg_txanchor.commit_token: DISCARD ALL
+ * and RESET ALL, which reset the session, and every SET, SET LOCAL and RESET
+ * of role or session_authorization, which SET ROLE and SET SESSION
+ * AUTHORIZATION are too.  A quoted name keeps its case, and the GUC code finds
+ * the parameter regardless, so the names compare without regard to case.
+ */
+static bool
+txa_clearing_statement(Node *node)
+{
+    if (IsA(node, DiscardStmt))
+        return ((DiscardStmt *) node)->target == DISCARD_ALL;
+    if (IsA(node, VariableSetStmt))
+    {
+        VariableSetStmt *set = (VariableSetStmt *) node;
+
+        return set->kind == VAR_RESET_ALL ||
+               (set->name != NULL &&
+                (pg_strcasecmp(set->name, "role") == 0 ||
+                 pg_strcasecmp(set->name, "session_authorization") == 0));
+    }
+    return false;
+}
+
 static void
 txa_process_utility(PlannedStmt *stmt, const char *query_string,
                     bool read_only_tree, ProcessUtilityContext context,
@@ -1794,6 +1839,15 @@ txa_process_utility(PlannedStmt *stmt, const char *query_string,
         (IsTransactionBlock() && (!begin || capture.explicit_begin) &&
          !txa_utility_allowed(node)))
         txa_other_statement();
+
+    /*
+     * Empty the value before the statement runs, at any level, so that it
+     * stays empty even if the statement then fails or its transaction rolls
+     * back.  ResetAllOptions skips PGC_INTERNAL parameters, so RESET ALL and
+     * DISCARD ALL would leave it.
+     */
+    if (txa_commit_token_held() && txa_clearing_statement(node))
+        txa_set_commit_token("", InvalidOid, InvalidOid, ERROR);
 
     if (previous_process_utility)
         previous_process_utility(stmt, query_string, read_only_tree, context,

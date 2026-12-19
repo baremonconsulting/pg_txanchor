@@ -738,10 +738,441 @@ SELECT length(:'t35_id') AS id_length,
         64 | t        | t       | t        | TOPOLOGY_CHANGED
 (1 row)
 
+-- Clearing.  A command that resets the session or sets the role or session
+-- user empties the value in ProcessUtility, before it runs, at any level and
+-- in any spelling, even if it then fails.  Each case first publishes a value,
+-- so the next case also shows that a clear leaves publication working.  In
+-- each, the identity at the end of the message is the original one, so the
+-- clear at the end of a message (T21) cannot be what empties the value.
+-- T22, T31.
+BEGIN;
+SELECT txanchor.arm('rp-t22-discard', 'report') AS t22 \gset
+ROLLBACK;
+SELECT current_setting('pg_txanchor.commit_token') =
+       'R1:' || split_part(:'t22', ':', 2) || ':rp-t22-discard:UNAVAILABLE:ABORTED' AS published;
+ published 
+-----------
+ t
+(1 row)
+
+DISCARD ALL;
+SHOW pg_txanchor.commit_token;
+ pg_txanchor.commit_token 
+--------------------------
+ 
+(1 row)
+
+BEGIN;
+SELECT txanchor.arm('rp-t22-reset-all', 'report') AS t22 \gset
+ROLLBACK;
+SELECT current_setting('pg_txanchor.commit_token') =
+       'R1:' || split_part(:'t22', ':', 2) || ':rp-t22-reset-all:UNAVAILABLE:ABORTED' AS published;
+ published 
+-----------
+ t
+(1 row)
+
+RESET ALL;
+SHOW pg_txanchor.commit_token;
+ pg_txanchor.commit_token 
+--------------------------
+ 
+(1 row)
+
+BEGIN;
+SELECT txanchor.arm('rp-t22-set-role', 'report') AS t22 \gset
+ROLLBACK;
+SELECT current_setting('pg_txanchor.commit_token') =
+       'R1:' || split_part(:'t22', ':', 2) || ':rp-t22-set-role:UNAVAILABLE:ABORTED' AS published;
+ published 
+-----------
+ t
+(1 row)
+
+SET ROLE regress_txa_report_user \; SELECT set_config('role', 'none', false) IS NOT NULL AS role_back;
+ role_back 
+-----------
+ t
+(1 row)
+
+SHOW pg_txanchor.commit_token;
+ pg_txanchor.commit_token 
+--------------------------
+ 
+(1 row)
+
+BEGIN;
+SELECT txanchor.arm('rp-t22-reset-role', 'report') AS t22 \gset
+ROLLBACK;
+SELECT current_setting('pg_txanchor.commit_token') =
+       'R1:' || split_part(:'t22', ':', 2) || ':rp-t22-reset-role:UNAVAILABLE:ABORTED' AS published;
+ published 
+-----------
+ t
+(1 row)
+
+RESET ROLE;
+SHOW pg_txanchor.commit_token;
+ pg_txanchor.commit_token 
+--------------------------
+ 
+(1 row)
+
+BEGIN;
+SELECT txanchor.arm('rp-t22-set-local-role', 'report') AS t22 \gset
+ROLLBACK;
+SELECT current_setting('pg_txanchor.commit_token') =
+       'R1:' || split_part(:'t22', ':', 2) || ':rp-t22-set-local-role:UNAVAILABLE:ABORTED' AS published;
+ published 
+-----------
+ t
+(1 row)
+
+BEGIN \; SET LOCAL ROLE regress_txa_report_user \; COMMIT;
+SHOW pg_txanchor.commit_token;
+ pg_txanchor.commit_token 
+--------------------------
+ 
+(1 row)
+
+BEGIN;
+SELECT txanchor.arm('rp-t22-set-session', 'report') AS t22 \gset
+ROLLBACK;
+SELECT current_setting('pg_txanchor.commit_token') =
+       'R1:' || split_part(:'t22', ':', 2) || ':rp-t22-set-session:UNAVAILABLE:ABORTED' AS published;
+ published 
+-----------
+ t
+(1 row)
+
+SET SESSION AUTHORIZATION regress_txa_report_user \; SELECT set_config('session_authorization', :'rp_session', false) IS NOT NULL AS session_back;
+ session_back 
+--------------
+ t
+(1 row)
+
+SHOW pg_txanchor.commit_token;
+ pg_txanchor.commit_token 
+--------------------------
+ 
+(1 row)
+
+BEGIN;
+SELECT txanchor.arm('rp-t22-reset-session', 'report') AS t22 \gset
+ROLLBACK;
+SELECT current_setting('pg_txanchor.commit_token') =
+       'R1:' || split_part(:'t22', ':', 2) || ':rp-t22-reset-session:UNAVAILABLE:ABORTED' AS published;
+ published 
+-----------
+ t
+(1 row)
+
+RESET SESSION AUTHORIZATION;
+SHOW pg_txanchor.commit_token;
+ pg_txanchor.commit_token 
+--------------------------
+ 
+(1 row)
+
+BEGIN;
+SELECT txanchor.arm('rp-t22-failed-discard', 'report') AS t22 \gset
+ROLLBACK;
+SELECT current_setting('pg_txanchor.commit_token') =
+       'R1:' || split_part(:'t22', ':', 2) || ':rp-t22-failed-discard:UNAVAILABLE:ABORTED' AS published;
+ published 
+-----------
+ t
+(1 row)
+
+BEGIN;
+DISCARD ALL;
+ERROR:  DISCARD ALL cannot run inside a transaction block
+ROLLBACK;
+SHOW pg_txanchor.commit_token;
+ pg_txanchor.commit_token 
+--------------------------
+ 
+(1 row)
+
+BEGIN;
+SELECT txanchor.arm('rp-t22-quoted-set-role', 'report') AS t22 \gset
+ROLLBACK;
+SELECT current_setting('pg_txanchor.commit_token') =
+       'R1:' || split_part(:'t22', ':', 2) || ':rp-t22-quoted-set-role:UNAVAILABLE:ABORTED' AS published;
+ published 
+-----------
+ t
+(1 row)
+
+SET "ROLE" = 'regress_txa_report_user' \; SELECT set_config('role', 'none', false) IS NOT NULL AS role_back;
+ role_back 
+-----------
+ t
+(1 row)
+
+SHOW pg_txanchor.commit_token;
+ pg_txanchor.commit_token 
+--------------------------
+ 
+(1 row)
+
+BEGIN;
+SELECT txanchor.arm('rp-t22-quoted-default-role', 'report') AS t22 \gset
+ROLLBACK;
+SELECT current_setting('pg_txanchor.commit_token') =
+       'R1:' || split_part(:'t22', ':', 2) || ':rp-t22-quoted-default-role:UNAVAILABLE:ABORTED' AS published;
+ published 
+-----------
+ t
+(1 row)
+
+SET "Role" TO DEFAULT;
+SHOW pg_txanchor.commit_token;
+ pg_txanchor.commit_token 
+--------------------------
+ 
+(1 row)
+
+BEGIN;
+SELECT txanchor.arm('rp-t22-quoted-reset-role', 'report') AS t22 \gset
+ROLLBACK;
+SELECT current_setting('pg_txanchor.commit_token') =
+       'R1:' || split_part(:'t22', ':', 2) || ':rp-t22-quoted-reset-role:UNAVAILABLE:ABORTED' AS published;
+ published 
+-----------
+ t
+(1 row)
+
+RESET "ROLE";
+SHOW pg_txanchor.commit_token;
+ pg_txanchor.commit_token 
+--------------------------
+ 
+(1 row)
+
+BEGIN;
+SELECT txanchor.arm('rp-t22-quoted-set-session', 'report') AS t22 \gset
+ROLLBACK;
+SELECT current_setting('pg_txanchor.commit_token') =
+       'R1:' || split_part(:'t22', ':', 2) || ':rp-t22-quoted-set-session:UNAVAILABLE:ABORTED' AS published;
+ published 
+-----------
+ t
+(1 row)
+
+SET "SESSION_AUTHORIZATION" = 'regress_txa_report_user' \; SELECT set_config('session_authorization', :'rp_session', false) IS NOT NULL AS session_back;
+ session_back 
+--------------
+ t
+(1 row)
+
+SHOW pg_txanchor.commit_token;
+ pg_txanchor.commit_token 
+--------------------------
+ 
+(1 row)
+
+BEGIN;
+SELECT txanchor.arm('rp-t22-quoted-reset-session', 'report') AS t22 \gset
+ROLLBACK;
+SELECT current_setting('pg_txanchor.commit_token') =
+       'R1:' || split_part(:'t22', ':', 2) || ':rp-t22-quoted-reset-session:UNAVAILABLE:ABORTED' AS published;
+ published 
+-----------
+ t
+(1 row)
+
+RESET "Session_Authorization";
+SHOW pg_txanchor.commit_token;
+ pg_txanchor.commit_token 
+--------------------------
+ 
+(1 row)
+
+BEGIN;
+SELECT txanchor.arm('rp-t22-nested-role', 'report') AS t22 \gset
+ROLLBACK;
+SELECT current_setting('pg_txanchor.commit_token') =
+       'R1:' || split_part(:'t22', ':', 2) || ':rp-t22-nested-role:UNAVAILABLE:ABORTED' AS published;
+ published 
+-----------
+ t
+(1 row)
+
+DO $$
+BEGIN
+    EXECUTE 'SET ROLE regress_txa_report_user';
+    EXECUTE 'RESET ROLE';
+END
+$$;
+SHOW pg_txanchor.commit_token;
+ pg_txanchor.commit_token 
+--------------------------
+ 
+(1 row)
+
+BEGIN;
+SELECT txanchor.arm('rp-t22-nested-reset-all', 'report') AS t22 \gset
+ROLLBACK;
+SELECT current_setting('pg_txanchor.commit_token') =
+       'R1:' || split_part(:'t22', ':', 2) || ':rp-t22-nested-reset-all:UNAVAILABLE:ABORTED' AS published;
+ published 
+-----------
+ t
+(1 row)
+
+DO $$
+BEGIN
+    RESET ALL;
+END
+$$;
+SHOW pg_txanchor.commit_token;
+ pg_txanchor.commit_token 
+--------------------------
+ 
+(1 row)
+
+BEGIN;
+SELECT txanchor.arm('rp-t31', 'report') AS t22 \gset
+ROLLBACK;
+SELECT current_setting('pg_txanchor.commit_token') =
+       'R1:' || split_part(:'t22', ':', 2) || ':rp-t31:UNAVAILABLE:ABORTED' AS published;
+ published 
+-----------
+ t
+(1 row)
+
+BEGIN;
+SET ROLE regress_txa_report_user;
+ROLLBACK;
+SELECT current_user = :'rp_session' AS role_rolled_back,
+       current_setting('pg_txanchor.commit_token') AS after_rollback;
+ role_rolled_back | after_rollback 
+------------------+----------------
+ t                | 
+(1 row)
+
+-- T21. A role or session user that a function sets after the publication
+-- empties the value at the end of the message, so it stays empty after the
+-- return to the original identity.
+BEGIN;
+SELECT txanchor.arm('rp-t21-role', 'report') AS t21 \gset
+ROLLBACK;
+SELECT current_setting('pg_txanchor.commit_token') =
+       'R1:' || split_part(:'t21', ':', 2) || ':rp-t21-role:UNAVAILABLE:ABORTED' AS published;
+ published 
+-----------
+ t
+(1 row)
+
+SELECT set_config('role', 'regress_txa_report_user', false) IS NOT NULL AS role_set;
+ role_set 
+----------
+ t
+(1 row)
+
+SELECT set_config('role', 'none', false) IS NOT NULL AS role_back;
+ role_back 
+-----------
+ t
+(1 row)
+
+SHOW pg_txanchor.commit_token;
+ pg_txanchor.commit_token 
+--------------------------
+ 
+(1 row)
+
+BEGIN;
+SELECT txanchor.arm('rp-t21-session', 'report') AS t21 \gset
+ROLLBACK;
+SELECT current_setting('pg_txanchor.commit_token') =
+       'R1:' || split_part(:'t21', ':', 2) || ':rp-t21-session:UNAVAILABLE:ABORTED' AS published;
+ published 
+-----------
+ t
+(1 row)
+
+SELECT set_config('session_authorization', 'regress_txa_report_user', false) IS NOT NULL AS session_set;
+ session_set 
+-------------
+ t
+(1 row)
+
+SELECT set_config('session_authorization', :'rp_session', false) IS NOT NULL AS session_back;
+ session_back 
+--------------
+ t
+(1 row)
+
+SHOW pg_txanchor.commit_token;
+ pg_txanchor.commit_token 
+--------------------------
+ 
+(1 row)
+
+-- T23. Inside a SECURITY DEFINER function of a role that may read all
+-- settings the value is empty; outside it the superuser still sees its own.
+CREATE ROLE regress_txa_report_reader;
+GRANT pg_read_all_settings TO regress_txa_report_reader;
+CREATE FUNCTION rp_definer_show() RETURNS text LANGUAGE sql SECURITY DEFINER
+    RETURN current_setting('pg_txanchor.commit_token');
+ALTER FUNCTION rp_definer_show() OWNER TO regress_txa_report_reader;
+BEGIN;
+SELECT txanchor.arm('rp-t23', 'report') AS t23 \gset
+ROLLBACK;
+SELECT rp_definer_show() AS in_definer,
+       current_setting('pg_txanchor.commit_token') =
+       'R1:' || split_part(:'t23', ':', 2) || ':rp-t23:UNAVAILABLE:ABORTED' AS outside;
+ in_definer | outside 
+------------+---------
+            | t
+(1 row)
+
+-- T33. The show hook compares the session user too.  regress_txa_report_user
+-- arms and rolls back as session user and may then read the value.  One
+-- statement that sets another session user and then the role back to
+-- regress_txa_report_user, both by function, sees an empty value, though the
+-- current user is the one that armed.  The extension was installed afresh
+-- after T2, so the role needs its grants again.
+GRANT USAGE ON SCHEMA txanchor TO regress_txa_report_user;
+GRANT EXECUTE ON FUNCTION txanchor.arm(text, text) TO regress_txa_report_user;
+GRANT pg_read_all_settings TO regress_txa_report_user;
+CREATE ROLE regress_txa_report_other;
+GRANT regress_txa_report_user TO regress_txa_report_other;
+SET SESSION AUTHORIZATION regress_txa_report_user;
+BEGIN;
+SELECT txanchor.arm('rp-t33', 'report') AS t33 \gset
+ROLLBACK;
+SELECT current_setting('pg_txanchor.commit_token') =
+       'R1:' || split_part(:'t33', ':', 2) || ':rp-t33:UNAVAILABLE:ABORTED' AS visible_to_owner;
+ visible_to_owner 
+------------------
+ t
+(1 row)
+
+SELECT set_config('session_authorization', 'regress_txa_report_other', false) IS NOT NULL AS session_set,
+       set_config('role', 'regress_txa_report_user', false) IS NOT NULL AS role_set,
+       current_user = 'regress_txa_report_user' AS same_user,
+       current_setting('pg_txanchor.commit_token') AS shown;
+ session_set | role_set | same_user | shown 
+-------------+----------+-----------+-------
+ t           | t        | t         | 
+(1 row)
+
+-- The role stays set after the session user returns, so reset it as well.
+RESET SESSION AUTHORIZATION;
+RESET ROLE;
+SELECT current_user = :'rp_session' AS back;
+ back 
+------
+ t
+(1 row)
+
 -- What the client receives: libpq reads the value from ParameterStatus at
 -- ReadyForQuery (T5, T6, T9, T12, T15, T17, T18, T32, T38), a lazy load
--- inside a block refuses (T4), and a logical walsender never arms with report
--- (T34).  Vacuum first, as above, since each case runs in a new backend.
+-- inside a block refuses (T4), a logical walsender never arms with report
+-- (T34), and a clear after COMMIT before the Sync leaves no token (T11, T21).  Vacuum first, as above, since each case runs in a new backend.
 VACUUM (DISABLE_PAGE_SKIPPING);
 \set rp_result `:rp_client report-simple`
 SELECT :'rp_result' AS report_simple;
@@ -820,6 +1251,21 @@ SELECT :'rp_result' AS report_walsender;
  report=UNSUPPORTED:TOKEN_DELIVERY status=None take_mode=ARMED/UNAVAILABLE:ABORTED
 (1 row)
 
+\set rp_result `:rp_client report-cleared-before-sync`
+SELECT :'rp_result' AS report_cleared_before_sync;
+ report_cleared_before_sync 
+----------------------------
+ cleared=''/none next=EXACT
+(1 row)
+
+\set rp_result `:rp_client report-role-before-sync`
+SELECT :'rp_result' AS report_role_before_sync;
+ report_role_before_sync 
+-------------------------
+ role=''/none
+(1 row)
+
+DROP FUNCTION rp_definer_show();
 DROP TABLE rp_child, rp_parent, rp_rows;
 DROP EXTENSION pg_txanchor;
-DROP ROLE regress_txa_report_user;
+DROP ROLE regress_txa_report_other, regress_txa_report_reader, regress_txa_report_user;

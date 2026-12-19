@@ -1639,6 +1639,40 @@ def report_walsender(s):
     return "report=%s status=%s take_mode=%s/%s" % (report, s.parameter(REPORT), armed, taken)
 
 
+
+def report_cleared_before_sync(s):
+    """TXA-44 T11 and T22: RESET ALL after COMMIT in the same pipeline segment
+    empties the published value before the Sync, so the client finds no token.
+    The next armed transaction delivers its own outcome again."""
+    negotiate(s)
+    warm_report(s, "rp-cleared-warm", extended=True)
+    request = "rp-cleared"
+    values = s.pipeline("pipeline", report_sends(request) + [send_params("RESET ALL", [])])
+    value = s.parameter(REPORT)
+    cleared = describe(report_outcome(value, values[1], request), request, values[3])
+    request = "rp-cleared-next"
+    values = s.pipeline("next", report_sends(request))
+    following = describe(report_outcome(s.parameter(REPORT), values[1], request), request,
+                         values[3])
+    return "cleared=%r/%s next=%s" % (value, cleared, following)
+
+
+def report_role_before_sync(s):
+    """TXA-44 T21: set_config('role', ...) after COMMIT in the same pipeline
+    segment.  The value reported at the Sync is empty, never an outcome under
+    a sequence number that the client could take for its own."""
+    negotiate(s)
+    warm_report(s, "rp-role-warm", extended=True)
+    request = "rp-role"
+    values = s.pipeline("pipeline", report_sends(request) + [
+        send_params("SELECT pg_catalog.set_config($1, $2, false)",
+                    ["role", "regress_txa_report_user"])])
+    value = s.parameter(REPORT)
+    outcome = describe(report_outcome(value, values[1], request), request, values[3])
+    s.extended("restore", "SELECT pg_catalog.set_config($1, $2, false)", ["role", "none"])
+    return "role=%r/%s" % (value, outcome)
+
+
 CASES = {
     "empty-before-begin": lambda s: before_begin(s, "", [INETOID]),
     "comment-before-begin": lambda s: before_begin(s, "/* only a comment */", [INETOID]),
@@ -1738,6 +1772,8 @@ CASES = {
     "report-identity-change": report_identity_change,
     "report-commit-failure": report_commit_failure,
     "report-walsender": report_walsender,
+    "report-cleared-before-sync": report_cleared_before_sync,
+    "report-role-before-sync": report_role_before_sync,
 }
 
 # Cases that connect with extra connection parameters.

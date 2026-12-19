@@ -16,7 +16,9 @@ time, so that a change is never hidden in the clock tick of the last read.
 The connections ask for the DEBUG2 lines of the history digest: every arm after
 a change must read the file again, and an arm with no change since the last
 read must use the remembered digest.  With --expect base, no arm may give such
-a line: the code before the change reads the file on every arm.
+a line: the code before the change reads the file on every arm.  With --expect
+results, the lines are recorded but not checked, so that only tokens and
+refusals decide, as for a mutated build.
 """
 
 import argparse
@@ -49,10 +51,10 @@ def debug_lines(conn):
 
 
 class Check:
-    def __init__(self, evidence, history, candidate):
+    def __init__(self, evidence, history, expect):
         self.evidence = evidence
         self.history = history
-        self.candidate = candidate
+        self.expect = expect
         self.key = 0
 
     def capture(self, conn, request, expected, path):
@@ -70,8 +72,9 @@ class Check:
         events = [EVENT[match.group(1)] for match in
                   map(LINE.match, (notice.rstrip("\n") for notice in conn.notices)) if match]
         step = dict(request=request, arm=armed, take=taken, expected=expected, events=events)
-        wanted = [path] if self.candidate and path else []
-        require(events == wanted, f"{request}: history events {events}, not {wanted}")
+        wanted = [path] if self.expect == "candidate" and path else []
+        require(self.expect == "results" or events == wanted,
+                f"{request}: history events {events}, not {wanted}")
         if expected in (UNKNOWN, "UNSUPPORTED:WRITER_REQUIRED"):
             require(armed == expected, f"{request}: arm returned {armed}, not {expected}")
         else:
@@ -137,7 +140,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--port", type=int, required=True)
-    parser.add_argument("--expect", choices=("candidate", "base"), default="candidate")
+    parser.add_argument("--expect", choices=("candidate", "base", "results"), default="candidate")
     args = parser.parse_args()
     require(args.root.is_absolute(), "run root must be a fresh absolute path")
     check_loopback_ports(args.port, 1)
@@ -161,7 +164,7 @@ def main():
         standby = fixture.standby(fixture.backup(writer, "base"), "standby", upstream=writer)
         fixture.ready(standby)
         history = standby.data / "pg_wal" / "00000002.history"
-        check = Check(evidence, history, args.expect == "candidate")
+        check = Check(evidence, history, args.expect)
 
         with standby.connection() as a:
             # H-1.  Every connection loads the library outside a block first; arm

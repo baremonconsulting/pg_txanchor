@@ -35,6 +35,7 @@ Run them in this order, with the environment from the lab guide.
 | Reference client with the token report, on its own disposable writer | `python3 lab/verify_report_client.py --root "$LAB_ROOT/report-client" --port 16200` |
 | Another PostgreSQL 19 minor release refuses capture and protected reads | `./lab/verify_unqualified_server.sh` |
 | Lineage matrix | `./lab/verify_lineage.sh` |
+| Paths of the API call check through its remembered results, and a lock on `pg_depend`, on its own writer | `python3 lab/verify_call_cache.py --root "$LAB_ROOT/call-cache" --port 16340` |
 | History digest of timeline 2 across a promotion and changes of the history file, on its own writer and standby | `python3 lab/verify_history_cache.py --root "$LAB_ROOT/history-cache" --port 16300` |
 | Server log scan, after each matrix | `python3 lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json --pg-ref REL_19_0 "$LAB_ROOT"` |
 

@@ -12,6 +12,7 @@
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_authid_d.h"
 #include "catalog/pg_collation_d.h"
+#include "catalog/pg_depend_d.h"
 #include "catalog/pg_opfamily_d.h"
 #include "catalog/pg_proc_d.h"
 #include "catalog/pg_type_d.h"
@@ -24,12 +25,15 @@
 #include "parser/parser.h"
 #include "parser/parsetree.h"
 #include "parser/scansup.h"
+#include "storage/lmgr.h"
+#include "storage/sinval.h"
 #include "tcop/pquery.h"
 #include "tcop/utility.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/fmgrprotos.h"
 #include "utils/guc.h"
+#include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/portal.h"
@@ -247,6 +251,25 @@ static int call_text_next;
 static MemoryContext call_text_context;
 
 /*
+ * The kinds of call that txa_member_call() found for the last functions of
+ * schema txanchor, replaced in turn.  Each entry holds what pg_depend and
+ * pg_proc showed while SharedInvalidMessageCounter was known_calls_counter;
+ * txa_known_call() says when an entry may stand in for them.
+ */
+#define TXA_KNOWN_CALLS 8
+
+typedef struct TxaKnownCall
+{
+    Oid function;               /* InvalidOid while the entry is free */
+    Oid extension;
+    TxaCall kind;
+} TxaKnownCall;
+
+static TxaKnownCall known_calls[TXA_KNOWN_CALLS];
+static int known_call_next;
+static uint64 known_calls_counter;
+
+/*
  * Whether arm found the parameter types of every named prepared statement
  * proved, with no CachedPlanSource other than the unnamed statement's created
  * since (txa_new_plan_sources clears it).  DEALLOCATE and Close only remove
@@ -457,6 +480,132 @@ txa_capture_relation_is_exact(Relation relation, Oid extension_oid)
 }
 
 /*
+ * Which API call a function of schema txanchor makes: the one its name says,
+ * if it is a member of the extension.
+ */
+static TxaCall
+txa_member_call(Oid function, Oid extension)
+{
+    char *name;
+    TxaCall kind = TXA_CALL_OTHER;
+
+    if (getExtensionOfObject(ProcedureRelationId, function) != extension)
+        return TXA_CALL_OTHER;
+    name = get_func_name(function);
+    if (name != NULL)
+    {
+        if (strcmp(name, "arm") == 0)
+            kind = TXA_CALL_ARM;
+        else if (strcmp(name, "capture_write") == 0)
+            kind = TXA_CALL_WRITE;
+        else if (strcmp(name, "take_commit_token") == 0)
+            kind = TXA_CALL_TAKE;
+        pfree(name);
+    }
+    return kind;
+}
+
+static void
+txa_forget_known_calls(void)
+{
+    bool forgot = false;
+
+    for (int i = 0; i < TXA_KNOWN_CALLS; i++)
+    {
+        if (OidIsValid(known_calls[i].function))
+            forgot = true;
+        known_calls[i].function = InvalidOid;
+    }
+    if (forgot)
+        elog(DEBUG2, "pg_txanchor call check: forgot remembered results");
+}
+
+/*
+ * Every change of pg_proc also advances the message counter, except under
+ * debug_discard_caches, which runs the callbacks without messages.  The
+ * callback keeps the remembered calls out of use there too.
+ */
+static void
+txa_known_calls_callback(Datum arg, SysCacheIdentifier cacheid, uint32 hashvalue)
+{
+    txa_forget_known_calls();
+}
+
+/*
+ * txa_member_call(), or the kind of call it found before for the same
+ * function and extension.
+ *
+ * A change of pg_depend sends no catcache invalidation that a callback could
+ * see; it only makes the next catalog scan take a new snapshot.  What a scan
+ * of pg_depend finds is fixed, however, by the invalidation messages that this
+ * backend has accepted when it scans, and opening pg_depend accepts them,
+ * unless the transaction already holds its AccessShareLock (see
+ * LockRelationOid).  A backend that commits a change of pg_depend or pg_proc
+ * queues its messages before it releases its locks and before its client
+ * learns of the commit, and every accepted message advances
+ * SharedInvalidMessageCounter, also a message for another database and a
+ * reset of the queue.  So a remembered kind stands in for the lookup only
+ * where the lookup would accept messages, only while no message has been
+ * accepted since it was found, and never in a transaction that could have
+ * changed the catalogs itself: that needs an XID, which a subtransaction
+ * gets only after its top-level transaction has one.
+ */
+static TxaCall
+txa_known_call(Oid function, Oid extension)
+{
+    uint64 counter;
+    TxaCall kind;
+    TxaKnownCall *entry;
+
+    if (FullTransactionIdIsValid(GetTopFullTransactionIdIfAny()) ||
+        CheckRelationOidLockedByMe(DependRelationId, AccessShareLock, false))
+    {
+        elog(DEBUG2, "pg_txanchor call check: function %u checked without remembered results",
+             function);
+        return txa_member_call(function, extension);
+    }
+
+    /* Accept the messages that opening pg_depend would accept. */
+    AcceptInvalidationMessages();
+    counter = SharedInvalidMessageCounter;
+    if (counter != known_calls_counter)
+    {
+        txa_forget_known_calls();
+        known_calls_counter = counter;
+    }
+    for (int i = 0; i < TXA_KNOWN_CALLS; i++)
+    {
+        if (known_calls[i].function == function && known_calls[i].extension == extension)
+        {
+            elog(DEBUG2, "pg_txanchor call check: function %u from remembered result",
+                 function);
+            return known_calls[i].kind;
+        }
+    }
+
+    kind = txa_member_call(function, extension);
+
+    /*
+     * The lookup can accept messages after its scan of pg_depend, when it
+     * reads pg_proc: what it found need not reflect them.
+     */
+    if (SharedInvalidMessageCounter != counter)
+    {
+        elog(DEBUG2, "pg_txanchor call check: function %u checked, not remembered after an invalidation",
+             function);
+        return kind;
+    }
+    entry = &known_calls[known_call_next];
+    known_call_next = (known_call_next + 1) % TXA_KNOWN_CALLS;
+    entry->function = InvalidOid;
+    entry->extension = extension;
+    entry->kind = kind;
+    entry->function = function;
+    elog(DEBUG2, "pg_txanchor call check: function %u checked and remembered", function);
+    return kind;
+}
+
+/*
  * Recognize a call of the installed API in a plan's target list: one call
  * with constants or external parameters of type text for arguments.  The
  * plan cannot show what parse analysis and the planner ran to produce those
@@ -470,8 +619,6 @@ txa_target_call(List *targetlist)
     ListCell *cell;
     Oid namespace_oid;
     Oid extension_oid;
-    char *name;
-    TxaCall kind = TXA_CALL_OTHER;
 
     if (list_length(targetlist) != 1)
         return TXA_CALL_OTHER;
@@ -497,21 +644,9 @@ txa_target_call(List *targetlist)
     if (!OidIsValid(namespace_oid) || get_func_namespace(call->funcid) != namespace_oid)
         return TXA_CALL_OTHER;
     extension_oid = get_extension_oid("pg_txanchor", true);
-    if (!OidIsValid(extension_oid) ||
-        getExtensionOfObject(ProcedureRelationId, call->funcid) != extension_oid)
+    if (!OidIsValid(extension_oid))
         return TXA_CALL_OTHER;
-    name = get_func_name(call->funcid);
-    if (name != NULL)
-    {
-        if (strcmp(name, "arm") == 0)
-            kind = TXA_CALL_ARM;
-        else if (strcmp(name, "capture_write") == 0)
-            kind = TXA_CALL_WRITE;
-        else if (strcmp(name, "take_commit_token") == 0)
-            kind = TXA_CALL_TAKE;
-        pfree(name);
-    }
-    return kind;
+    return txa_known_call(call->funcid, extension_oid);
 }
 
 static bool
@@ -2146,6 +2281,7 @@ _PG_init(void)
     object_access_hook = txa_object_access;
     RegisterXactCallback(txa_xact_callback, NULL);
     RegisterSubXactCallback(txa_subxact_callback, NULL);
+    CacheRegisterSyscacheCallback(PROCOID, txa_known_calls_callback, (Datum) 0);
 }
 
 Datum

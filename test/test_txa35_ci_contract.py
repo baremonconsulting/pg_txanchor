@@ -21,6 +21,8 @@ class ServerLogScanWorkflowTests(unittest.TestCase):
         runners = ("./lab/verify_exact_capture.sh", "./lab/verify_report_capture.sh",
                    "./lab/verify_replay.sh", "lab/verify_report_client.py", "./lab/verify_lineage.sh",
                    "lab/verify_history_cache.py")
+        self.assertLess(self.ci.index("lab/verify_call_cache.py"),
+                        self.ci.index("lab/verify_history_cache.py"))
         for runner, scan in zip(runners, scans):
             self.assertLess(self.ci.index(runner), scan)
         for scan, runner in zip(scans, runners[1:]):
@@ -64,13 +66,13 @@ class ServerLogScanWorkflowTests(unittest.TestCase):
         self.assertLess(scan, self.ci.rindex(condition, 0, upload))
         self.assertNotIn("steps.lineage.outcome == 'success'", self.ci)
 
-    def test_history_check_evidence_is_scanned_and_uploaded(self):
-        # TXA-52: the check stops at the first wrong result, so its logs matter most then.
-        condition = "if: always() && steps.history_cache.outcome != 'skipped'"
-        scan = self.ci.index('--label "TXA-52 history check"')
-        upload = self.ci.index("name: pg-txanchor-history-cache-evidence")
+    def test_txa52_check_evidence_is_scanned_and_uploaded(self):
+        # TXA-52: a check stops at the first wrong result, so its logs matter most then.
+        condition = "if: always() && steps.txa52_checks.outcome != 'skipped'"
+        scan = self.ci.index('--label "TXA-52 checks"')
+        upload = self.ci.index("name: pg-txanchor-txa52-evidence")
         self.assertEqual(2, self.ci.count(condition))
-        self.assertLess(self.ci.index("./lab/verify_lineage.sh"), self.ci.index("lab/verify_history_cache.py"))
+        self.assertLess(self.ci.index("./lab/verify_lineage.sh"), self.ci.index("lab/verify_call_cache.py"))
         self.assertLess(self.ci.index("lab/verify_history_cache.py"), scan)
         self.assertLess(scan, upload)
 

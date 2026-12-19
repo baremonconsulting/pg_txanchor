@@ -10,6 +10,7 @@
 #include "catalog/namespace.h"
 #include "catalog/objectaccess.h"
 #include "catalog/pg_am_d.h"
+#include "catalog/pg_authid_d.h"
 #include "catalog/pg_collation_d.h"
 #include "catalog/pg_opfamily_d.h"
 #include "catalog/pg_proc_d.h"
@@ -44,7 +45,30 @@ PG_MODULE_MAGIC;
 
 #define TXA_ID_MAX 64
 #define TXA_PAYLOAD_MAX 4096
+
+/* Characters of the longest uint64 or int64, of a uint32 and of an LSN. */
+#define TXA_U64_CHARS 20
+#define TXA_U32_CHARS 10
+#define TXA_LSN_CHARS 17
+
+/*
+ * The longest v2 token: the system identifier, database OID, timeline, full
+ * XID, the start and end of the commit record, its time, the ancestry digest
+ * and the request ID, after the prefix and each followed by a colon but the
+ * last.
+ */
 #define TXA_TOKEN_V2_MAX 232
+StaticAssertDecl(TXA_TOKEN_V2_MAX ==
+                 sizeof("TXA1:v2:exact:") - 1 +
+                 3 * TXA_U64_CHARS + 2 * TXA_U32_CHARS + 2 * TXA_LSN_CHARS +
+                 TXA_ANCESTRY_HEX_LEN + TXA_ID_MAX + 8,
+                 "TXA_TOKEN_V2_MAX must be the length of the longest v2 token");
+
+/* The longest value of pg_txanchor.commit_token: R1:<seq>:<request ID>:<outcome> */
+#define TXA_REPORT_MAX 321
+StaticAssertDecl(TXA_REPORT_MAX ==
+                 sizeof("R1:") - 1 + TXA_U64_CHARS + 1 + TXA_ID_MAX + 1 + TXA_TOKEN_V2_MAX,
+                 "TXA_REPORT_MAX must be the length of the longest reported value");
 
 typedef enum TxaCall
 {
@@ -68,11 +92,18 @@ typedef enum TxaReason
     TXA_REASON_HISTORY
 } TxaReason;
 
+/*
+ * A report arm also records its sequence number and the session user, which
+ * publication compares with the identity at the end of the transaction.
+ */
 typedef struct TxaRequest
 {
     char id[TXA_ID_MAX + 1];
     Oid user_oid;
     Oid extension_oid;
+    bool report;
+    uint64 seq;
+    Oid session_user_oid;
 } TxaRequest;
 
 typedef struct TxaDmlState
@@ -141,6 +172,14 @@ static char *commit_token;
 static config_handle *commit_token_handle;
 static Oid published_user = InvalidOid;
 static Oid published_session = InvalidOid;
+
+/*
+ * The sequence number of the last report arm of this backend.  The first one
+ * draws a random start below 2^52 (txa_arm), so that a value of another
+ * backend pairs with an arm only by chance, and every later one adds one.
+ */
+static uint64 report_seq;
+static bool report_seq_started;
 
 /* A result lives only until the next standalone API call on this backend. */
 static bool lifecycle_ready;
@@ -1020,6 +1059,105 @@ txa_portal_mark_deleted(void *arg)
     portal_mark = NULL;
 }
 
+/*
+ * Writes the outcome that take returns for a result, a token or UNAVAILABLE
+ * and the reason, into buf, which holds size bytes, and returns its length,
+ * or -1 if it does not fit.  take and publication both call this, and
+ * publication runs at the end of a message, after the client may have
+ * received the CommandComplete of COMMIT, so it allocates nothing and raises
+ * no error.
+ */
+static int
+txa_format_outcome(const TxaResult *taken, char *buf, size_t size)
+{
+    int length;
+
+    /* txa_request_id admits no colon, so the first three of a value split it. */
+    Assert(strchr(taken->request.id, ':') == NULL);
+    if (taken->reason != TXA_REASON_NONE)
+        length = snprintf(buf, size, "UNAVAILABLE:%s", txa_reason_name(taken->reason));
+    else if (taken->token_v2)
+        length = snprintf(buf, size,
+                          "TXA1:v2:exact:" UINT64_FORMAT ":%u:%u:" UINT64_FORMAT
+                          ":%X/%X:%X/%X:" INT64_FORMAT ":%s:%s",
+                          taken->system_identifier, taken->database_oid, taken->timeline,
+                          U64FromFullTransactionId(taken->full_xid),
+                          LSN_FORMAT_ARGS(taken->commit_start),
+                          LSN_FORMAT_ARGS(taken->commit_end),
+                          taken->commit_time, taken->ancestry, taken->request.id);
+    else
+        length = snprintf(buf, size,
+                          "TXA1:v1:exact:" UINT64_FORMAT ":%u:%u:" UINT64_FORMAT ":%X/%X:%s",
+                          taken->system_identifier, taken->database_oid, taken->timeline,
+                          U64FromFullTransactionId(taken->full_xid),
+                          LSN_FORMAT_ARGS(taken->commit_end), taken->request.id);
+    if (length < 0 || (size_t) length >= size)
+        return -1;
+    return length;
+}
+
+/*
+ * Sets pg_txanchor.commit_token to value, visible to the given user and
+ * session user only, or to no identity if the value is empty or the set
+ * fails.  Every set uses the same source: a lower one would leave a published
+ * value in place, and a higher one would change only the reset value of every
+ * later set.  PGC_S_OVERRIDE also keeps the value out of the GUC stack, so a
+ * rollback leaves it.  The end of a message passes WARNING and holds
+ * interrupts, since there nothing may raise an error and a WARNING checks for
+ * interrupts.
+ */
+static void
+txa_set_commit_token(const char *value, Oid user, Oid session, int elevel)
+{
+    Assert(elevel >= ERROR || InterruptHoldoffCount > 0);
+    published_user = InvalidOid;
+    published_session = InvalidOid;
+    if (set_config_with_handle("pg_txanchor.commit_token", commit_token_handle, value,
+                               PGC_INTERNAL, PGC_S_OVERRIDE, BOOTSTRAP_SUPERUSERID,
+                               GUC_ACTION_SET, true, elevel, false) > 0 &&
+        value[0] != '\0')
+    {
+        published_user = user;
+        published_session = session;
+    }
+}
+
+/*
+ * Publishes the outcome of a transaction armed with report at the end of the
+ * message that ended it; PostgresMain reports the parameter to the client
+ * with the ReadyForQuery that follows.  The outcome is consumed in any case.
+ * If the user or the session user is no longer the one that armed, the value
+ * is empty, so that no other identity sees the outcome and the client finds
+ * no token.  The value is formatted on the stack; only the copy that
+ * set_config makes can fail, with a WARNING, and then the client finds the
+ * previous value, whose sequence number is not its own.
+ */
+static void
+txa_publish(void)
+{
+    TxaResult published = result;
+    char value[TXA_REPORT_MAX + 1];
+
+    HOLD_INTERRUPTS();
+    txa_clear_result();
+    if (GetOuterUserId() != published.request.user_oid ||
+        GetSessionUserId() != published.request.session_user_oid)
+        value[0] = '\0';
+    else
+    {
+        int prefix = snprintf(value, sizeof(value), "R1:" UINT64_FORMAT ":%s:",
+                              published.request.seq, published.request.id);
+
+        /* Give the outcome the room that take gives it. */
+        Assert(prefix > 0 && sizeof(value) - prefix >= TXA_TOKEN_V2_MAX + 1);
+        if (txa_format_outcome(&published, value + prefix, TXA_TOKEN_V2_MAX + 1) < 0)
+            strlcpy(value + prefix, "UNAVAILABLE:COMMIT_LINKAGE_UNPROVED", TXA_TOKEN_V2_MAX + 1);
+    }
+    txa_set_commit_token(value, published.request.user_oid,
+                         published.request.session_user_oid, WARNING);
+    RESUME_INTERRUPTS();
+}
+
 static void
 txa_watch_next_message(void)
 {
@@ -1043,6 +1181,9 @@ txa_message_end(void *arg)
     if (IsTransactionState())
         capture.open_after_message = true;
     message_folded = false;
+    /* The accounting above may have discarded the outcome: publish after it. */
+    if (result.pending && result.request.report)
+        txa_publish();
     txa_watch_next_message();
 }
 
@@ -1949,27 +2090,30 @@ pg_txanchor_probe_version(PG_FUNCTION_ARGS)
 }
 
 /*
- * Whether an outcome published at the end of the message that ends the
- * transaction would reach the client.  Publication does not exist yet, so a
- * report arm arms nothing.
+ * Whether the end of the message that ends a transaction armed now would
+ * publish its outcome: only while the message watch runs, which
+ * txa_observe_message starts in a regular backend only, and only where the
+ * parameter exists.
  */
 static bool
 txa_report_ready(void)
 {
-    return false;
+    return message_watch_live && commit_token_handle != NULL;
 }
 
 /*
  * arm(text, text) checks the request ID, then the delivery, then everything
  * that arm(text) checks before HISTORY_UNKNOWN, then whether the outcome can
- * be delivered.  The delivery checks come before arm writes to the capture
- * state, so a refused report arm leaves nothing behind.
+ * be delivered, and draws the start of the sequence numbers on its first use.
+ * All of that comes before arm writes to the capture state, so a refused
+ * report arm leaves nothing behind and takes no sequence number.
  */
 static Datum
 txa_arm(FunctionCallInfo fcinfo, bool application_dml, bool token_v2, bool report)
 {
     char *id = txa_request_id(PG_GETARG_DATUM(0));
     Oid extension_oid;
+    uint64 seq = 0;
 
     if (report && strcmp(text_to_cstring(PG_GETARG_TEXT_PP(1)), "report") != 0)
         PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:TOKEN_DELIVERY"));
@@ -2000,8 +2144,23 @@ txa_arm(FunctionCallInfo fcinfo, bool application_dml, bool token_v2, bool repor
     extension_oid = get_extension_oid("pg_txanchor", false);
     if (application_dml && XLogRecPtrIsValid(XactLastRecEnd))
         PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS"));
-    if (report && !txa_report_ready())
-        PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:TOKEN_DELIVERY"));
+    if (report)
+    {
+        if (!txa_report_ready())
+            PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:TOKEN_DELIVERY"));
+
+        /*
+         * Drawn here, not in _PG_init: under shared_preload_libraries every
+         * backend would inherit the postmaster's start.  Below 2^52 every
+         * number is exact in a double, for a client that converts it anyway.
+         */
+        if (report_seq_started)
+            seq = report_seq + 1;
+        else if (pg_strong_random(&seq, sizeof(seq)))
+            seq >>= 12;
+        else
+            PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:TOKEN_DELIVERY"));
+    }
 
     capture.request.extension_oid = extension_oid;
     if (token_v2)
@@ -2011,12 +2170,24 @@ txa_arm(FunctionCallInfo fcinfo, bool application_dml, bool token_v2, bool repor
             PG_RETURN_TEXT_P(cstring_to_text("UNSUPPORTED:HISTORY_UNKNOWN"));
     }
     capture.request.user_oid = GetOuterUserId();
+    capture.request.session_user_oid = GetSessionUserId();
     strlcpy(capture.request.id, id, sizeof(capture.request.id));
     capture.observed_end = XactLastRecEnd;
     capture.application_dml = application_dml;
     capture.token_v2 = token_v2;
+    if (!report)
+    {
+        capture.armed = true;
+        PG_RETURN_TEXT_P(cstring_to_text("ARMED"));
+    }
+
+    /* The number is used once, even if the reply below fails. */
+    capture.request.report = true;
+    capture.request.seq = seq;
+    report_seq = seq;
+    report_seq_started = true;
     capture.armed = true;
-    PG_RETURN_TEXT_P(cstring_to_text("ARMED"));
+    PG_RETURN_TEXT_P(cstring_to_text(psprintf("ARMED:" UINT64_FORMAT, seq)));
 }
 
 Datum
@@ -2138,7 +2309,8 @@ pg_txanchor_take_commit_token(PG_FUNCTION_ARGS)
 {
     char *id = txa_request_id(PG_GETARG_DATUM(0));
     TxaResult taken = result;
-    char *token;
+    char outcome[TXA_TOKEN_V2_MAX + 1];
+    int length;
 
     txa_clear_result();
     if (!taken.pending)
@@ -2148,30 +2320,8 @@ pg_txanchor_take_commit_token(PG_FUNCTION_ARGS)
     if (strcmp(taken.request.id, id) != 0 || taken.request.user_oid != GetOuterUserId() ||
         taken.request.extension_oid != get_extension_oid("pg_txanchor", true))
         PG_RETURN_TEXT_P(cstring_to_text("UNAVAILABLE:REQUEST_MISMATCH"));
-    if (taken.reason != TXA_REASON_NONE)
-        token = psprintf("UNAVAILABLE:%s", txa_reason_name(taken.reason));
-    else if (taken.token_v2)
-    {
-        char encoded[TXA_TOKEN_V2_MAX + 1];
-        int size;
-
-        size = snprintf(encoded, sizeof(encoded),
-                        "TXA1:v2:exact:" UINT64_FORMAT ":%u:%u:" UINT64_FORMAT
-                        ":%X/%X:%X/%X:" INT64_FORMAT ":%s:%s",
-                        taken.system_identifier, taken.database_oid, taken.timeline,
-                        U64FromFullTransactionId(taken.full_xid),
-                        LSN_FORMAT_ARGS(taken.commit_start), LSN_FORMAT_ARGS(taken.commit_end),
-                        taken.commit_time, taken.ancestry, taken.request.id);
-        if (size < 0 || size >= sizeof(encoded))
-            PG_RETURN_TEXT_P(cstring_to_text("UNAVAILABLE:COMMIT_LINKAGE_UNPROVED"));
-        PG_RETURN_TEXT_P(cstring_to_text_with_len(encoded, size));
-    }
-    else
-        token = psprintf("TXA1:v1:exact:" UINT64_FORMAT ":%u:%u:" UINT64_FORMAT
-                         ":%X/%X:%s",
-                         taken.system_identifier, taken.database_oid, taken.timeline,
-                         U64FromFullTransactionId(taken.full_xid),
-                         LSN_FORMAT_ARGS(taken.commit_end), taken.request.id);
-
-    PG_RETURN_TEXT_P(cstring_to_text(token));
+    length = txa_format_outcome(&taken, outcome, sizeof(outcome));
+    if (length < 0)
+        PG_RETURN_TEXT_P(cstring_to_text("UNAVAILABLE:COMMIT_LINKAGE_UNPROVED"));
+    PG_RETURN_TEXT_P(cstring_to_text_with_len(outcome, length));
 }

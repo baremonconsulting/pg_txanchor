@@ -88,6 +88,8 @@ pq.PQresultErrorMessage.restype = ctypes.c_char_p
 pq.PQresultErrorMessage.argtypes = [ctypes.c_void_p]
 pq.PQntuples.restype = ctypes.c_int
 pq.PQntuples.argtypes = [ctypes.c_void_p]
+pq.PQnfields.restype = ctypes.c_int
+pq.PQnfields.argtypes = [ctypes.c_void_p]
 pq.PQgetvalue.restype = ctypes.c_char_p
 pq.PQgetvalue.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
 pq.PQclear.argtypes = [ctypes.c_void_p]
@@ -206,6 +208,16 @@ class Session:
         """Call a function with a FunctionCall message through PQfn.  An int
         argument is sent as a 4-byte integer and a str as text.  Return the
         result bytes, or None for a null result."""
+        res, out, size = self.function_call(function, args)
+        self.check(step, res)
+        return out.raw[:size.value] if size.value >= 0 else None
+
+    def fastpath_error(self, step, function, args=()):
+        """Call a function through PQfn like fastpath, expecting an error; return
+        the first line of the error."""
+        return self.error_line(step, self.function_call(function, args)[0])
+
+    def function_call(self, function, args):
         blocks = (PQArgBlock * max(len(args), 1))()
         keep = []
         for block, arg in zip(blocks, args):
@@ -219,10 +231,34 @@ class Session:
         # PQfn copies the whole result into this buffer; every result here is short.
         out = ctypes.create_string_buffer(256)
         size = ctypes.c_int(0)
-        self.check(step, pq.PQfn(self.conn, function,
-                                 ctypes.cast(out, ctypes.POINTER(ctypes.c_int)),
-                                 ctypes.byref(size), 0, blocks, len(args)))
-        return out.raw[:size.value] if size.value >= 0 else None
+        res = pq.PQfn(self.conn, function, ctypes.cast(out, ctypes.POINTER(ctypes.c_int)),
+                      ctypes.byref(size), 0, blocks, len(args))
+        return res, out, size
+
+    def error(self, step, sql):
+        """Run a simple-protocol statement that must fail; return the first line
+        of the error."""
+        return self.error_line(step, pq.PQexec(self.conn, sql.encode()))
+
+    def error_line(self, step, res):
+        status = pq.PQresStatus(pq.PQresultStatus(res)).decode()
+        message = pq.PQresultErrorMessage(res).decode(errors="replace").strip()
+        pq.PQclear(res)
+        if status != "PGRES_FATAL_ERROR":
+            fail(step, "expected an error, got " + status)
+        return message.splitlines()[0]
+
+    def row(self, step, sql):
+        """Every column of the one row of a simple-protocol query."""
+        res = pq.PQexec(self.conn, sql.encode())
+        status = pq.PQresStatus(pq.PQresultStatus(res)).decode()
+        if status != "PGRES_TUPLES_OK" or pq.PQntuples(res) != 1:
+            message = pq.PQresultErrorMessage(res).decode(errors="replace").strip()
+            pq.PQclear(res)
+            fail(step, "%s %s" % (status, message))
+        values = [pq.PQgetvalue(res, 0, i).decode() for i in range(pq.PQnfields(res))]
+        pq.PQclear(res)
+        return values
 
     def oid(self, step, regprocedure):
         """The OID of a function, looked up by a simple-protocol statement."""
@@ -1330,6 +1366,279 @@ def report_connect_option(s):
         s.parameter("pg_txanchor.commit_token"), other_status)
 
 
+REPORT = "pg_txanchor.commit_token"
+XID_PROBE = "SELECT pg_catalog.pg_current_xact_id_if_assigned()"
+
+
+def negotiate(s):
+    """Rule 1 of the report contract (design 4.8): before the first use, outside a
+    transaction, ask for the capability and the privilege in one statement,
+    which also loads the library."""
+    capabilities, allowed = s.row(
+        "negotiate", "SELECT txanchor.capabilities(), pg_catalog.has_function_privilege("
+        "pg_catalog.to_regprocedure('txanchor.arm(text, text)'), 'EXECUTE')")
+    return "token-report" in capabilities.split() and allowed == "t"
+
+
+def report_outcome(value, armed, request):
+    """Rules 2 and 4 of the report contract: only an arm that returned ARMED:<seq>
+    armed the transaction, and only a value R1:<seq>:<request ID>:<outcome> whose
+    sequence number and request ID equal the client's own, compared as strings,
+    is its outcome.  Anything else, an empty value included, means no token."""
+    if armed is None or not armed.startswith("ARMED:") or value is None:
+        return None
+    fields = value.split(":", 3)
+    if (len(fields) != 4 or fields[0] != "R1" or fields[1] != armed[len("ARMED:"):] or
+            fields[2] != request):
+        return None
+    return fields[3]
+
+
+def describe(outcome, request=None, xid=None):
+    """An outcome as the cases print it: EXACT for a v2 token whose request ID,
+    and XID when the client knows it, are its own; the refusal otherwise; none
+    for no token."""
+    if outcome is None:
+        return "none"
+    fields = outcome.split(":")
+    if fields[:3] != ["TXA1", "v2", "exact"]:
+        return outcome
+    if (request is not None and fields[-1] != request) or (xid is not None and fields[6] != xid):
+        return "FOREIGN:" + outcome
+    return "EXACT"
+
+
+def kind(armed):
+    """ARMED for an arm that returned ARMED and a sequence number, else the reply."""
+    if armed is not None and armed.startswith("ARMED:"):
+        number = armed[len("ARMED:"):]
+        if number.isdigit() and (number == "0" or number[0] != "0"):
+            return "ARMED"
+    return armed
+
+
+def sequence(armed):
+    if kind(armed) != "ARMED":
+        fail("sequence", "no sequence number in %r" % armed)
+    return int(armed[len("ARMED:"):])
+
+
+def warm_report(s, request, extended=False):
+    """One whole capture armed with report, so that no cold catalogue lookup of
+    this new backend writes WAL in the armed transaction that a case checks."""
+    s.simple("warm begin", "BEGIN")
+    if extended:
+        s.extended("warm arm", "SELECT txanchor.arm($1, $2)", [request, "report"])
+    else:
+        s.simple("warm arm", "SELECT txanchor.arm('%s', 'report')" % request)
+    s.extended("warm write", "SELECT txanchor.capture_write($1, $2, $3)",
+               [request, "op", "payload"])
+    s.simple("warm commit", "COMMIT")
+
+
+def report_rollback(s, request):
+    """BEGIN, arm with report and ROLLBACK; return arm's reply."""
+    s.simple("begin", "BEGIN")
+    armed = s.simple("arm", "SELECT txanchor.arm('%s', 'report')" % request)
+    s.simple("rollback", "ROLLBACK")
+    return armed
+
+
+def report_simple(s):
+    """TXA-44 T5 and T13: the simple protocol.  The client reads its outcome
+    from the ParameterStatus that precedes COMMIT's ReadyForQuery; take then
+    finds nothing."""
+    negotiated = negotiate(s)
+    warm_report(s, "rp-simple-warm")
+    request = "rp-simple"
+    s.simple("begin", "BEGIN")
+    armed = s.simple("arm", "SELECT txanchor.arm('%s', 'report')" % request)
+    written = s.simple("write", "SELECT txanchor.capture_write('%s', 'op', 'payload')" % request)
+    xid = s.simple("xid", XID_PROBE)
+    s.simple("commit", "COMMIT")
+    outcome = report_outcome(s.parameter(REPORT), armed, request)
+    taken = s.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+    return "negotiated=%s arm=%s write=%s outcome=%s take=%s" % (
+        negotiated, kind(armed), written, describe(outcome, request, xid), taken)
+
+
+def report_extended(s):
+    """TXA-44 T6 and T15: every statement over the extended protocol with a
+    Sync of its own, a committed transaction and then a rolled back one."""
+    negotiated = negotiate(s)
+    warm_report(s, "rp-extended-warm", extended=True)
+    request = "rp-extended"
+    s.extended("begin", "BEGIN", [])
+    armed = s.extended("arm", "SELECT txanchor.arm($1, $2)", [request, "report"])
+    s.extended("write", "SELECT txanchor.capture_write($1, $2, $3)", [request, "op", "payload"])
+    xid = s.extended("xid", XID_PROBE, [])
+    s.extended("commit", "COMMIT", [])
+    committed = describe(report_outcome(s.parameter(REPORT), armed, request), request, xid)
+    request = "rp-extended-rollback"
+    s.extended("begin", "BEGIN", [])
+    armed = s.extended("arm", "SELECT txanchor.arm($1, $2)", [request, "report"])
+    s.extended("rollback", "ROLLBACK", [])
+    rolled_back = describe(report_outcome(s.parameter(REPORT), armed, request))
+    return "negotiated=%s commit=%s rollback=%s" % (negotiated, committed, rolled_back)
+
+
+def report_sends(request):
+    return [send_params("BEGIN", []),
+            send_params("SELECT txanchor.arm($1, $2)", [request, "report"]),
+            send_params("SELECT txanchor.capture_write($1, $2, $3)", [request, "op", "payload"]),
+            send_params(XID_PROBE, []),
+            send_params("COMMIT", [])]
+
+
+def report_pipeline(s):
+    """TXA-44 T6: BEGIN, arm, the write, the XID probe and COMMIT in one pipeline
+    segment; the outcome arrives with the ReadyForQuery of the one Sync."""
+    negotiated = negotiate(s)
+    warm_report(s, "rp-pipeline-warm", extended=True)
+    request = "rp-pipeline"
+    values = s.pipeline("pipeline", report_sends(request))
+    outcome = report_outcome(s.parameter(REPORT), values[1], request)
+    return "negotiated=%s arm=%s outcome=%s" % (negotiated, kind(values[1]),
+                                                describe(outcome, request, values[3]))
+
+
+def report_two_before_sync(s):
+    """TXA-44 T9: two armed transactions before one Sync.  Only the second
+    outcome reaches the client; for the first arm the value belongs to another
+    arm, so it has no token."""
+    negotiate(s)
+    warm_report(s, "rp-two-warm", extended=True)
+    first, second = "rp-two-first", "rp-two-second"
+    values = s.pipeline("pipeline", report_sends(first) + report_sends(second))
+    value = s.parameter(REPORT)
+    return "first=%s second=%s" % (
+        describe(report_outcome(value, values[1], first), first, values[3]),
+        describe(report_outcome(value, values[6], second), second, values[8]))
+
+
+def report_pipeline_take(s):
+    """TXA-44 T12: take after COMMIT in the same pipeline segment.  The end of
+    COMMIT's message published the outcome and consumed it, so take finds
+    nothing, and the outcome arrives with the Sync."""
+    negotiate(s)
+    warm_report(s, "rp-pipeline-take-warm", extended=True)
+    request = "rp-pipeline-take"
+    values = s.pipeline("pipeline", report_sends(request) + [
+        send_params("SELECT txanchor.take_commit_token($1)", [request])])
+    outcome = report_outcome(s.parameter(REPORT), values[1], request)
+    return "take=%s outcome=%s" % (values[5], describe(outcome, request, values[3]))
+
+
+def report_fastpath_arm(s):
+    """TXA-44 T17: arm(text, text) through a FunctionCall message is not a
+    controlled call, as for arm(text) since TXA-31: it arms nothing, takes no
+    sequence number and publishes nothing."""
+    negotiate(s)
+    arm = s.oid("arm oid", "txanchor.arm(pg_catalog.text, pg_catalog.text)")
+    before = report_rollback(s, "rp-fastpath-before")
+    value = s.parameter(REPORT)
+    s.simple("begin", "BEGIN")
+    called = s.fastpath("fastpath arm", arm, ["rp-fastpath", "report"]).decode()
+    s.simple("rollback", "ROLLBACK")
+    unchanged = s.parameter(REPORT) == value
+    after = report_rollback(s, "rp-fastpath-after")
+    return "fastpath=%s unchanged=%s step=%d" % (called, unchanged,
+                                                 sequence(after) - sequence(before))
+
+
+def report_fastpath_in_block(s):
+    """TXA-44 T38: a FunctionCall in an armed block counts as a statement of its
+    own, so COMMIT publishes the paired refusal.  A FunctionCall that fails
+    aborts the block; the end of its message publishes ABORTED, which the client
+    reads at the ReadyForQuery that ends the call."""
+    negotiate(s)
+    warm_report(s, "rp-fastpath-warm")
+    pid = s.oid("pid oid", "pg_catalog.pg_backend_pid()")
+    divide = s.oid("divide oid", "pg_catalog.int4div(integer, integer)")
+    request = "rp-fastpath-call"
+    s.simple("begin", "BEGIN")
+    armed = s.simple("arm", "SELECT txanchor.arm('%s', 'report')" % request)
+    s.simple("write", "SELECT txanchor.capture_write('%s', 'op', 'payload')" % request)
+    s.fastpath("fastpath", pid)
+    s.simple("commit", "COMMIT")
+    called = describe(report_outcome(s.parameter(REPORT), armed, request))
+    request = "rp-fastpath-error"
+    s.simple("begin", "BEGIN")
+    armed = s.simple("arm", "SELECT txanchor.arm('%s', 'report')" % request)
+    error = s.fastpath_error("fastpath error", divide, [1, 0])
+    failed = describe(report_outcome(s.parameter(REPORT), armed, request))
+    s.simple("rollback", "ROLLBACK")
+    return "call=%s error=%s/%s" % (called, error, failed)
+
+
+def report_late_load(s):
+    """TXA-44 T4: arm(text, text) that loads the library inside a block refuses
+    with LATE_LOAD, as arm(text) does, and publishes nothing; the next block
+    arms."""
+    s.simple("begin", "BEGIN")
+    late = s.simple("arm", "SELECT txanchor.arm('rp-late', 'report')")
+    s.simple("rollback", "ROLLBACK")
+    status = s.parameter(REPORT)
+    request = "rp-late-next"
+    armed = report_rollback(s, request)
+    return "late=%s status=%s next=%s outcome=%s" % (
+        late, status, kind(armed), describe(report_outcome(s.parameter(REPORT), armed, request)))
+
+
+def report_identity_change(s):
+    """TXA-44 T18: a transaction armed with report that sets the role or the
+    session user for good publishes an empty value, so the client has no token,
+    and take finds nothing.  A rolled back report arm first publishes a value,
+    so that the empty one is reported."""
+    negotiate(s)
+    warm_report(s, "rp-identity-warm")
+    session_user = s.simple("session user", "SELECT session_user")
+    shown = []
+    for setting, restore in (("role", "none"), ("session_authorization", session_user)):
+        request = "rp-identity-" + setting.replace("_", "-")
+        report_rollback(s, request + "-before")
+        s.simple("begin", "BEGIN")
+        armed = s.simple("arm", "SELECT txanchor.arm('%s', 'report')" % request)
+        s.simple("write", "SELECT txanchor.capture_write('%s', 'op', 'payload')" % request)
+        s.extended("set", "SELECT pg_catalog.set_config($1, $2, false)",
+                   [setting, "regress_txa_report_user"])
+        s.simple("commit", "COMMIT")
+        value = s.parameter(REPORT)
+        s.extended("restore", "SELECT pg_catalog.set_config($1, $2, false)", [setting, restore])
+        taken = s.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+        shown.append("%s=%r/%s/%s" % (setting, value,
+                                      describe(report_outcome(value, armed, request)), taken))
+    return " ".join(shown)
+
+
+def report_commit_failure(s):
+    """TXA-44 T32: a COMMIT that fails on a deferred foreign key aborts the
+    transaction; the end of its message publishes the paired ABORTED."""
+    negotiate(s)
+    warm_report(s, "rp-commit-failure-warm")
+    request = "rp-commit-failure"
+    s.simple("begin", "BEGIN")
+    armed = s.simple("arm", "SELECT txanchor.arm('%s', 'report')" % request)
+    s.simple("insert", "INSERT INTO rp_child VALUES (2, 2)")
+    error = s.error("commit", "COMMIT")
+    return "commit=%s outcome=%s" % (
+        error, describe(report_outcome(s.parameter(REPORT), armed, request)))
+
+
+def report_walsender(s):
+    """TXA-44 T34: a logical walsender runs SQL without the message watch, so
+    arm(text, text) refuses before it arms anything; arm(text) arms as before."""
+    negotiate(s)
+    s.simple("begin", "BEGIN")
+    report = s.simple("arm", "SELECT txanchor.arm('rp-walsender', 'report')")
+    s.simple("rollback", "ROLLBACK")
+    s.simple("begin", "BEGIN")
+    armed = s.simple("arm take", "SELECT txanchor.arm('rp-walsender-take')")
+    s.simple("rollback", "ROLLBACK")
+    taken = s.simple("take", "SELECT txanchor.take_commit_token('rp-walsender-take')")
+    return "report=%s status=%s take_mode=%s/%s" % (report, s.parameter(REPORT), armed, taken)
+
+
 CASES = {
     "empty-before-begin": lambda s: before_begin(s, "", [INETOID]),
     "comment-before-begin": lambda s: before_begin(s, "/* only a comment */", [INETOID]),
@@ -1418,12 +1727,24 @@ CASES = {
     "long-call-texts": long_call_texts,
     "report-unreported-take": report_unreported_take,
     "report-connect-option": report_connect_option,
+    "report-simple": report_simple,
+    "report-extended": report_extended,
+    "report-pipeline": report_pipeline,
+    "report-two-before-sync": report_two_before_sync,
+    "report-pipeline-take": report_pipeline_take,
+    "report-fastpath-arm": report_fastpath_arm,
+    "report-fastpath-in-block": report_fastpath_in_block,
+    "report-late-load": report_late_load,
+    "report-identity-change": report_identity_change,
+    "report-commit-failure": report_commit_failure,
+    "report-walsender": report_walsender,
 }
 
 # Cases that connect with extra connection parameters.
 CONNECT_OPTIONS = {
     "report-connect-option":
         "options='-c pg_txanchor.commit_token=R1:1:forged:TXA1 -c pg_txanchor.other=1'",
+    "report-walsender": "replication=database",
 }
 
 # Cases whose messages go to the socket directly need a connection without encryption.

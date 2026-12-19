@@ -2011,6 +2011,14 @@ txa_xact_callback(XactEvent event, void *arg)
     else if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT ||
              event == XACT_EVENT_PREPARE)
     {
+        /*
+         * The outcome of the transaction is decided, so nothing here may
+         * allocate or raise an error.  Checked builds hold a critical section
+         * to make either fail loudly.
+         */
+#ifdef USE_ASSERT_CHECKING
+        START_CRIT_SECTION();
+#endif
         /* Deferred triggers report their functions while COMMIT runs. */
         message_folded = false;
         txa_clear_result();
@@ -2030,6 +2038,9 @@ txa_xact_callback(XactEvent event, void *arg)
         }
         memset(&capture, 0, sizeof(capture));
         lifecycle_ready = true;
+#ifdef USE_ASSERT_CHECKING
+        END_CRIT_SECTION();
+#endif
     }
 }
 

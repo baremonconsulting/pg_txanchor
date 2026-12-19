@@ -17,17 +17,19 @@ class ServerLogScanWorkflowTests(unittest.TestCase):
 
     def test_server_logs_are_scanned_after_each_matrix(self):
         scans = [match.start() for match in re.finditer(r"python3 lab/scan_server_logs\.py", self.ci)]
-        self.assertEqual(3, len(scans))
-        runners = ("./lab/verify_exact_capture.sh", "./lab/verify_replay.sh", "./lab/verify_lineage.sh")
+        self.assertEqual(5, len(scans))
+        runners = ("./lab/verify_exact_capture.sh", "./lab/verify_report_capture.sh",
+                   "./lab/verify_replay.sh", "lab/verify_report_client.py", "./lab/verify_lineage.sh")
         for runner, scan in zip(runners, scans):
             self.assertLess(self.ci.index(runner), scan)
-        self.assertLess(scans[0], self.ci.index("make installcheck"))
-        # The lab servers keep writing until they stop, so the second scan follows the stop.
-        self.assertLess(self.ci.index("./lab/stop_lab.sh"), scans[1])
-        self.assertLess(scans[1], self.ci.index("./lab/verify_lineage.sh"))
+        for scan, runner in zip(scans, runners[1:]):
+            self.assertLess(scan, self.ci.index(runner))
+        self.assertLess(scans[1], self.ci.index("make installcheck"))
+        # The lab servers keep writing until they stop, so the third scan follows the stop.
+        self.assertLess(self.ci.index("./lab/stop_lab.sh"), scans[2])
         self.assertIn("if: always() && steps.lab.outcome != 'skipped'", self.ci)
-        self.assertEqual(3, self.ci.count("--known-issues lab/known_server_log_issues.json"))
-        self.assertEqual(3, self.ci.count('--pg-ref "$PG_TAG"'))
+        self.assertEqual(5, self.ci.count("--known-issues lab/known_server_log_issues.json"))
+        self.assertEqual(5, self.ci.count('--pg-ref "$PG_TAG"'))
 
     def test_lab_evidence_is_uploaded_with_complete_server_logs(self):
         upload = self.ci.index("name: pg-txanchor-lab-evidence")

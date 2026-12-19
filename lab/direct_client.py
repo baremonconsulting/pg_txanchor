@@ -14,6 +14,7 @@ from lineage import (
     COVERED, TOKEN_LIMIT, HistoryError, Observation, Point, TokenError, ancestry_digest,
     coverage, eligibility, parse_exact_token, parse_history, parse_lsn, release,
 )
+import token_report
 
 REQUEST = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 READ_SNAPSHOT = {
@@ -118,6 +119,7 @@ class DirectSession:
         self._endpoint = endpoint
         self._database = declaration.database
         self._writer = writer
+        self._report = None
         connection.autocommit = True
         if not connection.info.ssl_in_use:
             raise Refusal("AUTHORITY_UNKNOWN")
@@ -275,23 +277,49 @@ class DirectSession:
                 return ReadResult("TOPOLOGY_CHANGED")
             return ReadResult("HISTORY_UNKNOWN")
 
-    def capture(self, request, operation, payload="txa4-receipt"):
-        """Take one exact token for an explicitly armed write on the owned session."""
+    def _report_delivery(self):
+        """Whether this session may arm with report delivery, asked once while
+        the session is idle (rule 1).  A server or role without it stays with
+        take."""
+        if self._report is None:
+            self._idle()
+            capabilities, allowed = _send(self._bound(), token_report.NEGOTIATE_SQL)
+            self._report = token_report.report_supported(capabilities, allowed)
+            self._phase("negotiated", capabilities=capabilities, allowed=allowed,
+                        report=self._report)
+        return self._report
+
+    def capture(self, request, operation, payload="txa4-receipt", *, delivery="take"):
+        """Take one exact token for an explicitly armed write on the owned session.
+
+        With delivery "report" the token arrives as the reported parameter
+        pg_txanchor.commit_token with COMMIT's ReadyForQuery, if the server and
+        role offer it; the client pairs it with its own arm by sequence number
+        and request ID, compared as strings (design 4.8)."""
         if not self._writer:
             return CaptureResult("UNSUPPORTED")
         if not isinstance(request, str) or not REQUEST.fullmatch(request):
             return CaptureResult("INVALID_TOKEN")
+        if delivery not in ("take", "report"):
+            return CaptureResult("UNSUPPORTED")
         commit_sent = committed = write_started = False
         try:
             self._idle()
             policy = self._policy()
             self._require_identity(_identity_fields(_send(self._bound(), IDENTITY_SQL)))
             _send(self._bound(), "SELECT txanchor.probe_version()")
+            report = delivery == "report" and self._report_delivery()
             _send(self._bound(), "BEGIN")
             write_started = True
-            armed, = _send(self._bound(), "SELECT txanchor.arm(%s)", request)
-            if armed != "ARMED":
-                raise Refusal(armed)
+            if report:
+                armed, = _send(self._bound(), token_report.ARM_SQL, request)
+                sequence = token_report.armed_sequence(armed)
+                if sequence is None:
+                    raise Refusal(armed)
+            else:
+                armed, = _send(self._bound(), "SELECT txanchor.arm(%s)", request)
+                if armed != "ARMED":
+                    raise Refusal(armed)
             captured, = _send(self._bound(), "SELECT txanchor.capture_write(%s, %s, %s)",
                               request, operation, payload)
             if captured != "CAPTURED":
@@ -302,12 +330,23 @@ class DirectSession:
             _send(self._bound(), "COMMIT")
             committed = True
             self._idle()
-            self._phase("before_take", request=request, xid=int(xid))
-            self._same_policy(policy)
-            # The capture API consumes its result in the first statement after COMMIT.
-            token, = _send(self._bound(), "SELECT txanchor.take_commit_token(%s)", request)
+            if report:
+                # libpq has read the value with COMMIT's ReadyForQuery.
+                value = self._bound().get_parameter_status(token_report.PARAMETER)
+                self._phase("reported", request=request, xid=int(xid), sequence=sequence,
+                            value=value)
+                self._same_policy(policy)
+                token = token_report.reported_outcome(value, sequence, request)
+                if token is None:
+                    raise Refusal("NO_TOKEN")
+            else:
+                self._phase("before_take", request=request, xid=int(xid))
+                self._same_policy(policy)
+                # The capture API consumes its result in the first statement after COMMIT.
+                token, = _send(self._bound(), "SELECT txanchor.take_commit_token(%s)", request)
             if token.startswith("UNAVAILABLE:"):
-                self._phase("take_refused", request=request, outcome=token)
+                self._phase("report_refused" if report else "take_refused", request=request,
+                            outcome=token)
                 raise Refusal(token)
             self._require_identity(_identity_fields(_send(self._bound(), IDENTITY_SQL)))
             anchor = parse_exact_token(token)

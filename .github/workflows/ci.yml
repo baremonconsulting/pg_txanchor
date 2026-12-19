@@ -48,6 +48,7 @@ jobs:
           echo "LAB_ROOT=$RUNNER_TEMP/pg-txanchor-lab" >> "$GITHUB_ENV"
           echo "TXA3_ROOT=$RUNNER_TEMP/txa3-lineage" >> "$GITHUB_ENV"
           echo "TXA3_INPUT=$RUNNER_TEMP/txa3-lineage-input" >> "$GITHUB_ENV"
+          echo "TXA44_CLIENT_ROOT=$RUNNER_TEMP/txa44-report-client" >> "$GITHUB_ENV"
           echo "UNQUALIFIED_SRC=$RUNNER_TEMP/postgresql-19-1" >> "$GITHUB_ENV"
           echo "UNQUALIFIED_BUILD=$RUNNER_TEMP/postgresql-19-1-build" >> "$GITHUB_ENV"
           echo "UNQUALIFIED_PREFIX=$RUNNER_TEMP/postgresql-19-1-prefix" >> "$GITHUB_ENV"
@@ -113,6 +114,19 @@ jobs:
           python3 lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json \
             --pg-ref "$PG_TAG" --label "TXA-2 matrix" "$LAB_ROOT"
 
+      - name: Run TXA-44 capture matrix with report delivery
+        id: txa44
+        run: |
+          PG_CONFIG="$PG_PREFIX/bin/pg_config" \
+            CLIENTS=32 TRANSACTIONS_PER_CLIENT=313 \
+            ./lab/verify_report_capture.sh
+
+      - name: Scan server logs after the TXA-44 report matrix
+        if: always() && steps.txa44.outcome != 'skipped'
+        run: |
+          python3 lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json \
+            --pg-ref "$PG_TAG" --label "TXA-44 report matrix" "$LAB_ROOT"
+
       - name: Run PGXS regression and physical replay proof
         id: replay
         shell: bash
@@ -142,6 +156,18 @@ jobs:
           name: pg-txanchor-lab-evidence${{ matrix.artifact_suffix }}
           path: ${{ env.LAB_ROOT }}/evidence
           if-no-files-found: error
+
+      - name: Run the TXA-44 reference client with report delivery
+        id: txa44_client
+        run: |
+          PG_CONFIG="$PG_PREFIX/bin/pg_config" python3 -B lab/verify_report_client.py \
+            --root "$TXA44_CLIENT_ROOT" --port 16200 --cycles 400
+
+      - name: Scan server logs after the TXA-44 reference client
+        if: always() && steps.txa44_client.outcome != 'skipped'
+        run: |
+          python3 lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json \
+            --pg-ref "$PG_TAG" --label "TXA-44 reference client" "$TXA44_CLIENT_ROOT"
 
       - name: Build PostgreSQL 19 that reports release 19.1
         if: ${{ !matrix.early_warning }}

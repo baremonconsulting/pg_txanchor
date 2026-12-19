@@ -44,7 +44,7 @@ Stage the public copies and run `python3 test/check_public_evidence.py`. The che
 
 The GitHub workflow runs the build, the TXA-2 matrix, PGXS regression, the replay proof and the TXA-3 matrix in two jobs. The `REL_19_0` job builds the pinned source above. Only this job is evidence for a release. After the regression and replay proof, it also builds the pinned source with the version in `configure` set to 19.1, so that the server reports `server_version_num` 190001, and runs `lab/verify_unqualified_server.sh` against that server with the extension that the job installed. The `REL_19_STABLE` job builds the current head of the PostgreSQL 19 maintenance branch as an early warning for the next minor release. Its results are not release evidence. The workflow also runs every Monday and can be started manually. A failed `REL_19_STABLE` job does not fail the workflow for a push or pull request, but it fails the weekly and manual runs, so GitHub reports it. When the maintenance branch reports 19.1, the job will fail at the extension build until the extension is qualified for that release, because the extension builds only against PostgreSQL 19.0.
 
-CI runs `lab/scan_server_logs.py` after the TXA-2 matrix, after the regression and replay proof once the lab servers have stopped, and after the TXA-3 matrix. Each scan reads every `*.log` file below the lab or TXA-3 root, so a line can be reported by more than one scan. A line that starts with `TRAP:` (a failed assertion) or has severity `PANIC` fails the step. So does the postmaster's message that a server process was terminated by a signal or exited with an exit code other than 0, such as `client backend (PID 4245) was terminated by signal 11: Segmentation fault` or `client backend (PID 4246) exited with exit code 2` (a backend exits so after `SIGQUIT`). Exit code 1 of a background worker is not reported: it asks the postmaster to restart the worker, and the logical replication launcher exits with it at every shutdown. After such a crash PostgreSQL restarts, so a test that does not watch the crashed process can still pass. A failed assertion aborts its process, so the termination by signal 6 that follows a `TRAP:` line of the same process belongs to that line and is not reported again, unless the server reinitialized, shut down or started in between. An immediate shutdown, as in the T06 durability control, logs no such message. `lab/known_server_log_issues.json` lists known PostgreSQL defects, the refs on which each one is accepted, and a link to the upstream fix. A line that matches an entry's pattern is reported as a warning instead. The only entry is the PostgreSQL 19.0 assertion at the end of recovery that upstream fixed in `REL_19_STABLE` commit `5fb0166`. It matches only that assertion's site, `procarray.c` line 2071, and only on `REL_19_0`, so the maintenance-branch job fails if it appears there. A directory or log file that cannot be read also fails the step. The TXA-3 artifact includes the server logs of every node.
+CI runs `lab/scan_server_logs.py` after the TXA-2 matrix, after the regression and replay proof once the lab servers have stopped, after the TXA-3 matrix and after the checks of the remembered results. Each scan reads every `*.log` file below the lab or TXA-3 root, so a line can be reported by more than one scan. A line that starts with `TRAP:` (a failed assertion) or has severity `PANIC` fails the step. So does the postmaster's message that a server process was terminated by a signal or exited with an exit code other than 0, such as `client backend (PID 4245) was terminated by signal 11: Segmentation fault` or `client backend (PID 4246) exited with exit code 2` (a backend exits so after `SIGQUIT`). Exit code 1 of a background worker is not reported: it asks the postmaster to restart the worker, and the logical replication launcher exits with it at every shutdown. After such a crash PostgreSQL restarts, so a test that does not watch the crashed process can still pass. A failed assertion aborts its process, so the termination by signal 6 that follows a `TRAP:` line of the same process belongs to that line and is not reported again, unless the server reinitialized, shut down or started in between. An immediate shutdown, as in the T06 durability control, logs no such message. `lab/known_server_log_issues.json` lists known PostgreSQL defects, the refs on which each one is accepted, and a link to the upstream fix. A line that matches an entry's pattern is reported as a warning instead. The only entry is the PostgreSQL 19.0 assertion at the end of recovery that upstream fixed in `REL_19_STABLE` commit `5fb0166`. It matches only that assertion's site, `procarray.c` line 2071, and only on `REL_19_0`, so the maintenance-branch job fails if it appears there. A directory or log file that cannot be read also fails the step. The TXA-3 artifact includes the server logs of every node.
 
 ```bash
 python3 lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json \
@@ -184,6 +184,52 @@ with `;`. Timeline 1 hashes an empty string. The probe reads at most 64 KiB
 of current timeline history when arming and refuses missing or malformed
 history with `UNSUPPORTED:HISTORY_UNKNOWN`. At COMMIT it checks the saved
 timeline and copies the precomputed digest, record pointers and timestamp.
+
+### Remembered checks
+
+A backend remembers the results of three checks between statements, so that
+each captured transaction repeats less work:
+
+- The kind of API call of the last eight functions of schema `txanchor`, that
+  is, whether the function belongs to the extension and which call its name
+  makes. Every invalidation message that the backend accepts forgets them, and
+  so does a change of `pg_proc`. In a transaction that has an XID, or that holds
+  a lock on `pg_depend` from another statement, the full check runs as before.
+  The schema check and the lookup of the extension run on every call.
+- What the parse of a statement text showed, for the last eight texts that
+  capture parses again after PostgreSQL: the text of `arm`, of application DML
+  and of a utility statement in an armed transaction. Only texts shorter than
+  1024 bytes without a backslash before a quote are remembered. The DML target
+  is still looked up by name every time, so the search path and the tables of
+  the moment decide.
+- The digest of the history file of the current timeline, while `lstat` shows a
+  regular file with the device, inode, size, modification time and inode change
+  time of the file last read. This assumes `pg_wal` on a local POSIX file
+  system, where every write, truncation, change of mode, replacement or removal
+  changes one of them. Validation reads the file every time.
+
+Tokens and refusals stay the same, with these exceptions:
+
+- A change of extension membership that another session commits while the
+  call is checked, after its commit is visible and before its invalidation
+  messages are queued, takes effect one statement later than before. Only the
+  owner of the extension can change membership.
+- An API call with a remembered kind neither reads nor locks `pg_depend`. It
+  does not wait for another session's lock on `pg_depend`, and an
+  `UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS` that the catalog read itself causes,
+  by pruning a page or writing a page image for hint bits, becomes rarer.
+- A repeated text does not send the parser's notices and warnings again, such
+  as the notice that an identifier longer than 63 bytes is truncated. A
+  second parse that would fail for lack of memory does not run.
+- While the history file keeps its identity, a transient failure to open or
+  read it no longer makes `arm` return `UNSUPPORTED:HISTORY_UNKNOWN`. A change
+  of its content that keeps its identity, which PostgreSQL never makes, is not
+  seen by `arm` until the identity changes or the connection ends.
+
+With `client_min_messages` or `log_min_messages` at `debug2`, lines that start
+with `pg_txanchor call check:` and `pg_txanchor history:` name the path of
+each check. `lab/verify_call_cache.py` and `lab/verify_history_cache.py` check
+the paths on a disposable writer and standby.
 
 The full matrix checks at least 10,000 eligible application transactions across
 at least 32 direct sessions and reruns the receipt-only controls. It matches

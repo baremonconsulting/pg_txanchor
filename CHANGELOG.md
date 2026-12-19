@@ -4,6 +4,12 @@ All notable changes to `pg_txanchor` are documented in this file.
 
 No version has been released. The version numbers below are development steps of the extension's SQL interface on `main`. A version becomes a release only when a tag and release notes are published.
 
+## Unreleased
+
+- Capture repeats less work in each transaction. The check of an API call remembers whether its function belongs to the extension, a statement text that capture parses again after PostgreSQL is parsed only the first time, and `arm` reuses the digest of the timeline history while the history file is unchanged. Tokens and refusals stay the same, except in the cases that the lab guide lists under remembered checks, such as fewer repeated parser notices and no wait for another session's lock on `pg_depend`. The effect on throughput is measured separately.
+- The new regression suite `pg_txanchor_members` and section 26 of `pg_txanchor_pipeline` record when a call counts as an API call and how texts of `arm`, DML and `COMMIT` are judged. CI runs `lab/verify_call_cache.py` and `lab/verify_history_cache.py`.
+- The SQL interface does not change; the extension version stays 0.6.0.
+
 ## 0.6.0 — unreleased
 
 - Added an experimental token report. `txanchor.arm(request_id, 'report')` returns `ARMED:<seq>`, and the end of the message that ends the transaction sets the reported parameter `pg_txanchor.commit_token` to `R1:<seq>:<request-id>:<outcome>`, where `<outcome>` is what `txanchor.take_commit_token` would have returned. The server sends the value with ParameterStatus before ReadyForQuery. `txanchor.capabilities()` adds the word `token-report`. The value format and the new signature may change.

@@ -192,10 +192,12 @@ each captured transaction repeats less work:
 
 - The kind of API call of the last eight functions of schema `txanchor`, that
   is, whether the function belongs to the extension and which call its name
-  makes. Every invalidation message that the backend accepts forgets them, and
-  so does a change of `pg_proc`. In a transaction that has an XID, or that holds
-  a lock on `pg_depend` from another statement, the full check runs as before.
-  The schema check and the lookup of the extension run on every call.
+  makes. Every invalidation message that the backend accepts forgets them,
+  also a message for another database or for a temporary table, and so does a
+  change of `pg_proc`, so frequent catalog changes leave little to save. In a
+  transaction that has an XID, or that holds a lock on `pg_depend` from another
+  statement, the full check runs as before. The schema check and the lookup of
+  the extension run on every call.
 - What the parse of a statement text showed, for the last eight texts that
   capture parses again after PostgreSQL: the text of `arm`, of application DML
   and of a utility statement in an armed transaction. Only texts shorter than
@@ -205,26 +207,45 @@ each captured transaction repeats less work:
 - The digest of the history file of the current timeline, while `lstat` shows a
   regular file with the device, inode, size, modification time and inode change
   time of the file last read. This assumes `pg_wal` on a local POSIX file
-  system, where every write, truncation, change of mode, replacement or removal
-  changes one of them. Validation reads the file every time.
+  system, where a write, truncation, change of mode, replacement or removal
+  changes one of them, unless it keeps the size and falls within the same tick
+  of the file system clock as the previous change; a new file created in that
+  tick can also get the inode number of the removed one. Validation reads the
+  file every time.
 
 Tokens and refusals stay the same, with these exceptions:
 
-- A change of extension membership that another session commits while the
-  call is checked, after its commit is visible and before its invalidation
-  messages are queued, takes effect one statement later than before. Only the
-  owner of the extension can change membership.
+- A change of extension membership is visible to new snapshots as soon as its
+  commit is, but the committing backend queues its invalidation messages only
+  later in the commit, after its transaction callbacks have run. Until then a
+  remembered kind gives the result from before the change, while the full
+  check with a new catalog snapshot, as every statement in READ COMMITTED
+  takes, already sees it. The window is usually microseconds long but has no
+  upper limit, because callbacks of other extensions run in it. The same holds
+  for `COMMIT PREPARED` and for replay on a standby. Only the owner of the
+  extension or a superuser can change membership.
 - An API call with a remembered kind neither reads nor locks `pg_depend`. It
-  does not wait for another session's lock on `pg_depend`, and an
+  does not wait for another session's lock on `pg_depend` or its index, so it
+  neither fails with a lock timeout, statement timeout, deadlock or cancel
+  during that wait nor sees a membership change that the holder of the lock
+  commits at its end: it gives the result from before that commit. An
   `UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS` that the catalog read itself causes,
   by pruning a page or writing a page image for hint bits, becomes rarer.
 - A repeated text does not send the parser's notices and warnings again, such
   as the notice that an identifier longer than 63 bytes is truncated. A
   second parse that would fail for lack of memory does not run.
-- While the history file keeps its identity, a transient failure to open or
-  read it no longer makes `arm` return `UNSUPPORTED:HISTORY_UNKNOWN`. A change
-  of its content that keeps its identity, which PostgreSQL never makes, is not
-  seen by `arm` until the identity changes or the connection ends.
+- While the history file keeps its identity, `arm` does not open or read it.
+  A transient failure to open or read it no longer makes `arm` return
+  `UNSUPPORTED:HISTORY_UNKNOWN`, and the statement no longer fails when the
+  backend has reached its limit of open files or cannot allocate the buffer
+  for the file. A change of its content that keeps its identity, which
+  PostgreSQL never makes, is not seen by `arm` until the identity changes or
+  the connection ends.
+
+None of these exceptions gives a token to a transaction that the code before
+the change refuses for an effect of the application. Each result is one that
+the code before the change also gives under some timing, page state or
+environment.
 
 With `client_min_messages` or `log_min_messages` at `debug2`, lines that start
 with `pg_txanchor call check:` and `pg_txanchor history:` name the path of

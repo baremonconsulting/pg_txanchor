@@ -524,11 +524,17 @@ txa_forget_known_calls(void)
  * Every change of pg_proc also advances the message counter, except under
  * debug_discard_caches, which runs the callbacks without messages.  The
  * callback keeps the remembered calls out of use there too.
+ *
+ * The callback runs inside the processing of invalidation messages, so it
+ * must not report anything: a report that is sent can service an interrupt,
+ * and an error there would skip the callbacks that follow.  It only forgets;
+ * the call check logs nothing for it.
  */
 static void
 txa_known_calls_callback(Datum arg, SysCacheIdentifier cacheid, uint32 hashvalue)
 {
-    txa_forget_known_calls();
+    for (int i = 0; i < TXA_KNOWN_CALLS; i++)
+        known_calls[i].function = InvalidOid;
 }
 
 /*
@@ -544,11 +550,17 @@ txa_known_calls_callback(Datum arg, SysCacheIdentifier cacheid, uint32 hashvalue
  * queues its messages before it releases its locks and before its client
  * learns of the commit, and every accepted message advances
  * SharedInvalidMessageCounter, also a message for another database and a
- * reset of the queue.  So a remembered kind stands in for the lookup only
- * where the lookup would accept messages, only while no message has been
- * accepted since it was found, and never in a transaction that could have
- * changed the catalogs itself: that needs an XID, which a subtransaction
- * gets only after its top-level transaction has one.
+ * reset of the queue.  The commit itself is visible earlier, from
+ * ProcArrayEndTransaction() until AtEOXact_Inval() queues the messages, a
+ * window that includes the transaction callbacks of that backend and has no
+ * upper bound.  A scan with a new snapshot sees the change there, while a
+ * remembered kind gives the result from before it until the messages arrive;
+ * COMMIT PREPARED and replay on a standby have the same window, and
+ * lab/README.md lists it among the exceptions.  So a remembered kind stands
+ * in for the lookup only where the lookup would accept messages, only while
+ * no message has been accepted since it was found, and never in a transaction
+ * that could have changed the catalogs itself: that needs an XID, which a
+ * subtransaction gets only after its top-level transaction has one.
  */
 static TxaCall
 txa_known_call(Oid function, Oid extension)

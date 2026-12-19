@@ -20,7 +20,10 @@
  * the new timeline can be written.  A write, a truncation or a change of mode
  * moves the inode change time, a replacement changes the inode, and a removal
  * makes lstat() fail, so a file of the same identity holds the history that
- * was read, as long as pg_wal is on a local POSIX file system.
+ * was read, as long as pg_wal is on a local POSIX file system and nothing but
+ * PostgreSQL writes it.  A change that keeps the size within the same tick of
+ * the file system clock as the previous one keeps the identity, and so can a
+ * new file that gets the inode number of the removed one in that tick.
  */
 typedef struct TxaKnownHistory
 {

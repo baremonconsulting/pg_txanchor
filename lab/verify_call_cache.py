@@ -7,7 +7,11 @@ name its path: the remembered result used in a settled connection, a result
 stored after the full check, the full check without remembered results in a
 transaction that has an XID or holds a lock on pg_depend from another
 statement, and the remembered results forgotten after an invalidation message,
-both through the message counter and through the pg_proc callback.
+both through the message counter and through the pg_proc callback.  The
+callback forgets without a line of its own: it runs inside the processing of
+invalidation messages, where a report could service an interrupt.  So a pg_proc
+change shows as no line at BEGIN and a stored result at the next call, without
+the line of the message counter, which finds nothing left to forget.
 
 While B holds pg_depend in ACCESS EXCLUSIVE mode, today's check waits for the
 lock until lock_timeout and fails with SQLSTATE 55P03; with a remembered result
@@ -174,16 +178,16 @@ def main():
                     none_or(take_events, "stored", "used"),
                     f"counter: events {arm_events} {take_events}")
 
-            # A pg_proc row: the callback forgets while BEGIN accepts the message.
+            # A pg_proc row: the callback forgets, silently, while BEGIN accepts the
+            # message; the next call stores, and the counter finds nothing to forget.
             query(b, "CREATE OR REPLACE FUNCTION public.txa_cc_function() RETURNS text "
                      "LANGUAGE sql AS 'SELECT 1::text'")
             begun, begin_events = a.run("callback", "BEGIN")
-            require(begun is None and (begin_events == ["forgot"] if candidate else
-                                       begin_events == []),
-                    f"callback: BEGIN events {begin_events}")
+            require(begun is None and begin_events == [], f"callback: BEGIN events {begin_events}")
             armed, events = a.run("callback", "SELECT txanchor.arm(%s)", "cc-callback")
             require(armed == "ARMED", f"callback: arm returned {armed}")
-            require(not candidate or events[:1] == ["stored txanchor.arm(text)"],
+            require(not candidate or (events[:1] == ["stored txanchor.arm(text)"] and
+                                      "forgot" not in events),
                     f"callback: arm events {events}")
             require(none_or(events, "stored", "used"), f"callback: arm events {events}")
             a.run("callback", "INSERT INTO txa_cc VALUES (%s, 'cc-callback')", next(key))

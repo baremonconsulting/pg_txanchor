@@ -96,6 +96,26 @@ Retain the old writer's WAL on A. Put a marker's DML in the inherited prefix and
 
 Pause A's startup process after that COMMIT's redo and before it acquires the lock to publish the completed position. Use a debugger on the disposable lab build or an equivalent lab barrier. While paused, read the marker and the anchor receipt in the protected snapshot. From a separate privileged connection record both pairs in `pg_stat_recovery`. Confirm that the completed position is at or before the switchpoint while the started record ends past it on the old timeline. Hold the result until the eligibility recheck. If the fixture misses this interval, record the race case as blocked. [Replay publication](https://github.com/postgres/postgres/blob/REL_19_0/src/backend/access/transam/xlogrecovery.c#L1951-L1996) · [Commit redo](https://github.com/postgres/postgres/blob/REL_19_0/src/backend/access/transam/xact.c#L6282-L6296)
 
+## Token report checks
+
+The experimental token report of version 0.6.0 has its own checks. Comments in the test files number them T2 to T38; these numbers are separate from T01–T36 above. The rules that the checks enforce are in the [lab guide](../lab/README.md#token-report-experimental).
+
+| Area | Where it runs | Expected result |
+| --- | --- | --- |
+| Value and pairing | PGXS suite `pg_txanchor_report` | The value pairs the sequence number and request ID of the `arm` reply with the outcome that `take_commit_token` would have returned. Commits, rollbacks, savepoints and failed commits publish their outcome; a later `take_commit_token` finds nothing; a refused `arm` takes no sequence number. |
+| Message boundaries | libpq cases of the same suite | Simple, extended and pipelined messages publish at the end of the message that ends the transaction. Two transactions before one Sync leave the client of the first without a token, never with the token of the second. An `arm` through the fastpath interface is refused, and a fastpath call in the armed transaction makes its outcome `UNAVAILABLE:UNSUPPORTED_EFFECT`. |
+| Parameter protection | same suite | No statement, including `ALTER SYSTEM` and `ALTER ROLE`, and no connection option sets the parameter. It has no row in `SHOW ALL` or `pg_settings`, and a backend that loads the library on demand does not report it before its first value. |
+| Clearing and visibility | same suite | `DISCARD ALL`, `RESET ALL`, changes of role and session user, also inside functions and with quoted names, clear the value. Other roles see an empty string, also through a SECURITY DEFINER function. |
+| Logical replication connection | same suite | `arm(text, text)` returns `UNSUPPORTED:TOKEN_DELIVERY`, never `ARMED:`. |
+| Commit path | `test/test_txa44_commit_path.py` and every suite on a build with assertions | The commit, abort and prepare branch of the transaction callback and its callees call only listed functions. A critical section makes an allocation or an error there fail. |
+| Client rules | `test/test_txa44_report_contract.py` | Only `ARMED:<seq>` arms. Values pair only with an exact string match, including two sequence numbers above 2^53 that the same floating-point number represents. |
+| Bulk sample | `lab/verify_report_capture.sh` in CI | 32 sessions with 313 transactions each, every second with a savepoint. Every token matches independently decoded WAL and the observed transaction ID, a later `take_commit_token` finds nothing, and each backend counts its sequence numbers up from its own start. |
+| Reference client | `lab/verify_report_client.py` in CI | 400 captures over four sessions return exact tokens that match decoded WAL. A role without EXECUTE on `arm(text, text)` negotiates no token report and captures with `take_commit_token`. |
+| Another minor release | `lab/verify_unqualified_server.sh` in CI | `arm(text, text)` returns `UNSUPPORTED:SERVER_VERSION_UNQUALIFIED` and the parameter does not exist. |
+| Preloaded library and upgrade | one laboratory run, not automated | With 0.5.0 preloaded and the new library installed, `ALTER EXTENSION pg_txanchor UPDATE` and a new `CREATE EXTENSION` fail and change nothing; after a restart both succeed. Every connection starts with an empty value, a `-c` value under the prefix fails the connection, and three backends draw different sequence starts. The PGXS suite under preload differs only where it tests loading on demand. |
+
+The effect of the token report on capture overhead has not been measured.
+
 ## Benchmark and candidate acceptance
 
 Compare primary-only, numeric PostgreSQL WAIT, strict timeline equality, local ancestry, and exact anchoring with authoritative ancestry. For the numeric baseline, read `pg_current_wal_insert_lsn()` after COMMIT on the writer, then use `WAIT FOR LSN` on the standby. Measure `synchronous_commit = remote_apply` with the chosen quorum separately and label its guarantee. If tested, report watermark mode separately. Include an ordinary no-extension baseline, capture-only and validation-only. Keep workloads, topology schedules, hardware and data comparable. Record the tested configuration and how the guarantees differ.

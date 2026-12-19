@@ -194,6 +194,77 @@ The paired WAL test compares armed and unarmed application writes. T12a and
 T12b also match the completed replay end on separate paused inclusive recovery
 targets. [Evidence and recorded commands](../evidence/TXA-2/result.md)
 
+### Token report (experimental)
+
+Version 0.6.0 adds an experimental way to receive the result without
+`take_commit_token`. The value format and the new signature may change.
+
+On a direct connection, negotiate once, outside a transaction block, before the
+first use:
+
+```sql
+SELECT txanchor.capabilities(),
+       pg_catalog.has_function_privilege(
+           pg_catalog.to_regprocedure('txanchor.arm(text, text)'), 'EXECUTE');
+```
+
+Use the token report only if the first column contains the word `token-report`
+and the second is true. Otherwise use `take_commit_token`. Arm with
+`SELECT txanchor.arm('request-1', 'report')`. Only the reply `ARMED:<seq>` arms
+the transaction. Any other reply refuses it, as for `arm(text)`. `<seq>` is a
+decimal number that each backend counts up by one from a random start below
+2^52.
+
+At the end of the message that ends the transaction, the server sets the
+reported parameter `pg_txanchor.commit_token` to
+
+```text
+R1:<seq>:<request-id>:<outcome>
+```
+
+`<outcome>` is what `take_commit_token` would have returned: a v2 token or an
+`UNAVAILABLE:` result. The server sends the value with ParameterStatus before
+ReadyForQuery. Read it after the ReadyForQuery of the `COMMIT`, or of the Sync
+that ends a pipeline segment with the `COMMIT`. Accept it only if its `<seq>`
+and `<request-id>` equal those of your own `arm` reply and request ID, compared
+as strings. Never convert `<seq>` to a floating-point number. An empty value,
+the value of another `arm` and no value all mean that the transaction has no
+token. A later `take_commit_token` finds nothing.
+
+- Send no other statement in the message of the `COMMIT`, and no statement
+  that clears the value before the Sync.
+- `DISCARD ALL`, `RESET ALL` and every `SET` or `RESET` of `role` or
+  `session_authorization` clear the value when they run. The end of a message
+  also clears it when the role set by `SET ROLE` or the session user differs
+  from the one that armed, for example after `set_config('role', ...)`.
+- The value reaches the client in ParameterStatus. `SHOW` and
+  `current_setting` need the privileges of `pg_read_all_settings` and show it
+  only to the role and session user that armed; others see an empty string.
+  No statement can set the parameter, and it has no row in `SHOW ALL` or
+  `pg_settings`.
+- A backend that loads the library on demand reports the parameter only after
+  its first value. With the library in `shared_preload_libraries`, every
+  connection receives it with an empty value at startup.
+- A logical replication connection (`replication=database`) refuses
+  `arm(text, text)` with `UNSUPPORTED:TOKEN_DELIVERY`.
+- The library reserves the `pg_txanchor` prefix for configuration parameters.
+
+To upgrade an installation, grant EXECUTE on `txanchor.arm(text, text)` to every
+role that has `txanchor.arm(text)`; a client without it stays with
+`take_commit_token`. If the library is in `shared_preload_libraries`, restart
+the server after installing the new library and before
+`ALTER EXTENSION pg_txanchor UPDATE`. Every backend inherits the old library
+from the postmaster, so without the restart the update and a new
+`CREATE EXTENSION` fail with `could not find function "pg_txanchor_arm_report"`
+and change nothing.
+
+`lab/token_report.py` holds these client rules. The reference client takes
+`delivery="report"` in `DirectSession.capture` and falls back to
+`take_commit_token` when negotiation refuses. `./lab/verify_report_capture.sh`
+runs the bulk sample of the capture matrix with the token report on the
+running lab, and `lab/verify_report_client.py` runs the reference client on its
+own disposable writer.
+
 ## Direct read candidate
 
 Version 0.5.0 adds local validation and a reference client for operator-designated
@@ -213,11 +284,13 @@ CREATE ROLE txanchor_client NOLOGIN;
 CREATE ROLE txanchor_diagnostics NOLOGIN;
 GRANT USAGE ON SCHEMA txanchor TO txanchor_client, txanchor_diagnostics;
 GRANT EXECUTE ON FUNCTION txanchor.probe_version(), txanchor.capabilities(),
-    txanchor.arm(text), txanchor.capture_write(text, text, text),
+    txanchor.arm(text), txanchor.arm(text, text), txanchor.capture_write(text, text, text),
     txanchor.take_commit_token(text), txanchor.validate(text) TO txanchor_client;
 GRANT SELECT (request_id, op_id, full_xid) ON txanchor.capture_receipts TO txanchor_client;
 GRANT EXECUTE ON FUNCTION txanchor.history() TO txanchor_diagnostics;
 ```
+
+Version 0.5.0 has no `txanchor.arm(text, text)`; leave it out there.
 
 `validate(token)` runs with the caller's privileges. It returns a local outcome,
 target identity, two paired replay positions and the normalized history used in

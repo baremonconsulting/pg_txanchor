@@ -117,6 +117,49 @@ class ReportLabContractTests(unittest.TestCase):
         self.assertIn("txanchor.arm(text, text)", fixture)
 
 
+def read(path):
+    return (ROOT / path).read_text(encoding="utf-8")
+
+
+def squeeze(text):
+    return " ".join(text.split())
+
+
+class ReportDocumentationTests(unittest.TestCase):
+    """The repository documents report delivery as experimental, with the upgrade
+    steps and the visible changes that come with version 0.6.0."""
+
+    def test_changelog_names_the_upgrade_steps_and_visible_changes(self):
+        changelog = read("CHANGELOG.md")
+        section = changelog.split("## 0.6.0 — unreleased", 1)[1].split("\n## ", 1)[0]
+        for fact in ("experimental", "`txanchor.arm(text, text)`", "`shared_preload_libraries`",
+                     "restart", "`pg_txanchor` prefix", "ParameterStatus", "token-report"):
+            self.assertIn(fact, squeeze(section), fact)
+
+    def test_readme_presents_report_delivery_as_experimental(self):
+        readme = squeeze(read("README.md"))
+        self.assertIn("Version 0.6.0 on `main`", readme)
+        self.assertIn("**Experimental token report.**", readme)
+        self.assertIn("`pg_txanchor.commit_token`", readme)
+        self.assertIn("lab/README.md#token-report-experimental", readme)
+
+    def test_lab_guide_gives_the_negotiation_query_and_the_grant(self):
+        token_report = lab_module("token_report")
+        guide = read("lab/README.md")
+        section = guide.split("### Token report (experimental)", 1)[1].split("\n## ", 1)[0]
+        self.assertIn(squeeze(token_report.NEGOTIATE_SQL), squeeze(section))
+        self.assertIn("R1:<seq>:<request-id>:<outcome>", section)
+        grant = guide.split("CREATE ROLE txanchor_client NOLOGIN;", 1)[1].split("```", 1)[0]
+        self.assertIn("txanchor.arm(text, text)", grant)
+
+    def test_testing_guide_and_validation_plan_list_the_report_checks(self):
+        testing = read("TESTING.md")
+        for name in ("pg_txanchor_report", "./lab/verify_report_capture.sh", "lab/verify_report_client.py"):
+            self.assertIn(name, testing)
+        self.assertIn("## Token report checks", read("docs/validation.md"))
+        self.assertIn("`txanchor.arm(request_id, 'report')`", read("docs/architecture.md"))
+
+
 class ReportClientRuleTests(unittest.TestCase):
     """The client rules of report delivery in the reference client (design 4.8)."""
 

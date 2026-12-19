@@ -10,6 +10,10 @@ The capture probe inspects the PostgreSQL transaction and WAL interfaces and tes
 
 Account for every surviving effect of the requested operation, including triggers, rules, partitions, functions, savepoints and commit-time actions. Establish a proven allowlist and a way to recognise the operation boundary. Mixed WAL-logged and temp, unlogged, foreign or otherwise unproved effects make that request ineligible. If the probe cannot prove the boundary or identify the exact record, narrow or stop exact mode. Include transaction-local `synchronous_commit` changes, extension load/reset and backend reuse in the probe. [Validation plan](validation.md)
 
+## Token report (experimental)
+
+The token report delivers the result of an armed transaction without another statement. The transaction callback copies the result as before, without allocating or raising an error. At the end of the message that ended the transaction, the library sets the internal parameter `pg_txanchor.commit_token`, which PostgreSQL reports to the client with ParameterStatus before ReadyForQuery. The value `R1:<seq>:<request-id>:<outcome>` names the `arm` it belongs to, so a client can recognise a value of another transaction and treat its own as having no token. Each backend counts its sequence numbers up from a random start below 2^52 that it draws at its first report `arm`, never in the postmaster. The library clears the value on `DISCARD ALL`, `RESET ALL` and changes of role or session user, and shows it only to the role that armed. The client negotiates the feature through `txanchor.capabilities()` and its privilege on `txanchor.arm(text, text)`. [Lab guide](../lab/README.md#token-report-experimental)
+
 ## Tokens, history and replay
 
 - Use a compact, typed, versioned representation with a hard size limit checked before unbounded allocation. Carry deployment, system and database identity, branch and record identity, and exact or watermark kind. Verify provenance and bind it to the existing trust boundary. Begin with trusted service clients and require authenticated provenance before accepting tokens across an untrusted boundary. Token possession does not grant SQL access.
@@ -22,6 +26,7 @@ Account for every surviving effect of the requested operation, including trigger
 |---|---|
 | `txanchor.arm(request_id)` | Set up backend-local state for one supported top-level transaction. |
 | `txanchor.take_commit_token(request_id)` | Take a matching anchor once, or return an explicit unavailable result. |
+| `txanchor.arm(request_id, 'report')` | Experimental. Arm as above and report the result with the parameter `pg_txanchor.commit_token` instead of waiting for `take_commit_token`. |
 | `txanchor.validate(token)` | Return coverage evidence or a typed reason from the pure history and replay check. |
 | `txanchor.history()` and `txanchor.capabilities()` | Provide bounded diagnostic and capability information. |
 

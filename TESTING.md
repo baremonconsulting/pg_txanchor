@@ -17,7 +17,7 @@ The Python tests check the repository layout, the CI workflow, the lab scripts a
 PGHOST=127.0.0.1 PGPORT="$PRIMARY_PORT" make installcheck PG_CONFIG="$PG_CONFIG"
 ```
 
-The schedule in `test/serial_schedule` runs five suites one at a time: `pg_txanchor`, `pg_txanchor_capture`, `pg_txanchor_dml`, `pg_txanchor_relcache` and `pg_txanchor_pipeline`. They need the running lab primary, so run `./lab/start_lab.sh` first.
+The schedule in `test/serial_schedule` runs six suites one at a time: `pg_txanchor`, `pg_txanchor_capture`, `pg_txanchor_dml`, `pg_txanchor_relcache`, `pg_txanchor_pipeline` and `pg_txanchor_report`. The last checks the experimental token report, including libpq cases that `test/libpq_protocol_client.py` runs. They need the running lab primary, so run `./lab/start_lab.sh` first.
 
 ## 3. Lab checks that also run in CI
 
@@ -28,14 +28,16 @@ Run them in this order, with the environment from the lab guide.
 | The server log scan reports deliberate crashes | `./lab/verify_log_scan.sh` |
 | Start the primary and the streaming standby | `./lab/start_lab.sh` |
 | Exact capture matrix | `./lab/verify_exact_capture.sh` |
+| Bulk sample of the capture matrix with the token report | `./lab/verify_report_capture.sh` |
 | PGXS regression | `make installcheck` as above |
 | Physical replay | `./lab/verify_replay.sh` |
 | Stop the lab | `./lab/stop_lab.sh` |
+| Reference client with the token report, on its own disposable writer | `python3 lab/verify_report_client.py --root "$LAB_ROOT/report-client" --port 16200` |
 | Another PostgreSQL 19 minor release refuses capture and protected reads | `./lab/verify_unqualified_server.sh` |
 | Lineage matrix | `./lab/verify_lineage.sh` |
 | Server log scan, after each matrix | `python3 lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json --pg-ref REL_19_0 "$LAB_ROOT"` |
 
-CI runs the capture matrix with `CLIENTS=32 TRANSACTIONS_PER_CLIENT=313`. The lineage matrix attaches GDB to the lab's own server processes, and the minor-release check can do so. The lab guide and the [lineage lab](lab/TXA-3.md) describe the environment variables.
+CI runs both capture checks with `CLIENTS=32 TRANSACTIONS_PER_CLIENT=313`. The lineage matrix attaches GDB to the lab's own server processes, and the minor-release check can do so. The lab guide and the [lineage lab](lab/TXA-3.md) describe the environment variables.
 
 ## 4. Laboratory suites outside CI
 

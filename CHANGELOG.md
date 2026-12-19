@@ -4,6 +4,16 @@ All notable changes to `pg_txanchor` are documented in this file.
 
 No version has been released. The version numbers below are development steps of the extension's SQL interface on `main`. A version becomes a release only when a tag and release notes are published.
 
+## 0.6.0 — unreleased
+
+- Added an experimental token report. `txanchor.arm(request_id, 'report')` returns `ARMED:<seq>`, and the end of the message that ends the transaction sets the reported parameter `pg_txanchor.commit_token` to `R1:<seq>:<request-id>:<outcome>`, where `<outcome>` is what `txanchor.take_commit_token` would have returned. The server sends the value with ParameterStatus before ReadyForQuery. `txanchor.capabilities()` adds the word `token-report`. The value format and the new signature may change.
+- The transaction callback still copies the result without allocating or raising an error; the value is published at the end of the message. `DISCARD ALL`, `RESET ALL` and changes of the role or the session user clear it, and `SHOW` shows it only to the role that armed.
+- Upgrade: grant EXECUTE on `txanchor.arm(text, text)` to every role that has `txanchor.arm(text)`. A client without it stays with `take_commit_token`. If the library is in `shared_preload_libraries`, restart the server after installing the new library and before `ALTER EXTENSION pg_txanchor UPDATE`. Without the restart, the update and a new `CREATE EXTENSION` fail with `could not find function` and change nothing.
+- The library reserves the `pg_txanchor` prefix for configuration parameters. In a session that has loaded it, `SET pg_txanchor.<name>` fails and placeholder values under the prefix, such as `-c` connection options, are removed with a warning. With the library preloaded, such an option makes the connection fail.
+- With the library preloaded, every connection receives `pg_txanchor.commit_token` with an empty value among its initial ParameterStatus messages.
+- In builds with assertions, a critical section around the commit, abort and prepare branch of the transaction callback makes an allocation or an error there fail loudly. A repository test checks that the branch and its callees call only listed functions.
+- CI runs the bulk sample of the capture matrix and the reference client with report delivery.
+
 ## 0.5.0 — unreleased
 
 - Added `txanchor.validate(token)`, which checks a v2 token against the local timeline history and completed replay with the caller's privileges. Added `txanchor.history()` and `txanchor.capabilities()`. ([#10](https://github.com/baremonconsulting/pg_txanchor/pull/10))

@@ -17,12 +17,14 @@
 #include "commands/trigger.h"
 #include "executor/executor.h"
 #include "funcapi.h"
+#include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/readfuncs.h"
 #include "parser/parser.h"
 #include "parser/parsetree.h"
 #include "tcop/tcopprot.h"
 #include "utils/array.h"
+#include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
@@ -32,6 +34,46 @@
 #include "utils/tuplestore.h"
 
 #include "txa_dml.h"
+
+/*
+ * What txa_text_facts() reads from the parse of a statement text: whether it
+ * is one statement and, of that statement, its node tag and, for INSERT,
+ * UPDATE and DELETE, whether it has the shape that txa_source_target()
+ * accepts and the name of its target, by value.  A name that the statement
+ * leaves out is empty, which no identifier can be.
+ */
+typedef struct TxaTextFacts
+{
+    bool single;
+    NodeTag tag;
+    bool shape;
+    NameData catalog;
+    NameData schema;
+    NameData relation;
+    char persistence;
+} TxaTextFacts;
+
+/*
+ * The facts of the last statement texts that txa_text_facts() parsed,
+ * replaced in turn, by the exact bytes of the text.  What raw_parser() makes
+ * of a text depends only on its bytes and on what is fixed for a backend, the
+ * database encoding and LC_CTYPE, except for a backslash before a quote,
+ * which backslash_quote and the client encoding decide on: such a text is
+ * never remembered.  text_fact_context holds one parse at a time.
+ */
+#define TXA_TEXT_FACTS 8
+#define TXA_TEXT_FACTS_MAX 1024
+
+typedef struct TxaTextEntry
+{
+    size_t length;              /* 0 while the entry is free */
+    char text[TXA_TEXT_FACTS_MAX];
+    TxaTextFacts facts;
+} TxaTextEntry;
+
+static TxaTextEntry text_facts[TXA_TEXT_FACTS];
+static int text_fact_next;
+static MemoryContext text_fact_context;
 
 /*
  * Whether the server reports the server_version_num of the release this build is for.
@@ -413,72 +455,173 @@ txa_expression(Node *node)
     return !txa_unproved_expression(node, NULL);
 }
 
-static RawStmt *
-txa_raw_statement(const char *source)
+static void
+txa_read_facts(List *raw, TxaTextFacts *facts)
 {
+    Node *stmt;
+    RangeVar *target = NULL;
+
+    memset(facts, 0, sizeof(*facts));
+    facts->single = list_length(raw) == 1;
+    if (!facts->single)
+        return;
+    stmt = linitial_node(RawStmt, raw)->stmt;
+    facts->tag = nodeTag(stmt);
+    switch (facts->tag)
+    {
+        case T_InsertStmt:
+            {
+                InsertStmt *insert = (InsertStmt *) stmt;
+
+                facts->shape = !(insert->withClause || insert->onConflictClause ||
+                                 (insert->selectStmt != NULL &&
+                                  (!IsA(insert->selectStmt, SelectStmt) ||
+                                   ((SelectStmt *) insert->selectStmt)->valuesLists == NIL)));
+                target = insert->relation;
+                break;
+            }
+        case T_UpdateStmt:
+            {
+                UpdateStmt *update = (UpdateStmt *) stmt;
+
+                facts->shape = !(update->withClause || update->fromClause != NIL);
+                target = update->relation;
+                break;
+            }
+        case T_DeleteStmt:
+            {
+                DeleteStmt *delete = (DeleteStmt *) stmt;
+
+                facts->shape = !(delete->withClause || delete->usingClause != NIL);
+                target = delete->relation;
+                break;
+            }
+        default:
+            break;
+    }
+    if (target != NULL)
+    {
+        if (target->catalogname != NULL)
+            namestrcpy(&facts->catalog, target->catalogname);
+        if (target->schemaname != NULL)
+            namestrcpy(&facts->schema, target->schemaname);
+        namestrcpy(&facts->relation, target->relname);
+        facts->persistence = target->relpersistence;
+    }
+}
+
+/*
+ * Read the facts of a statement text from its parse, or from the facts
+ * remembered for the same text.  False for no text.
+ */
+static bool
+txa_text_facts(const char *source, TxaTextFacts *facts)
+{
+    size_t length;
+    bool remember;
     List *raw;
+    MemoryContext old_context;
+    TxaTextEntry *entry;
 
     if (source == NULL)
-        return NULL;
+        return false;
+
+    /* The bound first, so that no longer text is read any further. */
+    length = strnlen(source, TXA_TEXT_FACTS_MAX);
+    remember = length > 0 && length < TXA_TEXT_FACTS_MAX;
+    for (size_t i = 1; remember && i < length; i++)
+    {
+        if (source[i] == '\'' && source[i - 1] == '\\')
+            remember = false;
+    }
+    if (remember)
+    {
+        for (int i = 0; i < TXA_TEXT_FACTS; i++)
+        {
+            if (text_facts[i].length == length &&
+                memcmp(text_facts[i].text, source, length) == 0)
+            {
+                *facts = text_facts[i].facts;
+                return true;
+            }
+        }
+    }
+
+    if (text_fact_context == NULL)
+        text_fact_context = AllocSetContextCreate(TopMemoryContext,
+                                                  "TXAnchor statement text",
+                                                  ALLOCSET_DEFAULT_SIZES);
+    /* An error in a previous parse may have left its allocations. */
+    MemoryContextReset(text_fact_context);
+    old_context = MemoryContextSwitchTo(text_fact_context);
     raw = raw_parser(source, RAW_PARSE_DEFAULT);
-    return list_length(raw) == 1 ? linitial_node(RawStmt, raw) : NULL;
+    txa_read_facts(raw, facts);
+    MemoryContextSwitchTo(old_context);
+    MemoryContextReset(text_fact_context);
+
+    if (remember)
+    {
+        entry = &text_facts[text_fact_next];
+        text_fact_next = (text_fact_next + 1) % TXA_TEXT_FACTS;
+        entry->length = 0;
+        memcpy(entry->text, source, length);
+        entry->facts = *facts;
+        entry->length = length;
+    }
+    return true;
 }
 
 bool
 txa_dml_single_statement(const char *source)
 {
-    return txa_raw_statement(source) != NULL;
+    TxaTextFacts facts;
+
+    return txa_text_facts(source, &facts) && facts.single;
 }
 
-/* Recover the named target even when execution uses a previously cached plan. */
+static char *
+txa_fact_name(NameData *name)
+{
+    return NameStr(*name)[0] != '\0' ? NameStr(*name) : NULL;
+}
+
+/*
+ * Recover the named target even when execution uses a previously cached plan.
+ * The name is looked up again on every call, so that the search path and the
+ * relations of the moment decide as they did when the text was parsed.
+ */
 static bool
 txa_source_target(const char *source, CmdType command, Oid relid)
 {
-    RawStmt *raw = txa_raw_statement(source);
-    RangeVar *target = NULL;
+    TxaTextFacts facts;
+    RangeVar *target;
 
-    if (raw == NULL)
+    if (!txa_text_facts(source, &facts) || !facts.single)
         return false;
     switch (command)
     {
         case CMD_INSERT:
-            if (IsA(raw->stmt, InsertStmt))
-            {
-                InsertStmt *insert = (InsertStmt *) raw->stmt;
-
-                if (insert->withClause || insert->onConflictClause ||
-                    (insert->selectStmt != NULL &&
-                     (!IsA(insert->selectStmt, SelectStmt) ||
-                      ((SelectStmt *) insert->selectStmt)->valuesLists == NIL)))
-                    return false;
-                target = insert->relation;
-            }
+            if (facts.tag != T_InsertStmt)
+                return false;
             break;
         case CMD_UPDATE:
-            if (IsA(raw->stmt, UpdateStmt))
-            {
-                UpdateStmt *update = (UpdateStmt *) raw->stmt;
-
-                if (update->withClause || update->fromClause != NIL)
-                    return false;
-                target = update->relation;
-            }
+            if (facts.tag != T_UpdateStmt)
+                return false;
             break;
         case CMD_DELETE:
-            if (IsA(raw->stmt, DeleteStmt))
-            {
-                DeleteStmt *delete = (DeleteStmt *) raw->stmt;
-
-                if (delete->withClause || delete->usingClause != NIL)
-                    return false;
-                target = delete->relation;
-            }
+            if (facts.tag != T_DeleteStmt)
+                return false;
             break;
         default:
-            break;
+            return false;
     }
+    if (!facts.shape || txa_fact_name(&facts.relation) == NULL)
+        return false;
+    target = makeRangeVar(txa_fact_name(&facts.schema), txa_fact_name(&facts.relation), -1);
+    target->catalogname = txa_fact_name(&facts.catalog);
+    target->relpersistence = facts.persistence;
     /* The analysed query or plan has already locked this relation. */
-    return target != NULL && RangeVarGetRelid(target, NoLock, true) == relid;
+    return RangeVarGetRelid(target, NoLock, true) == relid;
 }
 
 static bool

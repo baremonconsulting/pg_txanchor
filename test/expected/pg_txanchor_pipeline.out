@@ -2018,14 +2018,14 @@ SELECT :'c3_result' AS c3_many_texts;
 SELECT :'c3_result' AS c3_long_identifier;
               c3_long_identifier              
 ----------------------------------------------
- notices=2,2,2,2 tokens=ARMED/TXA1:v2:exact*5
+ notices=2,1,2,1 tokens=ARMED/TXA1:v2:exact*5
 (1 row)
 
 \set c3_result `:c3_client c3-text-lengths`
 SELECT :'c3_result' AS c3_text_lengths;
                           c3_text_lengths                          
 -------------------------------------------------------------------
- 1023=2,2 1024=2,2 1025=2,2 quote=2,2 tokens=ARMED/TXA1:v2:exact*8
+ 1023=2,1 1024=2,2 1025=2,2 quote=2,2 tokens=ARMED/TXA1:v2:exact*8
 (1 row)
 
 \set c3_result `:c3_client c3-rule`

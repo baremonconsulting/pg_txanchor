@@ -13,8 +13,39 @@
 
 #define TXA_HISTORY_LIMIT 65536
 
+/*
+ * The digest that arm last computed from a history file on this backend, with
+ * the identity that read_history() verified for the file.  PostgreSQL writes a
+ * history file once, under a temporary name, and renames it into place before
+ * the new timeline can be written.  A write, a truncation or a change of mode
+ * moves the inode change time, a replacement changes the inode, and a removal
+ * makes lstat() fail, so a file of the same identity holds the history that
+ * was read, as long as pg_wal is on a local POSIX file system.
+ */
+typedef struct TxaKnownHistory
+{
+    TimeLineID tli;             /* 0 while nothing is remembered */
+    struct stat identity;
+    XLogRecPtr branch_start;
+    char digest[TXA_ANCESTRY_HEX_LEN + 1];
+} TxaKnownHistory;
+
+static TxaKnownHistory known_history;
+
 static bool
-read_history(TimeLineID tli, char *buffer)
+same_file(const struct stat *a, const struct stat *b)
+{
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
+        a->st_size == b->st_size &&
+        a->st_mtim.tv_sec == b->st_mtim.tv_sec &&
+        a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
+        a->st_ctim.tv_sec == b->st_ctim.tv_sec &&
+        a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+}
+
+/* On success, *identity is the file's status after the read. */
+static bool
+read_history(TimeLineID tli, char *buffer, struct stat *identity)
 {
     char path[MAXPGPATH];
     struct stat status, after;
@@ -47,12 +78,7 @@ read_history(TimeLineID tli, char *buffer)
                 ok = used == (size_t) status.st_size &&
                     memchr(buffer, '\0', used) == NULL &&
                     lstat(path, &after) == 0 &&
-                    status.st_dev == after.st_dev && status.st_ino == after.st_ino &&
-                    status.st_size == after.st_size &&
-                    status.st_mtim.tv_sec == after.st_mtim.tv_sec &&
-                    status.st_mtim.tv_nsec == after.st_mtim.tv_nsec &&
-                    status.st_ctim.tv_sec == after.st_ctim.tv_sec &&
-                    status.st_ctim.tv_nsec == after.st_ctim.tv_nsec;
+                    same_file(&status, &after);
                 break;
             }
             used += count;
@@ -61,7 +87,11 @@ read_history(TimeLineID tli, char *buffer)
 
     CloseTransientFile(fd);
     if (ok)
+    {
         buffer[used] = '\0';
+        if (identity != NULL)
+            *identity = after;
+    }
     return ok;
 }
 
@@ -119,9 +149,10 @@ parse_fork(const char *line, TimeLineID *parent, XLogRecPtr *position)
 /*
  * Use only fixed pg_wal history filenames and expose only parsed intervals.
  * The current descendant's complete history also supplies its ancestors.
+ * For a timeline after the first, *identity is the status of the file read.
  */
-bool
-txa_history_read(TimeLineID tli, TxaHistory *history)
+static bool
+history_read(TimeLineID tli, TxaHistory *history, struct stat *identity)
 {
     char *raw;
     char *line;
@@ -136,7 +167,7 @@ txa_history_read(TimeLineID tli, TxaHistory *history)
         return true;
 
     raw = palloc(TXA_HISTORY_LIMIT + 1);
-    if (!read_history(tli, raw))
+    if (!read_history(tli, raw, identity))
         goto done;
 
     /* A valid line needs at least a TLI, a separator and an LSN. */
@@ -177,6 +208,12 @@ done:
         history->count = 0;
     }
     return ok;
+}
+
+bool
+txa_history_read(TimeLineID tli, TxaHistory *history)
+{
+    return history_read(tli, history, NULL);
 }
 
 bool
@@ -246,20 +283,48 @@ txa_history_hash(const TxaHistory *history, int prefix,
     return true;
 }
 
-/* Read only at arm. The commit callback uses the saved digest and branch floor. */
+/*
+ * Read only at arm. The commit callback uses the saved digest and branch floor.
+ * The digest of a file whose identity has not changed since this backend read
+ * it is reused; validation reads the file every time.
+ */
 bool
 txa_history_digest(TimeLineID tli, char digest[TXA_ANCESTRY_HEX_LEN + 1],
                    XLogRecPtr *branch_start)
 {
     TxaHistory history;
+    char path[MAXPGPATH];
+    struct stat identity;
     bool ok;
 
-    if (!txa_history_read(tli, &history))
+    if (tli >= 2 && known_history.tli == tli)
+    {
+        TLHistoryFilePath(path, tli);
+        if (lstat(path, &identity) == 0 && S_ISREG(identity.st_mode) &&
+            same_file(&identity, &known_history.identity))
+        {
+            memcpy(digest, known_history.digest, TXA_ANCESTRY_HEX_LEN + 1);
+            *branch_start = known_history.branch_start;
+            elog(DEBUG2, "pg_txanchor history: timeline %u digest from remembered file", tli);
+            return true;
+        }
+    }
+    known_history.tli = 0;
+
+    if (!history_read(tli, &history, &identity))
         return false;
     *branch_start = history.count == 0 ? InvalidXLogRecPtr :
         history.forks[history.count - 1].end;
     ok = txa_history_hash(&history, history.count, digest);
     if (history.forks)
         pfree(history.forks);
+    if (ok && tli >= 2)
+    {
+        known_history.identity = identity;
+        known_history.branch_start = *branch_start;
+        memcpy(known_history.digest, digest, TXA_ANCESTRY_HEX_LEN + 1);
+        known_history.tli = tli;
+        elog(DEBUG2, "pg_txanchor history: timeline %u file read and remembered", tli);
+    }
     return ok;
 }

@@ -12,12 +12,18 @@ computes from the file as it is at that moment; every refusal must be
 UNSUPPORTED:HISTORY_UNKNOWN.  Before each change the script waits longer than
 the resolution of file times and checks that the change moved the inode change
 time, so that a change is never hidden in the clock tick of the last read.
+
+The connections ask for the DEBUG2 lines of the history digest: every arm after
+a change must read the file again, and an arm with no change since the last
+read must use the remembered digest.  With --expect base, no arm may give such
+a line: the code before the change reads the file on every arm.
 """
 
 import argparse
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import time
@@ -31,25 +37,41 @@ from verify_lineage import check_loopback_ports
 # Longer than the resolution of file times on the local file systems the lab uses.
 TICK = 0.05
 UNKNOWN = "UNSUPPORTED:HISTORY_UNKNOWN"
+LINE = re.compile(r"^DEBUG:  pg_txanchor history: timeline 2 "
+                  r"(digest from remembered file|file read and remembered)$")
+EVENT = {"digest from remembered file": "used", "file read and remembered": "stored"}
+
+
+def debug_lines(conn):
+    """Ask conn for the DEBUG2 lines and keep its notices."""
+    conn.notices = []
+    query(conn, "SET client_min_messages = debug2")
 
 
 class Check:
-    def __init__(self, evidence, history):
+    def __init__(self, evidence, history, candidate):
         self.evidence = evidence
         self.history = history
+        self.candidate = candidate
         self.key = 0
 
-    def capture(self, conn, request, expected):
+    def capture(self, conn, request, expected, path):
         """BEGIN, arm, one INSERT, COMMIT and take on conn.  expected is a digest
-        that the token must carry on timeline 2, or the refusal arm must give."""
+        that the token must carry on timeline 2, or the refusal arm must give;
+        path is the event of the history digest that arm must give, if any."""
         self.key += 1
+        del conn.notices[:]
         query(conn, "BEGIN")
         armed = value(conn, "SELECT txanchor.arm(%s)", request)
         if armed == "ARMED":
             query(conn, "INSERT INTO txa_h VALUES (%s, %s)", self.key, request)
         query(conn, "COMMIT")
         taken = value(conn, "SELECT txanchor.take_commit_token(%s)", request)
-        step = dict(request=request, arm=armed, take=taken, expected=expected)
+        events = [EVENT[match.group(1)] for match in
+                  map(LINE.match, (notice.rstrip("\n") for notice in conn.notices)) if match]
+        step = dict(request=request, arm=armed, take=taken, expected=expected, events=events)
+        wanted = [path] if self.candidate and path else []
+        require(events == wanted, f"{request}: history events {events}, not {wanted}")
         if expected in (UNKNOWN, "UNSUPPORTED:WRITER_REQUIRED"):
             require(armed == expected, f"{request}: arm returned {armed}, not {expected}")
         else:
@@ -115,6 +137,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--expect", choices=("candidate", "base"), default="candidate")
     args = parser.parse_args()
     require(args.root.is_absolute(), "run root must be a fresh absolute path")
     check_loopback_ports(args.port, 1)
@@ -125,6 +148,7 @@ def main():
         pg_config = Path(os.environ["PG_CONFIG"]).resolve(strict=True)
         pkglibdir = Path(subprocess.check_output([pg_config, "--pkglibdir"], text=True).strip())
         evidence.save("build", dict(
+            expect=args.expect,
             version=subprocess.check_output([fixture.programs.bin / "postgres", "--version"],
                                             text=True).strip(),
             postgres_sha256=hashlib.sha256((fixture.programs.bin / "postgres").read_bytes()).hexdigest(),
@@ -137,13 +161,14 @@ def main():
         standby = fixture.standby(fixture.backup(writer, "base"), "standby", upstream=writer)
         fixture.ready(standby)
         history = standby.data / "pg_wal" / "00000002.history"
-        check = Check(evidence, history)
+        check = Check(evidence, history, args.expect == "candidate")
 
         with standby.connection() as a:
             # H-1.  Every connection loads the library outside a block first; arm
             # refuses a load inside its own transaction.
+            debug_lines(a)
             value(a, "SELECT txanchor.probe_version()")
-            check.capture(a, "h1-standby", "UNSUPPORTED:WRITER_REQUIRED")
+            check.capture(a, "h1-standby", "UNSUPPORTED:WRITER_REQUIRED", None)
             with standby.connection() as conn:
                 require(value(conn, "SELECT pg_catalog.pg_promote(true, 60)"),
                         "the promotion did not finish")
@@ -153,32 +178,33 @@ def main():
                 query(conn, "VACUUM txa_h")
             original = history.read_bytes()
             first = digest(original)
-            check.capture(a, "h1-open-1", first)
-            check.capture(a, "h1-open-2", first)
+            check.capture(a, "h1-open-1", first, "stored")
+            check.capture(a, "h1-open-2", first, "used")
             with standby.connection() as b:
+                debug_lines(b)
                 value(b, "SELECT txanchor.probe_version()")
-                check.capture(b, "h1-new", first)
+                check.capture(b, "h1-new", first, "stored")
 
             # H-2: each change of the file, then a capture in the open connection.
             moved = other_switch_point(original)
             check.change("valid history with another switch point",
                          lambda: replace(history, moved))
-            check.capture(a, "h2-other-switch-point", digest(moved))
+            check.capture(a, "h2-other-switch-point", digest(moved), "stored")
 
             def corrupt():
                 with history.open("r+b") as stream:
                     stream.write(b"X")
 
             check.change("corrupted in place", corrupt)
-            check.capture(a, "h2-corrupted", UNKNOWN)
+            check.capture(a, "h2-corrupted", UNKNOWN, None)
             check.change("removed", history.unlink)
-            check.capture(a, "h2-removed", UNKNOWN)
+            check.capture(a, "h2-removed", UNKNOWN, None)
             check.change("restored", lambda: replace(history, original))
-            check.capture(a, "h2-restored", first)
+            check.capture(a, "h2-restored", first, "stored")
             check.change("mode 000", lambda: history.chmod(0))
-            check.capture(a, "h2-mode-000", UNKNOWN)
+            check.capture(a, "h2-mode-000", UNKNOWN, None)
             check.change("mode 600", lambda: history.chmod(0o600))
-            check.capture(a, "h2-mode-600", first)
+            check.capture(a, "h2-mode-600", first, "stored")
 
             target = args.root / "history-copy"
             target.write_bytes(original)
@@ -189,7 +215,7 @@ def main():
                 os.replace(link, history)
 
             check.change("symbolic link", symlink)
-            check.capture(a, "h2-symbolic-link", UNKNOWN)
+            check.capture(a, "h2-symbolic-link", UNKNOWN, None)
 
             def fifo():
                 pipe = history.with_name(history.name + ".fifo")
@@ -197,16 +223,17 @@ def main():
                 os.replace(pipe, history)
 
             check.change("named pipe", fifo)
-            check.capture(a, "h2-named-pipe", UNKNOWN)
+            check.capture(a, "h2-named-pipe", UNKNOWN, None)
             check.change("empty", lambda: replace(history, b""))
-            check.capture(a, "h2-empty", UNKNOWN)
+            check.capture(a, "h2-empty", UNKNOWN, None)
             padding = HISTORY_LIMIT + 1 - len(original)
             oversized = original + b"#" * (padding - 1) + b"\n"
             require(len(oversized) == HISTORY_LIMIT + 1, "the oversized file has the wrong size")
             check.change("65537 bytes", lambda: replace(history, oversized))
-            check.capture(a, "h2-oversized", UNKNOWN)
+            check.capture(a, "h2-oversized", UNKNOWN, None)
             check.change("restored again", lambda: replace(history, original))
-            check.capture(a, "h2-restored-again", first)
+            check.capture(a, "h2-restored-again", first, "stored")
+            check.capture(a, "h2-unchanged", first, "used")
 
             # H-3: the same size, the same inode, the modification time put back.
             digits = original.split(b"\t")[1]
@@ -226,15 +253,17 @@ def main():
                     after.st_mtime_ns == before.st_mtime_ns,
                     "the in-place change moved more than the inode change time")
             require(history.read_bytes() == same_size, "the in-place change wrote other bytes")
-            check.capture(a, "h3-same-size", digest(same_size))
+            check.capture(a, "h3-same-size", digest(same_size), "stored")
             check.change("restored last", lambda: replace(history, original))
-            check.capture(a, "h3-restored", first)
+            check.capture(a, "h3-restored", first, "stored")
+            check.capture(a, "h3-unchanged", first, "used")
             with standby.connection() as b:
+                debug_lines(b)
                 value(b, "SELECT txanchor.probe_version()")
-                check.capture(b, "h3-new", first)
+                check.capture(b, "h3-new", first, "stored")
     finally:
         fixture.close()
-    result = dict(result="PASS", captures=check.key)
+    result = dict(result="PASS", expect=args.expect, captures=check.key)
     (args.root / "result.json").write_text(json.dumps(result, sort_keys=True) + "\n")
     print(json.dumps(result, sort_keys=True))
 

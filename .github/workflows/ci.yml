@@ -49,6 +49,7 @@ jobs:
           echo "TXA3_ROOT=$RUNNER_TEMP/txa3-lineage" >> "$GITHUB_ENV"
           echo "TXA3_INPUT=$RUNNER_TEMP/txa3-lineage-input" >> "$GITHUB_ENV"
           echo "TXA44_CLIENT_ROOT=$RUNNER_TEMP/txa44-report-client" >> "$GITHUB_ENV"
+          echo "TXA52_HISTORY_ROOT=$RUNNER_TEMP/txa52-history-cache" >> "$GITHUB_ENV"
           echo "UNQUALIFIED_SRC=$RUNNER_TEMP/postgresql-19-1" >> "$GITHUB_ENV"
           echo "UNQUALIFIED_BUILD=$RUNNER_TEMP/postgresql-19-1-build" >> "$GITHUB_ENV"
           echo "UNQUALIFIED_PREFIX=$RUNNER_TEMP/postgresql-19-1-prefix" >> "$GITHUB_ENV"
@@ -235,4 +236,27 @@ jobs:
             !${{ env.TXA3_ROOT }}/matrix/s*/commands.jsonl
             !${{ env.TXA3_ROOT }}/matrix/s*/failure.jsonl
             ${{ env.TXA3_ROOT }}/matrix/s*/*.log
+          if-no-files-found: error
+
+      - name: Check the history digest across a promotion and changes of the history file
+        id: history_cache
+        run: |
+          PG_CONFIG="$PG_PREFIX/bin/pg_config" python3 -B lab/verify_history_cache.py \
+            --root "$TXA52_HISTORY_ROOT" --port 16300
+
+      - name: Scan server logs after the history check
+        if: always() && steps.history_cache.outcome != 'skipped'
+        run: |
+          python3 lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json \
+            --pg-ref "$PG_TAG" --label "TXA-52 history check" "$TXA52_HISTORY_ROOT"
+
+      - name: Upload the history check evidence
+        if: always() && steps.history_cache.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pg-txanchor-history-cache-evidence${{ matrix.artifact_suffix }}
+          path: |
+            ${{ env.TXA52_HISTORY_ROOT }}/*.jsonl
+            ${{ env.TXA52_HISTORY_ROOT }}/*.log
+            ${{ env.TXA52_HISTORY_ROOT }}/result.json
           if-no-files-found: error

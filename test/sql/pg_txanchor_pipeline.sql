@@ -912,6 +912,55 @@ COMMIT;
 SELECT txanchor.take_commit_token('pl-loop-write') AS loop_write_take;
 DROP FUNCTION pl_loop_arm();
 
+-- 26. TXA-52, C3.  The extension parses again the text of arm, of application
+--     DML and of every utility statement in an armed transaction with
+--     application DML.  libpq cases P-1 to P-9 record today's tokens and
+--     refusals for such texts in many forms, each used twice in a row.  P-7 and
+--     P-8 also count the notices about an identifier longer than 63 bytes that
+--     every parse of such a text sends.  Each case vacuums the catalogues first.
+--     The cases run in a database of their own, so that their tables and
+--     catalogue changes leave this database as it was for the later suites.
+SET client_min_messages = warning;
+DROP DATABASE IF EXISTS regression_txa_c3;
+RESET client_min_messages;
+CREATE DATABASE regression_txa_c3;
+\set c3_home :DBNAME
+\c regression_txa_c3
+CREATE EXTENSION pg_txanchor;
+CREATE TABLE txa_c3(id integer PRIMARY KEY, v text);
+INSERT INTO txa_c3 VALUES (1, 'one');
+CREATE SCHEMA txa_c3_other;
+CREATE TABLE txa_c3_other.txa_c3(id integer PRIMARY KEY, v text);
+CREATE TABLE txa_c3_p4(id integer PRIMARY KEY, v text);
+CREATE TABLE txa_c3_other.txa_c3_p4(id integer PRIMARY KEY, v text);
+CREATE TABLE txa_c3_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx(id integer PRIMARY KEY, v text);
+INSERT INTO txa_c3_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx VALUES (1, 'one');
+CREATE TABLE txa_c3_rule(id integer, v text);
+CREATE RULE txa_c3_rule_update AS ON INSERT TO txa_c3_rule DO INSTEAD
+    UPDATE txa_c3 SET v = NEW.v WHERE id = NEW.id;
+\set c3_client 'python3 ' :abs_srcdir '/libpq_protocol_client.py ' :DBNAME
+\set c3_result `:c3_client c3-arm-texts`
+SELECT :'c3_result' AS c3_arm_texts;
+\set c3_result `:c3_client c3-dml-texts`
+SELECT :'c3_result' AS c3_dml_texts;
+\set c3_result `:c3_client c3-commit-texts`
+SELECT :'c3_result' AS c3_commit_texts;
+\set c3_result `:c3_client c3-search-path`
+SELECT :'c3_result' AS c3_search_path;
+\set c3_result `:c3_client c3-backslash-quote`
+SELECT :'c3_result' AS c3_backslash_quote;
+\set c3_result `:c3_client c3-many-texts`
+SELECT :'c3_result' AS c3_many_texts;
+\set c3_result `:c3_client c3-long-identifier`
+SELECT :'c3_result' AS c3_long_identifier;
+\set c3_result `:c3_client c3-text-lengths`
+SELECT :'c3_result' AS c3_text_lengths;
+\set c3_result `:c3_client c3-rule`
+SELECT :'c3_result' AS c3_rule;
+SELECT id, v FROM txa_c3 ORDER BY id;
+\c :c3_home
+DROP DATABASE regression_txa_c3 WITH (FORCE);
+
 SELECT id, op FROM txa_pl ORDER BY id;
 DROP TABLE txa_pl_deferred, txa_pl, txa_pl_libpq;
 DROP SEQUENCE txa_pl_seq;

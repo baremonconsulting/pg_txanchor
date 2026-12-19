@@ -17,7 +17,7 @@ The Python tests check the repository layout, the CI workflow, the lab scripts a
 PGHOST=127.0.0.1 PGPORT="$PRIMARY_PORT" make installcheck PG_CONFIG="$PG_CONFIG"
 ```
 
-The schedule in `test/serial_schedule` runs six suites one at a time: `pg_txanchor`, `pg_txanchor_capture`, `pg_txanchor_dml`, `pg_txanchor_relcache`, `pg_txanchor_pipeline` and `pg_txanchor_report`. The last checks the experimental token report, including libpq cases that `test/libpq_protocol_client.py` runs. They need the running lab primary, so run `./lab/start_lab.sh` first.
+The schedule in `test/serial_schedule` runs seven suites one at a time: `pg_txanchor`, `pg_txanchor_capture`, `pg_txanchor_dml`, `pg_txanchor_relcache`, `pg_txanchor_pipeline`, `pg_txanchor_report` and `pg_txanchor_members`. `pg_txanchor_report` checks the experimental token report. `pg_txanchor_members` checks that a call counts as an API call only while its function belongs to the extension, also when another connection or the same one adds or drops the function, moves it or the schema, or recreates the extension. It creates two databases of its own and drops them at the end. Section 26 of `pg_txanchor_pipeline` records the results for texts of `arm`, of application DML and of `COMMIT` in many forms, in a database of its own. Several suites run libpq cases from `test/libpq_protocol_client.py`. They need the running lab primary, so run `./lab/start_lab.sh` first.
 
 ## 3. Lab checks that also run in CI
 
@@ -35,6 +35,7 @@ Run them in this order, with the environment from the lab guide.
 | Reference client with the token report, on its own disposable writer | `python3 lab/verify_report_client.py --root "$LAB_ROOT/report-client" --port 16200` |
 | Another PostgreSQL 19 minor release refuses capture and protected reads | `./lab/verify_unqualified_server.sh` |
 | Lineage matrix | `./lab/verify_lineage.sh` |
+| History digest of timeline 2 across a promotion and changes of the history file, on its own writer and standby | `python3 lab/verify_history_cache.py --root "$LAB_ROOT/history-cache" --port 16300` |
 | Server log scan, after each matrix | `python3 lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json --pg-ref REL_19_0 "$LAB_ROOT"` |
 
 CI runs both capture checks with `CLIENTS=32 TRANSACTIONS_PER_CLIENT=313`. The lineage matrix attaches GDB to the lab's own server processes, and the minor-release check can do so. The lab guide and the [lineage lab](lab/TXA-3.md) describe the environment variables.

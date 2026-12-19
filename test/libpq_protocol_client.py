@@ -86,6 +86,10 @@ pq.PQresStatus.restype = ctypes.c_char_p
 pq.PQresStatus.argtypes = [ctypes.c_int]
 pq.PQresultErrorMessage.restype = ctypes.c_char_p
 pq.PQresultErrorMessage.argtypes = [ctypes.c_void_p]
+pq.PQresultErrorField.restype = ctypes.c_char_p
+pq.PQresultErrorField.argtypes = [ctypes.c_void_p, ctypes.c_int]
+pq.PQtransactionStatus.restype = ctypes.c_int
+pq.PQtransactionStatus.argtypes = [ctypes.c_void_p]
 pq.PQntuples.restype = ctypes.c_int
 pq.PQntuples.argtypes = [ctypes.c_void_p]
 pq.PQnfields.restype = ctypes.c_int
@@ -114,6 +118,8 @@ pq.PQsendQueryParams.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int,
                                  ctypes.c_int]
 pq.PQgetResult.restype = ctypes.c_void_p
 pq.PQgetResult.argtypes = [ctypes.c_void_p]
+pq.PQsendQuery.restype = ctypes.c_int
+pq.PQsendQuery.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
 pq.PQsendFlushRequest.restype = ctypes.c_int
 pq.PQsendFlushRequest.argtypes = [ctypes.c_void_p]
 pq.PQflush.restype = ctypes.c_int
@@ -1673,6 +1679,769 @@ def report_role_before_sync(s):
     return "role=%r/%s" % (value, outcome)
 
 
+# TXA-52.  The extension recognises an API call only when the called function
+# is a member of pg_txanchor in schema txanchor.  ALTER EXTENSION ADD and DROP
+# FUNCTION change only pg_depend, which no system cache holds.  The member
+# cases record how a connection A sees such changes made by a second
+# connection B of the same database, which the capture cost changes must keep.
+# A calls the same function in a whole transaction just before B's change, so
+# that A has looked the function up before, and B vacuums the touched
+# catalogues after every change, so that no catalogue lookup of A can prune a
+# page or set a hint bit and write WAL in A's armed transaction.  Every case
+# puts the API functions back into the extension when it ends, also when it
+# fails.
+
+MEMBER_VACUUM = ("VACUUM pg_catalog.pg_depend, pg_catalog.pg_proc, pg_catalog.pg_namespace, "
+                 "pg_catalog.pg_extension, pg_catalog.pg_class, pg_catalog.pg_type, "
+                 "pg_catalog.pg_attribute")
+API_FUNCTIONS = "'arm', 'capture_write', 'take_commit_token'"
+PG_DIAG_SQLSTATE = ord("C")
+PQTRANS_IDLE = 0
+DBNAME = None
+
+RESTORE_MEMBERS = """DO $restore$
+DECLARE
+    f pg_catalog.regprocedure;
+BEGIN
+    IF pg_catalog.to_regnamespace('txanchor') IS NULL THEN
+        ALTER SCHEMA txanchor_moved RENAME TO txanchor;
+    END IF;
+    FOR f IN SELECT p.oid FROM pg_catalog.pg_proc p
+             WHERE p.pronamespace = 'public'::pg_catalog.regnamespace
+               AND p.proname IN (%(api)s) LOOP
+        EXECUTE pg_catalog.format('ALTER FUNCTION %%s SET SCHEMA txanchor', f);
+    END LOOP;
+    FOR f IN SELECT p.oid FROM pg_catalog.pg_proc p
+             WHERE p.pronamespace = 'txanchor'::pg_catalog.regnamespace
+               AND p.proname IN (%(api)s)
+               AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend d
+                               WHERE d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass
+                                 AND d.objid = p.oid AND d.deptype = 'e') LOOP
+        EXECUTE pg_catalog.format('ALTER EXTENSION pg_txanchor ADD FUNCTION %%s', f);
+    END LOOP;
+END
+$restore$""" % {"api": API_FUNCTIONS}
+
+
+def reply(value):
+    """A reply as the member cases print it: a token as its first three fields,
+    ARMED:<sequence> as ARMED:n, anything else unchanged."""
+    if value is None:
+        return "null"
+    if value.startswith("TXA1:"):
+        return ":".join(value.split(":")[:3])
+    if value != "ARMED" and kind(value) == "ARMED":
+        return "ARMED:n"
+    return value
+
+
+def raw_attempt(session, sql):
+    """The value of a simple-protocol statement as the server sent it, or ERROR
+    and the SQLSTATE."""
+    res = pq.PQexec(session.conn, sql.encode())
+    status = pq.PQresStatus(pq.PQresultStatus(res)).decode()
+    if status == "PGRES_FATAL_ERROR":
+        state = pq.PQresultErrorField(res, PG_DIAG_SQLSTATE)
+        pq.PQclear(res)
+        return "ERROR " + (state.decode() if state else "unknown")
+    return session.check(sql, res)
+
+
+def attempt(session, sql):
+    """The reply of a simple-protocol statement as the member cases print it."""
+    return reply(raw_attempt(session, sql))
+
+
+def change(b, step, sql):
+    """B changes the catalogue and vacuums what the change left behind."""
+    b.simple(step, sql)
+    b.simple(step + " vacuum", MEMBER_VACUUM)
+
+
+def restore(b):
+    change(b, "restore", RESTORE_MEMBERS)
+
+
+def with_peer(case):
+    """Run case(a, b) with a second connection b to the same database.  When the
+    case ends, a's transaction is rolled back and b restores the API functions."""
+    def run(a):
+        b = Session(DBNAME)
+        try:
+            return case(a, b)
+        finally:
+            if pq.PQtransactionStatus(a.conn) != PQTRANS_IDLE:
+                pq.PQclear(pq.PQexec(a.conn, b"ROLLBACK"))
+            restore(b)
+            b.finish()
+    return run
+
+
+def in_block(a, sql):
+    """The reply of one statement in a transaction that is rolled back."""
+    a.simple("begin", "BEGIN")
+    value = attempt(a, sql)
+    a.simple("rollback", "ROLLBACK")
+    return value
+
+
+def capture(a, request, delivery=None):
+    """BEGIN, arm, capture_write and COMMIT, then take; return the replies joined
+    by slashes.  With a delivery the outcome comes from the reported parameter
+    instead of take."""
+    a.simple("begin", "BEGIN")
+    if delivery:
+        armed = raw_attempt(a, "SELECT txanchor.arm('%s', '%s')" % (request, delivery))
+    else:
+        armed = raw_attempt(a, "SELECT txanchor.arm('%s')" % request)
+    written = attempt(a, "SELECT txanchor.capture_write('%s', 'op', 'payload')" % request)
+    a.simple("commit", "COMMIT")
+    if delivery:
+        last = describe(report_outcome(a.parameter(REPORT), armed, request), request)
+    else:
+        last = attempt(a, "SELECT txanchor.take_commit_token('%s')" % request)
+    return "%s/%s/%s" % (reply(armed), written, last)
+
+
+def receipt(a, request, isolation="", during=None):
+    """The same as capture for version 0.2.0, which keeps a receipt under the
+    request ID, so every request ID of that database is new.  during(), if
+    given, runs between arm and capture_write."""
+    a.simple("begin", "BEGIN" + isolation)
+    armed = attempt(a, "SELECT txanchor.arm('%s')" % request)
+    if during:
+        during()
+    written = attempt(a, "SELECT txanchor.capture_write('%s', 'op', 'payload')" % request)
+    a.simple("commit", "COMMIT")
+    taken = attempt(a, "SELECT txanchor.take_commit_token('%s')" % request)
+    return "%s/%s/%s" % (armed, written, taken)
+
+
+DROP_ARM = "ALTER EXTENSION pg_txanchor DROP FUNCTION txanchor.arm(text)"
+ADD_ARM = "ALTER EXTENSION pg_txanchor ADD FUNCTION txanchor.arm(text)"
+DROP_WRITE = "ALTER EXTENSION pg_txanchor DROP FUNCTION txanchor.capture_write(text, text, text)"
+ADD_WRITE = "ALTER EXTENSION pg_txanchor ADD FUNCTION txanchor.capture_write(text, text, text)"
+
+
+def members_between(a, b):
+    """M-1: between transactions, B removes arm(text), arm(text, text) with
+    report delivery, and take_commit_token between COMMIT and take, and adds
+    each back."""
+    negotiate(a)
+    shown = []
+    for name, signature, delivery in (("arm", "txanchor.arm(text)", None),
+                                      ("arm_report", "txanchor.arm(text, text)", "report")):
+        capture(a, "m1-%s-warm" % name, delivery)
+        change(b, "drop " + name, "ALTER EXTENSION pg_txanchor DROP FUNCTION " + signature)
+        dropped = in_block(a, "SELECT txanchor.arm('m1-%s-dropped'%s)" % (
+            name, ", 'report'" if delivery else ""))
+        change(b, "add " + name, "ALTER EXTENSION pg_txanchor ADD FUNCTION " + signature)
+        shown.append("%s_dropped=%s %s_added=%s" % (name, dropped, name,
+                                                     capture(a, "m1-%s-added" % name, delivery)))
+    capture(a, "m1-take-warm")
+    a.simple("begin", "BEGIN")
+    armed = attempt(a, "SELECT txanchor.arm('m1-take')")
+    written = attempt(a, "SELECT txanchor.capture_write('m1-take', 'op', 'payload')")
+    a.simple("commit", "COMMIT")
+    change(b, "drop take",
+           "ALTER EXTENSION pg_txanchor DROP FUNCTION txanchor.take_commit_token(text)")
+    dropped = attempt(a, "SELECT txanchor.take_commit_token('m1-take')")
+    change(b, "add take",
+           "ALTER EXTENSION pg_txanchor ADD FUNCTION txanchor.take_commit_token(text)")
+    shown.append("take_dropped=%s/%s/%s take_added=%s" % (armed, written, dropped,
+                                                         capture(a, "m1-take-added")))
+    return " ".join(shown)
+
+
+def members_between_receipt(a, b):
+    """M-1 for capture_write in version 0.2.0."""
+    receipt(a, "m1r-warm")
+    change(b, "drop write", DROP_WRITE)
+    dropped = receipt(a, "m1r-dropped")
+    change(b, "add write", ADD_WRITE)
+    return "write_dropped=%s write_added=%s" % (dropped, receipt(a, "m1r-added"))
+
+
+def members_in_transaction(a, b, tag, isolation):
+    """M-2: B removes capture_write after A's arm and before A's first write, so
+    A's transaction has no XID when it calls capture_write.  A new connection
+    loads the library inside its first transaction, which arm refuses, so a
+    capture that does that comes first."""
+    receipt(a, "m2%s-warm" % tag)
+    control = receipt(a, "m2%s-control" % tag, isolation)
+    dropped = receipt(a, "m2%s-dropped" % tag, isolation,
+                      lambda: change(b, "drop write", DROP_WRITE))
+    return "control=%s dropped=%s" % (control, dropped)
+
+
+def raw_result(raw, step):
+    """Read up to ReadyForQuery; return the reply of the one result, or ERROR
+    and the SQLSTATE."""
+    value = None
+    while True:
+        kind_, body = raw.receive(step, errors=True)
+        if kind_ == b"D":
+            size = struct.unpack("!i", body[2:6])[0]
+            value = None if size < 0 else body[6:6 + size].decode()
+        elif kind_ == b"E":
+            fields = {f[:1]: f[1:].decode(errors="replace") for f in body.split(b"\0") if f}
+            value = "ERROR " + fields.get(b"C", "unknown")
+        elif kind_ == b"Z":
+            return reply(value)
+
+
+def bind_then_execute(a, b, request, ddl):
+    """Parse and Bind arm(text) in A's transaction block and flush; let B run ddl;
+    then Execute and Sync."""
+    a.simple("begin", "BEGIN")
+    raw = RawProtocol(a)
+    raw.send("bind arm", raw_parse("SELECT txanchor.arm($1)", 1),
+             raw_bind([request.encode()]), RAW_FLUSH)
+    raw.until("bind arm", b"2")
+    if ddl:
+        change(b, "change", ddl)
+    raw.send("execute arm", raw_execute(""), RAW_SYNC)
+    value = raw_result(raw, "execute arm")
+    a.simple("rollback", "ROLLBACK")
+    return value
+
+
+def members_bind_execute(a, b):
+    """M-3: B removes arm(text) between A's Bind and Execute; the control
+    changes nothing."""
+    capture(a, "m3-warm")
+    dropped = bind_then_execute(a, b, "m3-dropped", DROP_ARM)
+    restore(b)
+    capture(a, "m3-control-warm")
+    control = bind_then_execute(a, b, "m3-control", None)
+    return "dropped=%s control=%s" % (dropped, control)
+
+
+def members_unrelated(a, b):
+    """M-5: invalidations that do not touch the API functions, a temporary
+    table and ANALYZE in B, between two captures of A."""
+    b.simple("table", "CREATE TABLE m5_stats(i integer)")
+    b.simple("rows", "INSERT INTO m5_stats SELECT pg_catalog.generate_series(1, 100)")
+    b.simple("vacuum", MEMBER_VACUUM)
+    capture(a, "m5-warm")
+    first = capture(a, "m5-first")
+    b.simple("temp table", "CREATE TEMP TABLE m5_temp(i integer)")
+    change(b, "analyze", "ANALYZE m5_stats")
+    second = capture(a, "m5-second")
+    change(b, "drop tables", "DROP TABLE m5_stats, m5_temp")
+    return "first=%s second=%s" % (first, second)
+
+
+def members_recreate(a, b):
+    """M-6: B drops and creates the extension while A keeps arm(text) prepared,
+    as a named protocol statement and with PREPARE.  EXECUTE is a statement of
+    its own, so the arm it runs comes after an effect."""
+    capture(a, "m6-warm")
+    a.parse("parse arm", "m6_protocol", "SELECT txanchor.arm($1)", [])
+    a.simple("prepare arm", "PREPARE m6_sql(text) AS SELECT txanchor.arm($1)")
+    shown = []
+    for state in ("before", "after"):
+        if state == "after":
+            b.simple("drop extension", "DROP EXTENSION pg_txanchor")
+            change(b, "create extension", "CREATE EXTENSION pg_txanchor")
+        for name, call in (("protocol", lambda r: a.execute_prepared("arm", "m6_protocol", [r])),
+                           ("sql", lambda r: raw_attempt(a, "EXECUTE m6_sql('%s')" % r))):
+            request = "m6-%s-%s" % (state, name)
+            a.simple("begin", "BEGIN")
+            armed = reply(call(request))
+            written = attempt(a, "SELECT txanchor.capture_write('%s', 'op', 'payload')" % request)
+            a.simple("commit", "COMMIT")
+            shown.append("%s_%s=%s/%s/%s" % (state, name, armed, written, attempt(
+                a, "SELECT txanchor.take_commit_token('%s')" % request)))
+    a.simple("deallocate", "DEALLOCATE m6_sql")
+    return " ".join(shown)
+
+
+MOVES = (("set_schema", "ALTER FUNCTION txanchor.%s SET SCHEMA public"),
+         ("rename", "ALTER SCHEMA txanchor RENAME TO txanchor_moved"))
+
+
+def move(ddl, signature):
+    return ddl % signature if "%s" in ddl else ddl
+
+
+def members_moved_arm(a, b):
+    """M-8, case (a): while A's transaction block is open, B
+    moves arm(text) to schema public or renames schema txanchor; A then calls
+    arm(text) and arm(text, text) by their old names."""
+    shown = []
+    for name, ddl in MOVES:
+        capture(a, "m8a-%s-warm" % name)
+        a.simple("begin", "BEGIN")
+        change(b, name, move(ddl, "arm(text)"))
+        first = attempt(a, "SELECT txanchor.arm('m8a-%s')" % name)
+        second = attempt(a, "SELECT txanchor.arm('m8a-%s-report', 'report')" % name)
+        a.simple("rollback", "ROLLBACK")
+        restore(b)
+        shown.append("%s=%s/%s" % (name, first, second))
+    return " ".join(shown)
+
+
+def members_moved_write(a, b):
+    """M-8, case (b): the same for capture_write in version 0.2.0, moved after
+    A's arm."""
+    shown = []
+    for name, ddl in MOVES:
+        receipt(a, "m8b-%s-warm" % name)
+        statement = move(ddl, "capture_write(text, text, text)")
+        shown.append("%s=%s" % (name, receipt(a, "m8b-" + name, "",
+                                              lambda: change(b, name, statement))))
+        restore(b)
+    return " ".join(shown)
+
+
+def members_stale_name(a, b):
+    """M-8, case (c): A last called arm(text) while it was in schema public; B
+    moves it back to txanchor while A's block is open, and A calls it by the
+    old name."""
+    capture(a, "m8c-warm")
+    change(b, "move out", "ALTER FUNCTION txanchor.arm(text) SET SCHEMA public")
+    outside = in_block(a, "SELECT public.arm('m8c-outside')")
+    a.simple("begin", "BEGIN")
+    change(b, "move back", "ALTER FUNCTION public.arm(text) SET SCHEMA txanchor")
+    stale = attempt(a, "SELECT public.arm('m8c-stale')")
+    a.simple("rollback", "ROLLBACK")
+    after = in_block(a, "SELECT txanchor.arm('m8c-after')")
+    return "outside=%s stale=%s after=%s" % (outside, stale, after)
+
+
+def members_moved_bind_execute(a, b):
+    """M-8 between Bind and Execute: B moves arm(text) or renames the schema."""
+    shown = []
+    for name, ddl in MOVES:
+        capture(a, "m8d-%s-warm" % name)
+        shown.append("%s=%s" % (name, bind_then_execute(a, b, "m8d-" + name,
+                                                         move(ddl, "arm(text)"))))
+        restore(b)
+    return " ".join(shown)
+
+
+def members_user_function(a, b):
+    """M-8e, case (e): B replaces a PL/pgSQL function of the application while
+    A's block is open.  A runs the old body until its transaction ends."""
+    body = ("CREATE OR REPLACE FUNCTION public.m8e_fn(text) RETURNS text LANGUAGE plpgsql "
+            "AS $$BEGIN RETURN '%s:' || $1; END$$")
+    change(b, "create", body % "old")
+    warm = attempt(a, "SELECT public.m8e_fn('w')")
+    a.simple("begin", "BEGIN")
+    before = attempt(a, "SELECT public.m8e_fn('0')")
+    change(b, "replace", body % "new")
+    during = attempt(a, "SELECT public.m8e_fn('1')")
+    a.simple("commit", "COMMIT")
+    after = attempt(a, "SELECT public.m8e_fn('2')")
+    change(b, "drop", "DROP FUNCTION public.m8e_fn(text)")
+    return "warm=%s before=%s during=%s after=%s" % (warm, before, during, after)
+
+
+def members_depend_locked(a, b):
+    """M-9, case (d): A's REPEATABLE READ transaction reads pg_depend before arm,
+    so A holds a lock on pg_depend, and B removes arm(text) between two arms."""
+    capture(a, "m9-warm")
+    a.simple("begin", "BEGIN ISOLATION LEVEL REPEATABLE READ")
+    a.simple("read", "SELECT count(*) > 0 FROM pg_catalog.pg_depend")
+    first = attempt(a, "SELECT txanchor.arm('m9-first')")
+    change(b, "drop arm", DROP_ARM)
+    second = attempt(a, "SELECT txanchor.arm('m9-second')")
+    a.simple("rollback", "ROLLBACK")
+    return "first=%s second=%s" % (first, second)
+
+
+def members_queue_reset(a, b):
+    """M-10: while A sleeps, B sends more invalidation messages than the queue
+    holds and removes capture_write, so A's next lookup starts from a reset of
+    its caches.  B then cancels A's sleep."""
+    receipt(a, "m10-warm")
+    pid = a.simple("pid", "SELECT pg_catalog.pg_backend_pid()")
+    if pq.PQsendQueryParams(a.conn, b"SELECT pg_catalog.pg_sleep(60)", 0, None, None, None,
+                            None, 0) != 1:
+        fail("sleep", pq.PQerrorMessage(a.conn).decode(errors="replace").strip())
+    b.simple("wait", "DO $$BEGIN FOR i IN 1..3000 LOOP "
+             "PERFORM pg_catalog.pg_stat_clear_snapshot(); "
+             "IF EXISTS (SELECT FROM pg_catalog.pg_stat_activity "
+             "WHERE pid = %s AND wait_event = 'PgSleep') THEN RETURN; END IF; "
+             "PERFORM pg_catalog.pg_sleep(0.01); END LOOP; "
+             "RAISE EXCEPTION 'connection A does not sleep'; END$$" % pid)
+    b.simple("flood", "DO $$BEGIN FOR i IN 1..1000 LOOP EXECUTE pg_catalog.format("
+             "'CREATE TEMP TABLE m10_%s(i integer)', i); END LOOP; END$$")
+    change(b, "drop write", DROP_WRITE)
+    b.simple("cancel", "SELECT pg_catalog.pg_cancel_backend(%s)" % pid)
+    while True:
+        res = pq.PQgetResult(a.conn)
+        if not res:
+            break
+        pq.PQclear(res)
+    after = receipt(a, "m10-after")
+    b.simple("discard", "DISCARD TEMP")
+    restore(b)
+    fresh = Session(DBNAME)
+    try:
+        receipt(fresh, "m10-final-warm")
+        final = receipt(fresh, "m10-final")
+    finally:
+        fresh.finish()
+    return "after=%s final=%s" % (after, final)
+
+
+def members_prepared(a, b):
+    """M-11: B removes capture_write in a prepared transaction, then commits it."""
+    gid = "txa_members_m11"
+    receipt(a, "m11-warm")
+    b.simple("begin", "BEGIN")
+    b.simple("drop write", DROP_WRITE)
+    b.simple("prepare", "PREPARE TRANSACTION '%s'" % gid)
+    try:
+        prepared = receipt(a, "m11-prepared")
+        change(b, "commit prepared", "COMMIT PREPARED '%s'" % gid)
+        committed = receipt(a, "m11-committed")
+    finally:
+        if b.simple("left", "SELECT count(*) FROM pg_catalog.pg_prepared_xacts "
+                    "WHERE gid = '%s'" % gid) != "0":
+            b.simple("rollback prepared", "ROLLBACK PREPARED '%s'" % gid)
+    return "prepared=%s committed=%s" % (prepared, committed)
+
+
+M12_FUNCTIONS = 10
+
+
+def members_many_functions(a, b):
+    """M-12: ten more functions in schema txanchor than the API has, called in
+    turn with the API, before and after B removes arm(text)."""
+    change(b, "create", "DO $$BEGIN FOR i IN 1..%d LOOP EXECUTE pg_catalog.format("
+           "'CREATE FUNCTION txanchor.m12_f%%s(text) RETURNS text LANGUAGE sql "
+           "RETURN $1 || %%L', i, i); END LOOP; END$$" % M12_FUNCTIONS)
+    calls = ["SELECT txanchor.m12_f%d('x')" % i for i in range(1, M12_FUNCTIONS + 1)]
+    shown = []
+    try:
+        capture(a, "m12-warm")
+        for round_ in range(2):
+            others = [attempt(a, call) for call in calls]
+            shown.append("round%d=%s/%s" % (round_, ",".join(others),
+                                            capture(a, "m12-%d" % round_)))
+        change(b, "drop arm", DROP_ARM)
+        for call in calls:
+            attempt(a, call)
+        shown.append("dropped=" + in_block(a, "SELECT txanchor.arm('m12-dropped')"))
+        change(b, "add arm", ADD_ARM)
+        for call in calls:
+            attempt(a, call)
+        shown.append("added=" + capture(a, "m12-added"))
+    finally:
+        change(b, "drop functions", "DO $$BEGIN FOR i IN 1..%d LOOP EXECUTE pg_catalog.format("
+               "'DROP FUNCTION txanchor.m12_f%%s(text)', i); END LOOP; END$$" % M12_FUNCTIONS)
+    return " ".join(shown)
+
+
+def members_failed_case(a, b):
+    """A case that fails after B removed arm(text) in the middle of A's
+    transaction.  The suite checks next that arm(text) is a member again."""
+    a.simple("begin", "BEGIN")
+    change(b, "drop arm", DROP_ARM)
+    fail("deliberate", "this case fails on purpose after removing arm(text)")
+
+
+# TXA-52, C3.  The extension parses again the whole text of arm, of every
+# application DML statement in an armed transaction and of every utility
+# statement in an armed transaction with application DML.  These cases record
+# today's tokens and refusals for such texts in many forms.  Each text is used
+# twice in a row, so that the second use finds it among the remembered texts
+# once the extension keeps what a parse of a text found.  Every case runs in a
+# new backend, which has remembered nothing.  The database and its tables come
+# from pg_txanchor_pipeline.sql.
+
+C3_LONG = "txa_c3_" + "x" * 63
+C3_VACUUM = MEMBER_VACUUM + (", pg_catalog.pg_index, pg_catalog.pg_constraint, "
+                             "pg_catalog.pg_rewrite, pg_catalog.pg_attrdef")
+C3_UPDATE = "UPDATE txa_c3 SET v = '%s' WHERE id = 1"
+
+
+def c3_query(session, step, sql):
+    """Send sql as one simple query.  Return the reply of every result with one
+    row of one column, ERROR and the SQLSTATE of an error, and nothing for other
+    results, joined by +."""
+    if not pq.PQsendQuery(session.conn, sql.encode()):
+        fail(step, pq.PQerrorMessage(session.conn).decode(errors="replace").strip())
+    shown = []
+    while True:
+        res = pq.PQgetResult(session.conn)
+        if not res:
+            return "+".join(shown)
+        status = pq.PQresStatus(pq.PQresultStatus(res)).decode()
+        if status == "PGRES_FATAL_ERROR":
+            state = pq.PQresultErrorField(res, PG_DIAG_SQLSTATE)
+            shown.append("ERROR " + (state.decode() if state else "unknown"))
+        elif status == "PGRES_TUPLES_OK" and pq.PQntuples(res) == 1 and pq.PQnfields(res) == 1:
+            shown.append(reply(pq.PQgetvalue(res, 0, 0).decode()))
+        elif status not in OK_STATUSES:
+            shown.append(status)
+        pq.PQclear(res)
+
+
+def c3_execute(session, step, name, values):
+    """Execute a prepared statement; return ERROR and the SQLSTATE of an error,
+    otherwise nothing."""
+    array = (ctypes.c_char_p * len(values))(*[v.encode() for v in values])
+    res = pq.PQexecPrepared(session.conn, name.encode(), len(values), array, None, None, 0)
+    status = pq.PQresStatus(pq.PQresultStatus(res)).decode()
+    if status == "PGRES_FATAL_ERROR":
+        state = pq.PQresultErrorField(res, PG_DIAG_SQLSTATE)
+        pq.PQclear(res)
+        return "ERROR " + (state.decode() if state else "unknown")
+    session.check(step, res)
+    return ""
+
+
+def c3_setup(session):
+    """Load the library and look up what an armed transaction needs, without an
+    armed transaction, so that nothing is remembered yet: arm outside a block
+    stops before it looks at its text, and DML outside an armed transaction is
+    not looked at.  Vacuum the catalogues, so that no lookup of this new backend
+    can prune a page or set a hint bit and write WAL before arm.  Notices are
+    kept in session.notices."""
+    session.collect_notices()
+    load(session)
+    session.simple("vacuum", C3_VACUUM)
+    session.simple("warm arm", "SELECT txanchor.arm('c3-warm')")
+    session.simple("warm update", C3_UPDATE % "warm")
+    session.simple("warm long", "UPDATE %s SET v = 'warm' WHERE id = 1" % C3_LONG)
+    session.simple("warm take", "SELECT txanchor.take_commit_token('c3-warm')")
+
+
+def c3_capture(session, request, statements, arm=None, commit="COMMIT"):
+    """One armed transaction: BEGIN, the arm text (a plain call by default),
+    each statement, the COMMIT text and take, each its own simple query.  A
+    statement is a text or the name and values of a prepared statement.  Return
+    the replies of arm, of the statements that have one, of COMMIT if it has one,
+    and of take, joined by /."""
+    session.simple("begin", "BEGIN")
+    shown = [c3_query(session, "arm", arm or "SELECT txanchor.arm('%s')" % request)]
+    for i, statement in enumerate(statements):
+        if isinstance(statement, str):
+            shown.append(c3_query(session, "statement %d" % i, statement))
+        else:
+            shown.append(c3_execute(session, "statement %d" % i, *statement))
+    shown.append(c3_query(session, "commit", commit))
+    shown.append(c3_query(session, "take", "SELECT txanchor.take_commit_token('%s')" % request))
+    return "/".join(value for value in shown if value)
+
+
+def c3_twice(session, request, statements, arm=None, commit="COMMIT"):
+    return ",".join(c3_capture(session, request, statements, arm, commit) for _ in range(2))
+
+
+def c3_arm_texts(session):
+    """P-1: the text of arm with spaces, comments and line breaks around the
+    call, with one and with two semicolons, before a second statement, after
+    BEGIN in one text, and arm after a BEGIN that ends a text of two
+    statements.  Each text arms twice in a row, each time with the same
+    UPDATE."""
+    c3_setup(session)
+    update = C3_UPDATE % "p1"
+    take = "SELECT txanchor.take_commit_token('c3-p1')"
+    shown = []
+    for label, text in (("plain", "SELECT txanchor.arm('c3-p1')"),
+                        ("comments", "  /* lead */ SELECT txanchor.arm('c3-p1') -- tail"),
+                        ("lines", "\n\tSELECT txanchor.arm('c3-p1')\n\t/* tail */\n"),
+                        ("semicolon", "SELECT txanchor.arm('c3-p1');"),
+                        ("semicolons", "SELECT txanchor.arm('c3-p1');;"),
+                        ("second", "SELECT txanchor.arm('c3-p1'); SELECT 1")):
+        shown.append("%s=%s" % (label, c3_twice(session, "c3-p1", [update], arm=text)))
+    for label, begin, arm in (("begin-and-arm", "BEGIN; SELECT txanchor.arm('c3-p1')", None),
+                              ("select-and-begin", "SELECT 1; BEGIN",
+                               "SELECT txanchor.arm('c3-p1')")):
+        verdicts = []
+        for _ in range(2):
+            replies = [c3_query(session, "begin", begin)]
+            if arm:
+                replies.append(c3_query(session, "arm", arm))
+            replies.append(c3_query(session, "update", update))
+            replies.append(c3_query(session, "commit", "COMMIT"))
+            replies.append(c3_query(session, "take", take))
+            verdicts.append("/".join(value for value in replies if value))
+        shown.append("%s=%s" % (label, ",".join(verdicts)))
+    return " ".join(shown)
+
+
+def c3_dml_texts(session):
+    """P-2: application DML in different spellings, with a qualified and a quoted
+    name, into a table of another schema, the shapes the extension refuses
+    (WITH, ON CONFLICT, INSERT ... SELECT, UPDATE ... FROM, DELETE ... USING)
+    and DML before a second statement.  Each text runs twice, in two rounds;
+    the rows are removed after each round outside any armed transaction."""
+    c3_setup(session)
+    shown = []
+    for label, statements in (
+            ("insert", ["INSERT INTO txa_c3 VALUES (101, 'a')",
+                        "DELETE FROM txa_c3 WHERE id = 101"]),
+            ("lower", ["insert into public.txa_c3 values (102, 'b');",
+                       "delete from public.txa_c3 where id = 102;"]),
+            ("quoted", ["/*c*/ INSERT INTO \"txa_c3\" (id, v) VALUES (103, 'c') -- tail",
+                        "/*c*/ DELETE FROM \"txa_c3\" WHERE id = 103 -- tail"]),
+            ("schema", ["INSERT INTO txa_c3_other.txa_c3 VALUES (104, 'd')",
+                        "DELETE FROM txa_c3_other.txa_c3 WHERE id = 104"]),
+            ("update", [C3_UPDATE % "e"]),
+            ("with", ["WITH x AS (SELECT 1) INSERT INTO txa_c3 VALUES (105, 'f')"]),
+            ("conflict", ["INSERT INTO txa_c3 VALUES (106, 'g') ON CONFLICT DO NOTHING"]),
+            ("select", ["INSERT INTO txa_c3 SELECT 107, 'h'"]),
+            ("from", ["UPDATE txa_c3 SET v = 'i' FROM (SELECT 1) s WHERE txa_c3.id = 1"]),
+            ("using", ["DELETE FROM txa_c3 USING (SELECT 1) s WHERE txa_c3.id = 999"]),
+            ("second", ["INSERT INTO txa_c3 VALUES (108, 'j'); SELECT 1"])):
+        verdicts = []
+        for _ in range(2):
+            verdicts.extend(c3_capture(session, "c3-p2", [statement])
+                            for statement in statements)
+            session.simple("clean", "DELETE FROM txa_c3 WHERE id > 100")
+        shown.append("%s=%s" % (label, ",".join(verdicts)))
+    return " ".join(shown)
+
+
+def c3_commit_texts(session):
+    """P-3: COMMIT spelled COMMIT, commit;, /*c*/ COMMIT, END and COMMIT AND NO
+    CHAIN, then COMMIT again and right after it COMMIT; SELECT 1, whose start is
+    the text COMMIT, while that text is among the seven texts used so far; then
+    SAVEPOINT a and RELEASE a in an armed transaction.  Each twice in a row."""
+    c3_setup(session)
+    update = C3_UPDATE % "p3"
+    shown = []
+    for label, commit in (("upper", "COMMIT"), ("lower", "commit;"),
+                          ("comment", "/*c*/ COMMIT"), ("end", "END"),
+                          ("chain", "COMMIT AND NO CHAIN"), ("again", "COMMIT"),
+                          ("second", "COMMIT; SELECT 1")):
+        shown.append("%s=%s" % (label, c3_twice(session, "c3-p3", [update], commit=commit)))
+    shown.append("savepoint=%s" % c3_twice(session, "c3-p3",
+                                           [update, "SAVEPOINT a", update, "RELEASE a"]))
+    return " ".join(shown)
+
+
+def c3_search_path(session):
+    """P-4: the same INSERT text in an armed transaction four times: into
+    txa_c3_p4, after a change of search_path, after the table is renamed and a
+    new one created under its name, and after that table is dropped and created
+    again.  Then the rows of each table."""
+    c3_setup(session)
+    insert = "INSERT INTO txa_c3_p4 VALUES (401, 'p4')"
+    shown = ["public=%s" % c3_capture(session, "c3-p4", [insert])]
+    session.simple("path", "SET search_path = txa_c3_other, public")
+    shown.append("path=%s" % c3_capture(session, "c3-p4", [insert]))
+    session.simple("reset path", "RESET search_path")
+    session.simple("rename", "ALTER TABLE txa_c3_p4 RENAME TO txa_c3_p4_old")
+    session.simple("create", "CREATE TABLE txa_c3_p4(id integer PRIMARY KEY, v text)")
+    session.simple("vacuum", C3_VACUUM)
+    shown.append("renamed=%s" % c3_capture(session, "c3-p4", [insert]))
+    session.simple("drop", "DROP TABLE txa_c3_p4")
+    session.simple("create again", "CREATE TABLE txa_c3_p4(id integer PRIMARY KEY, v text)")
+    session.simple("vacuum", C3_VACUUM)
+    shown.append("recreated=%s" % c3_capture(session, "c3-p4", [insert]))
+    shown.append("rows=%s" % ",".join(session.row(
+        "rows", "SELECT (SELECT count(*) FROM public.txa_c3_p4), "
+        "(SELECT count(*) FROM txa_c3_other.txa_c3_p4), "
+        "(SELECT count(*) FROM txa_c3_p4_old)")))
+    return " ".join(shown)
+
+
+def c3_backslash_quote(session):
+    """P-5: a prepared INSERT with E'\\'' in its text, executed in an armed
+    transaction twice, after backslash_quote is turned off and after it is
+    reset.  The extension parses the text again at every execution, and with
+    backslash_quote off that parse fails."""
+    c3_setup(session)
+    session.parse("parse", "c3_p5", "INSERT INTO txa_c3 VALUES ($1::integer, E'\\'' || $2)", [])
+    shown = []
+    for label, value, setting in (("first", "501", None), ("second", "502", None),
+                                  ("off", "503", "SET backslash_quote = off"),
+                                  ("reset", "504", "RESET backslash_quote")):
+        if setting:
+            session.simple("setting", setting)
+        shown.append("%s=%s" % (label, c3_capture(session, "c3-p5", [("c3_p5", [value, "x"])])))
+    shown.append("rows=%s" % session.simple(
+        "rows", "SELECT count(*) FROM txa_c3 WHERE id > 500 AND v = pg_catalog.chr(39) || 'x'"))
+    session.simple("clean", "DELETE FROM txa_c3 WHERE id > 100")
+    return " ".join(shown)
+
+
+def c3_many_texts(session):
+    """P-6: ten prepared INSERT texts that differ only in a comment, run in turn
+    twice in armed transactions, more texts than the extension keeps, then one
+    of them three times with other values."""
+    c3_setup(session)
+    for n in range(10):
+        session.parse("parse %d" % n, "c3_p6_%d" % n,
+                      "INSERT INTO txa_c3 VALUES ($1::integer, $2) /* text %d */" % n, [])
+    verdicts = []
+    for r in range(2):
+        verdicts.extend(c3_capture(session, "c3-p6",
+                                   [("c3_p6_%d" % n, [str(600 + 20 * n + r), "v"])])
+                        for n in range(10))
+    verdicts.extend(c3_capture(session, "c3-p6", [("c3_p6_0", [str(900 + k), "value %d" % k])])
+                    for k in range(3))
+    rows = session.simple("rows", "SELECT count(*) FROM txa_c3 WHERE id > 100")
+    session.simple("clean", "DELETE FROM txa_c3 WHERE id > 100")
+    return "texts=%s rows=%s" % (rounds(verdicts), rows)
+
+
+def c3_long_run(session, request, text, counts, verdicts):
+    """An armed transaction with one UPDATE text; append the number of notices
+    about the truncated identifier that the UPDATE produced, and the replies."""
+    session.simple("begin", "BEGIN")
+    armed = c3_query(session, "arm", "SELECT txanchor.arm('%s')" % request)
+    del session.notices[:]
+    updated = c3_query(session, "update", text)
+    counts.append(str(sum('"%s"' % C3_LONG in notice for notice in session.notices)))
+    c3_query(session, "commit", "COMMIT")
+    taken = c3_query(session, "take", "SELECT txanchor.take_commit_token('%s')" % request)
+    verdicts.append("/".join(value for value in (armed, updated, taken) if value))
+
+
+def c3_long_identifier(session):
+    """P-7: in a new backend, one armed UPDATE text with an identifier longer
+    than 63 bytes runs four times.  PostgreSQL's parse of each run sends one
+    notice that the identifier is truncated, and every parse by the extension
+    sends one more.  Before the third run, one armed transaction runs eight
+    other UPDATE texts, so that the backend has used more than eight texts."""
+    c3_setup(session)
+    text = "UPDATE %s SET v = 'p7' WHERE id = 1" % C3_LONG
+    counts, verdicts = [], []
+    for _ in range(2):
+        c3_long_run(session, "c3-p7", text, counts, verdicts)
+    verdicts.append(c3_capture(session, "c3-p7", [C3_UPDATE % ("p7-%d" % i) for i in range(8)]))
+    for _ in range(2):
+        c3_long_run(session, "c3-p7", text, counts, verdicts)
+    return "notices=%s tokens=%s" % (",".join(counts), rounds(verdicts))
+
+
+def c3_text_lengths(session):
+    """P-8: armed UPDATE texts with an identifier longer than 63 bytes, padded
+    by a comment to 1023, 1024 and 1025 bytes, and one with a backslash before
+    a quote in its comment.  Each runs twice in a row; the notices of each run."""
+    c3_setup(session)
+    head = "UPDATE %s SET v = 'p8' WHERE id = 1 /* " % C3_LONG
+    texts = []
+    for size in (1023, 1024, 1025):
+        text = head + "x" * (size - len(head) - 3) + " */"
+        if len(text.encode()) != size:
+            fail("text size", "the text has %d bytes, not %d" % (len(text.encode()), size))
+        texts.append((str(size), text))
+    texts.append(("quote", head + "\\' */"))
+    shown, verdicts = [], []
+    for label, text in texts:
+        counts = []
+        for _ in range(2):
+            c3_long_run(session, "c3-p8", text, counts, verdicts)
+        shown.append("%s=%s" % (label, ",".join(counts)))
+    return "%s tokens=%s" % (" ".join(shown), rounds(verdicts))
+
+
+def c3_rule(session):
+    """P-9: an INSERT that a DO INSTEAD rule turns into an UPDATE of another
+    table, twice in a row in an armed transaction."""
+    c3_setup(session)
+    return "rule=%s" % c3_twice(session, "c3-p9", ["INSERT INTO txa_c3_rule VALUES (1, 'p9')"])
+
+
 CASES = {
     "empty-before-begin": lambda s: before_begin(s, "", [INETOID]),
     "comment-before-begin": lambda s: before_begin(s, "/* only a comment */", [INETOID]),
@@ -1774,6 +2543,34 @@ CASES = {
     "report-walsender": report_walsender,
     "report-cleared-before-sync": report_cleared_before_sync,
     "report-role-before-sync": report_role_before_sync,
+    "members-between": with_peer(members_between),
+    "members-between-receipt": with_peer(members_between_receipt),
+    "members-in-transaction-rc": with_peer(
+        lambda a, b: members_in_transaction(a, b, "rc", " ISOLATION LEVEL READ COMMITTED")),
+    "members-in-transaction-rr": with_peer(
+        lambda a, b: members_in_transaction(a, b, "rr", " ISOLATION LEVEL REPEATABLE READ")),
+    "members-bind-execute": with_peer(members_bind_execute),
+    "members-unrelated": with_peer(members_unrelated),
+    "members-recreate": with_peer(members_recreate),
+    "members-moved-arm": with_peer(members_moved_arm),
+    "members-moved-write": with_peer(members_moved_write),
+    "members-stale-name": with_peer(members_stale_name),
+    "members-moved-bind-execute": with_peer(members_moved_bind_execute),
+    "members-user-function": with_peer(members_user_function),
+    "members-depend-locked": with_peer(members_depend_locked),
+    "members-queue-reset": with_peer(members_queue_reset),
+    "members-prepared": with_peer(members_prepared),
+    "members-many-functions": with_peer(members_many_functions),
+    "members-failed-case": with_peer(members_failed_case),
+    "c3-arm-texts": c3_arm_texts,
+    "c3-dml-texts": c3_dml_texts,
+    "c3-commit-texts": c3_commit_texts,
+    "c3-search-path": c3_search_path,
+    "c3-backslash-quote": c3_backslash_quote,
+    "c3-many-texts": c3_many_texts,
+    "c3-long-identifier": c3_long_identifier,
+    "c3-text-lengths": c3_text_lengths,
+    "c3-rule": c3_rule,
 }
 
 # Cases that connect with extra connection parameters.
@@ -1795,12 +2592,14 @@ RAW_CASES = {"fastpath-before-extended-begin", "generic-bind-before-arm",
              "declare-bind-before-arm", "create-table-as-bind-before-arm",
              "named-explain-stale-bind-before-arm", "call-bind-before-arm",
              "explain-parse-before-arm",
-             "set-bind-before-arm"}
+             "set-bind-before-arm", "members-bind-execute", "members-moved-bind-execute"}
 
 
 def main():
+    global DBNAME
     if len(sys.argv) != 3 or sys.argv[2] not in CASES:
         raise SystemExit("usage: libpq_protocol_client.py DBNAME {%s}" % ",".join(CASES))
+    DBNAME = sys.argv[1]
     session = Session(sys.argv[1], "sslmode=disable gssencmode=disable"
                       if sys.argv[2] in RAW_CASES else CONNECT_OPTIONS.get(sys.argv[2], ""))
     try:

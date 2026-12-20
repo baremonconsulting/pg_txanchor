@@ -17,6 +17,6 @@ Logical replication, multi-primary operation, unmanaged split brain, cross-datab
 - Prove exact capture for the supported set, including positive controls under concurrency and rejection of unproved or mixed effects.
 - Prove that supported surviving anchors remain usable and that the read protocol gives zero false `SATISFIED` and zero false `DIVERGED` results in the executed matrix and bounded model.
 - Verify bounded token handling, diagnostics without sensitive payloads, least-privilege SQL access and reproducible builds and tests. Record the tested PostgreSQL minor release and review internal API use for each minor release offered.
-- Measure capture overhead against the target of less than 10% TPS loss for a micro-transaction with a single SQL statement and no extra WAL in core mode. Report misses and inconclusive results with the comparison conditions.
+- Measure capture overhead and report it split into a fixed part per transaction, a variable part per write and an unpredictable part, together with the comparison conditions. Capture must add no extra WAL in core mode; report a miss of this condition or an inconclusive result.
 
 If exact commits cannot be proved on the target build, Jan can narrow the supported set, approve a separately labelled watermark experiment, or stop the exact approach. A PostgreSQL core change would be a separate design decision. [Consistency contract](consistency-contract.md) · [Validation plan](validation.md) · [Decisions](decisions.md)

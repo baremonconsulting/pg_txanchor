@@ -16,3 +16,22 @@ The model represents records with exact identities, ranges and branch membership
 The numeric-only mode can accept a lost write. Strict timeline equality can miss an inherited write and can accept a reused timeline. Local ancestry can accept a stale old branch. A completed-only release check can accept a snapshot in which an incompatible COMMIT has become visible while completion remains unpublished, as in T35. The candidate reaches the corresponding refusal and releases eligible inherited, post-WAIT and freshly revalidated reads.
 
 The model assumes trustworthy operator designation, valid physical replay and the PostgreSQL ordering between replay and visibility. The live matrix checks byte-level COMMIT boundaries, timelines and replay statistics. TLS authentication, connection object identity, SQL transaction handling and C history parsing are exercised by the live suites. Model bounds apply to its proof of the read and capture sequence. [Validation commands](../lab/README.md#validate-txa-7)
+
+## Bounded application-table proof (TXA-23)
+
+[TXAnchorApplication.tla](TXAnchorApplication.tla) keeps the actual application
+write sequence, snapshot membership and authoritative record history in the
+modeled environment. The protocol reads the delivered exact token, authority
+and lease observations, and paired replay positions. Independent safety
+invariants check snapshot membership, authoritative-prefix membership, genuine
+excluded commits and absence of released rows on refusal. The model assumes
+a trusted token origin and the physical replay and visibility ordering.
+
+The finite scenarios use seven commit identities, two timelines, one reader,
+one read attempt and at most one replay record in progress. Both supported
+isolation levels, later updates and deletes, covering WAIT, promotion and
+authority or backend changes are explored. Reachability checks require
+positive reads, genuine divergence and an in-flight replay refusal. The
+interval-crossing case is abstract. The comparison modes are confined to
+this finite model. The live laboratory proof has its own independent audit
+of genuine commits and application results. [Validation commands](../lab/README.md#validate-txa-23)

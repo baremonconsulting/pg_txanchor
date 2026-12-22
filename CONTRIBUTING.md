@@ -2,7 +2,7 @@
 
 ## Project stage
 
-`pg_txanchor` is a laboratory prototype. Version 0.5.0 is an unreleased development candidate for PostgreSQL 19.0. Jan Suchánek is the sole merge and release authority, and a green CI run does not release anything.
+`pg_txanchor` is a laboratory prototype. Version 0.6.0 is an unreleased candidate for an experimental preview on the [tested PostgreSQL 19.0 build](README.md#scope-and-limitations). Jan Suchánek is the sole merge and release authority, and a green CI run does not release anything.
 
 Discuss substantial changes before you implement them. Use the [Baremon contact page](https://www.baremon.eu/contact/).
 

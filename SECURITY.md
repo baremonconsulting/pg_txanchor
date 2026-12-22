@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-`pg_txanchor` has no released version. The unreleased 0.5.0 development line on `main` is the only maintained line. It carries no support-period or response-time commitment. Security assessment and fixes are provided on a best-effort basis.
+`pg_txanchor` has no released version. The unreleased 0.6.0 development line on `main` is the only maintained line. It carries no support-period or response-time commitment. Security assessment and fixes are provided on a best-effort basis.
 
 ## Reporting a vulnerability
 
@@ -24,4 +24,4 @@ Include the PostgreSQL version and build options, the `pg_txanchor` commit SHA, 
 - Its functions are revoked from `PUBLIC`. The lab guide grants the client interface to `txanchor_client` and the history function to `txanchor_diagnostics`. [Role grants](lab/README.md#direct-read-candidate)
 - `txanchor.capture_write` is the only `SECURITY DEFINER` function. Its `search_path` is pinned to `pg_catalog, pg_temp`.
 - Tokens are not authenticated. The candidate assumes that they come from trusted service clients.
-- On a PostgreSQL release that the build is not qualified for, capture and protected reads are refused.
+- Only the [tested PostgreSQL 19.0 build](README.md#scope-and-limitations) is qualified. On a server reporting a different PostgreSQL 19 minor version, the library refuses capture and protected reads if it loads. A different major version rejects the library.

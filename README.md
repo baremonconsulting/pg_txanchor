@@ -4,7 +4,7 @@
 
 **Laboratory prototype.** `pg_txanchor` (TXAnchor) is a PostgreSQL extension and validation suite. It explores how a client can prove that a physical replica has replayed a specific commit before it returns a read result, including after a supported promotion.
 
-Version 0.6.0 on `main` is an unreleased development candidate. It is qualified only for PostgreSQL 19.0 on Linux x86-64 and is not intended for production use. No release has been published.
+Version 0.6.0 on `main` is an unreleased candidate for an experimental preview. The tested profile uses direct connections to a PostgreSQL 19.0 writer and physical standby on Linux x86-64. Protected reads use synthetic receipts in one database. The prototype is for laboratory use only.
 
 ## The problem
 
@@ -24,7 +24,7 @@ The full contract and all outcomes are in the [consistency contract](docs/consis
 
 ## Example
 
-Capture on the writer. Send each command as a separate statement.
+This example shows capture on the writer. It assumes an eligible `app_widget` table and a role with the required privileges. On a new direct connection, first load the library with a standalone simple query, `SELECT txanchor.probe_version()`. Send each command separately. Continue with the writes only if `arm` returns `ARMED`. Take the token in the first statement after `COMMIT`.
 
 ```sql
 BEGIN;
@@ -35,35 +35,39 @@ COMMIT;
 SELECT txanchor.take_commit_token('request-1');
 ```
 
-`arm` returns `ARMED` when capture can start. The rules for the connection and the statements that capture accepts are in the [capture protocol](lab/README.md#exact-capture-protocol). The role grants, the Python reference client and a protected-read example are in the [direct read section](lab/README.md#direct-read-candidate) of the lab guide.
+The rules for the connection and the statements that capture accepts are in the [capture protocol](lab/README.md#exact-capture-protocol). The role grants, the Python reference client and a protected-read example are in the [direct read section](lab/README.md#direct-read-candidate) of the lab guide.
 
 **Experimental token report.** From version 0.6.0 a client can arm with `txanchor.arm('request-1', 'report')` and receive the result without `take_commit_token`. The server sends it as the reported parameter `pg_txanchor.commit_token`, with the ReadyForQuery that follows the `COMMIT`. The client checks first that the server offers this and that its role may use it, and accepts the value only if the sequence number and request ID equal those of its own `arm`, compared as strings. Otherwise the transaction has no token. The value format and the new signature may still change, and its effect on capture overhead has been measured only together with the other changes of version 0.6.0. [Token report](lab/README.md#token-report-experimental)
 
 ## What is verified
 
-Each result applies to the source revision named in its evidence. To reproduce one, check out that revision, verify the tree against the source manifest in the evidence directory and run the recorded commands.
+At [`b66a931e`](https://github.com/baremonconsulting/pg_txanchor/commit/b66a931e525f0de106ab25a497ef9fa32b8a6a8f), the [pinned CI job](https://github.com/baremonconsulting/pg_txanchor/actions/runs/51125497262) and all 15 phases of the [direct-profile qualification](https://github.com/baremonconsulting/pg_txanchor/actions/runs/51125497448) passed. The direct suite covered 46 cases, 1,032 protected-read attempts and 1,000 transport cycles. The separate 20-seed matrix recorded 33,037 reads with zero false `SATISFIED`, zero false `DIVERGED` and zero eligible anchors refused. All 13 model runs produced the expected outcomes. The `REL_19_STABLE` early-warning job failed the pipeline regression. Only the pinned build is qualified.
 
-| Area | Result | Recorded for | In CI |
-| --- | --- | --- | --- |
-| Exact commit capture | 10,016 application commits and 10,016 receipt commits, from 32 concurrent sessions each, matched independently decoded WAL and writer history. Excluded cases returned no exact anchor. [Evidence](evidence/TXA-2/result.md) | Token v2 candidate, [#7](https://github.com/baremonconsulting/pg_txanchor/pull/7) | Yes |
-| Lineage and authority, Python model | 20 seeds and 2,530 exact anchors with zero false `SATISFIED` and zero false `DIVERGED`. Exclusion of clones and snapshot-restored nodes relies on the operator's endpoint designation. [Evidence](evidence/TXA-3/result.md) | Archive v1 at `599194c`, archive v2 at `dbd37ab` | Yes |
-| Direct protocol | 46 named cases and 1,032 protected-read attempts with zero false `SATISFIED` and zero false `DIVERGED`. [Evidence](evidence/TXA-4/result.md) | [Frozen source and manifest](evidence/TXA-4/result.md#reproduce) | No |
-| 0.5.0 candidate: C validator, reference client and bounded TLA+ model | 20 seeds and 33,037 outcomes with zero false `SATISFIED`, zero false `DIVERGED` and zero eligible anchors refused. TLC explored 412 reachable states with all five invariants holding. [Evidence](evidence/TXA-7/result.md) | Commit `b1071e5` | No |
-| 0.6.0 full direct-profile qualification | All 15 phases passed, including 46 direct cases and the 20-seed candidate matrix with 33,037 outcomes. Zero false `SATISFIED`, zero false `DIVERGED` and zero eligible anchors refused. [Evidence](evidence/TXA-15/result.md) | Commit `97aa2dbd` | Scheduled |
+The earlier results below apply to the revisions shown. To reproduce a run, use its recorded source, manifest and commands. The [evidence audit](evidence/TXA-14/result.md) describes the checks and the limits of re-auditing older runs.
 
-The CI workflow runs the repository tests, the exact capture matrix, the PGXS regression suites, the physical replay check and the lineage matrix on every push to `main` and on every pull request. It also runs the bulk sample of the capture matrix and the reference client with the experimental token report. The [full direct-profile qualification](.github/workflows/direct-profile.yml) runs the production, stock, replay-barrier, candidate and model suites on a schedule and on manual dispatch. [Testing](TESTING.md)
+| Area | Result | Recorded for |
+| --- | --- | --- |
+| Exact commit capture | 10,016 application commits and 10,016 receipt commits, from 32 concurrent sessions each, matched independently decoded WAL and writer history. Excluded cases returned no exact anchor. [Evidence](evidence/TXA-2/result.md) | Token v2 candidate, [#7](https://github.com/baremonconsulting/pg_txanchor/pull/7) |
+| Lineage and authority, Python model | 20 seeds and 2,530 exact anchors with zero false `SATISFIED` and zero false `DIVERGED`. Exclusion of clones and snapshot-restored nodes relies on the operator's endpoint designation. [Evidence](evidence/TXA-3/result.md) | Archive v1 at `599194c`, archive v2 at `dbd37ab` |
+| Direct protocol | 46 named cases and 1,032 protected-read attempts with zero false `SATISFIED` and zero false `DIVERGED`. [Evidence](evidence/TXA-4/result.md) | [Frozen source and manifest](evidence/TXA-4/result.md#reproduce) |
+| 0.5.0 validator, reference client and bounded TLA+ model | 20 seeds and 33,037 outcomes with zero false `SATISFIED`, zero false `DIVERGED` and zero eligible anchors refused. TLC explored 412 reachable states with all five invariants holding. [Evidence](evidence/TXA-7/result.md) | Commit `b1071e5` |
+| 0.6.0 full direct-profile qualification | All 15 phases passed, including 46 direct cases and the 20-seed candidate matrix with 33,037 outcomes. Zero false `SATISFIED`, zero false `DIVERGED` and zero eligible anchors refused. [Evidence](evidence/TXA-15/result.md) | Commit `97aa2dbd` |
+
+[CI](.github/workflows/ci.yml) runs on pushes to `main`, pull requests, Mondays and manual dispatch. It covers the repository tests, capture, token report, PGXS regression, replay, reference client and lineage. The [full direct-profile qualification](.github/workflows/direct-profile.yml) runs on Mondays and manual dispatch. It also runs on pull requests and pushes to `main` that change the workflow, `lab/verify_direct_profile.py` or `test/test_direct_profile.py`. [Testing](TESTING.md)
 
 ## Scope and limitations
 
-- **PostgreSQL build.** The extension builds only against PostgreSQL 19.0 and is tested on the `REL_19_0` source. On another PostgreSQL 19 minor release the library loads without hooks and refuses capture and protected reads. A server of another major release rejects the library.
-- **Topology.** Physical replication, one database, one authoritative writer lineage designated by the operator, and direct connections only. Connection poolers, logical replication, multi-primary operation, two-phase commit and cross-database transactions are out of scope. VM or storage snapshot restore and independent clones are unsupported; their exclusion relies on the operator's endpoint designation.
+- **PostgreSQL build.** The tested source is [PostgreSQL 19.0, `REL_19_0`](https://github.com/postgres/postgres/commit/5c839a2a08b9b87a349be97371fac6c5a2873b10). The extension builds only against 19.0. If the library loads on a server reporting a different PostgreSQL 19 minor version, it installs no hooks and refuses capture and protected reads. A server of another major release rejects the library.
+- **Topology.** Physical replication, one database, one authoritative writer lineage designated by the operator, and direct connections only. Connection pools, poolers, proxies, logical replication, multi-primary operation, two-phase commit and cross-database transactions are out of scope. The operator must exclude independent clones and nodes restored from VM or storage snapshots.
 - **Capture.** Explicitly armed top-level transactions with `INSERT ... VALUES` or `DEFAULT VALUES`, single-table `UPDATE` and single-table `DELETE` on ordinary permanent heap tables. Rewrite rules, user triggers, partitioning, sequence access and writes to temporary, unlogged or foreign tables invalidate the request. Foreign keys qualify only as immediate, non-deferrable `NO ACTION` or `RESTRICT`.
 - **Laboratory receipt.** The evidence for protected reads uses the extension's synthetic receipt table, `txanchor.capture_receipts`. Protected reads of application tables are not part of the evidence.
 - **Token origin.** The candidate assumes that tokens come from trusted service clients. Tokens are not authenticated. Possession of a token does not grant SQL access.
 - **One owner per session.** A token belongs to one request and one physical backend. The protocol assumes a single owner of the connection from `arm` to `take_commit_token`, or with the token report until the client has read the value after the ReadyForQuery of its `COMMIT`, and from validation to the release of the result.
-- **Three version identifiers.** The extension version (`0.6.0`), the capture build (`txanchor.probe_version()`) and the validator profile (`txanchor.capabilities()`) are separate. Only the experimental token report is negotiated, through `txanchor.capabilities()` and the privilege on `txanchor.arm(text, text)`.
+- **Three version identifiers.** The extension version in `pg_extension.extversion` is `0.6.0`. The capture probe still reports `pg_txanchor/0.4.0 pg19-exact-capture-probe` from `txanchor.probe_version()`. The validator reports `pg_txanchor/0.6.0 txa-v2-exact direct-physical token-report` from `txanchor.capabilities()`. Only the experimental token report is negotiated, using that profile and the privilege on `txanchor.arm(text, text)`.
 - **Token report.** The token report is experimental. It needs a driver that exposes ParameterStatus; the lab uses libpq and psycopg2. The value stays in the backend and in the driver's copy until the next value or clear, so run `DISCARD ALL` before the connection passes to another application user. Other drivers and connection poolers are not verified, and a pooler that drops ParameterStatus leaves the transaction without a token. With the library in `shared_preload_libraries`, every connection receives the parameter with an empty value at startup, and an upgrade to 0.6.0 needs a server restart before `ALTER EXTENSION`.
-- **Capture overhead.** No percentage target is set for the TPS loss of capture. The earlier target of less than 10% for a micro-transaction with a single SQL statement was not met in laboratory measurements, and further optimisation of capture is not planned. Most of the overhead is fixed per transaction, so its relative share is highest for such micro-transactions. Other transaction shapes have not been measured. [Benchmark and acceptance](docs/validation.md#benchmark-and-candidate-acceptance)
+- **Synchronous replication.** Capture leaves the application's `synchronous_commit` setting in place. If a required synchronous standby stops acknowledging WAL, `COMMIT` can wait beyond `statement_timeout`. In the laboratory, cancelling that wait returned a warning, a successful local commit and an exact token. The standby could still be behind. Backend termination or connection loss before the reply left the client with `COMMIT_UNKNOWN`. Losing the connection after a successful reply but before token retrieval gave `COMMITTED_NO_TOKEN`. Setting `synchronous_commit` to `local` avoids the wait and changes the application's durability guarantee. Resolve an uncertain outcome before retrying a non-idempotent write.
+- **Waiting reads.** Each waiting read holds its own connection through the final check. The reference client accepts a timeout of 1 to 60,000 ms for a single `WAIT`. It provides no end-to-end deadline covering `COMMIT`, token retrieval and the read. No queue size or concurrency limit has been qualified for stalled replay.
+- **Capture overhead.** In a laboratory comparison with a single-row `INSERT`, capture missed the former target of less than 10% TPS loss. Most of the measured cost was fixed per transaction. There is no current percentage target. Further optimisation is deferred. [Benchmark and acceptance](docs/validation.md#benchmark-and-candidate-acceptance)
 - **Reference client.** The Python client in `lab/` is laboratory code. It is not a packaged library and its interface is not stable.
 - **Capture internals.** [#13](https://github.com/baremonconsulting/pg_txanchor/pull/13) lists further known limitations of the capture path.
 
@@ -71,7 +75,7 @@ The complete scope is in [docs/scope.md](docs/scope.md).
 
 ## Build and test
 
-The lab builds PostgreSQL 19.0 from source and runs disposable clusters on loopback ports. On Debian or Ubuntu:
+The lab builds PostgreSQL 19.0 from source and runs disposable clusters on loopback ports. The [lab guide](lab/README.md#build-and-validate) uses Python 3.11 or later for the matrix. The following commands assume Debian or Ubuntu with Git, Make and a C compiler.
 
 ```bash
 sudo apt-get install bison flex libicu-dev libipc-run-perl libreadline-dev libssl-dev zlib1g-dev python3-psycopg2 shellcheck
@@ -88,6 +92,26 @@ PGHOST=127.0.0.1 PGPORT="$PRIMARY_PORT" make installcheck PG_CONFIG="$PG_CONFIG"
 ```
 
 [TESTING.md](TESTING.md) describes every test layer. The [lab guide](lab/README.md) has the details.
+
+## Install, upgrade and remove in a disposable lab
+
+`lab/start_lab.sh` builds and installs the extension and enables it in `txanchor_lab`. For a separate disposable PostgreSQL 19.0 installation, set `PG_CONFIG` to the absolute path of that build's `pg_config`. From a clean source tree, check the version and install the files into each PostgreSQL installation used by the writer or a standby.
+
+```bash
+"$PG_CONFIG" --version
+make PG_CONFIG="$PG_CONFIG"
+make install PG_CONFIG="$PG_CONFIG"
+```
+
+**Install.** As a database superuser on the writer, run `CREATE EXTENSION pg_txanchor` in the test database. PostgreSQL uses the 0.4.0 installation script and both updates to reach 0.6.0. The extension creates its own `txanchor` schema and cannot be relocated. Let physical replication carry the database changes to the standby.
+
+**Upgrade.** Stop client activity and install the new files as above. Reconnect sessions that loaded the old library. If the library is in `shared_preload_libraries`, restart the affected servers before updating the database. As the extension owner, run `ALTER EXTENSION pg_txanchor UPDATE TO '0.6.0'` on the writer. The upgrades tested from 0.4.0 and 0.5.0 retained the existing grant on `txanchor.arm(text)`. The new `txanchor.arm(text, text)` overload needs its own `EXECUTE` grant for report delivery.
+
+**Check.** In the same database, `SELECT extversion FROM pg_extension WHERE extname = 'pg_txanchor'` should return `0.6.0`. Check the [role grants](lab/README.md#direct-read-candidate) after either installation or upgrade. Grant only the required client functions and receipt columns. Keep history diagnostics separate.
+
+**Remove.** Stop clients and save any receipts you need. As the extension owner, run `DROP EXTENSION pg_txanchor` in each affected database on the writer. This drops the extension's schema, functions and receipt table, including its rows. If other objects depend on the extension, review those dependencies before proceeding. Check that the version query returns no rows and let the standbys replay the change.
+
+Before removing files, make sure no other database or cluster uses the installation. Remove any `pg_txanchor` preload setting and restart affected servers. Close sessions that loaded the library. From the same source tree, run `make uninstall PG_CONFIG="$PG_CONFIG"` for each installation that received the files.
 
 ## Documentation
 

@@ -1,6 +1,7 @@
 """TXA-03 seeded PostgreSQL 19 promotion and operator-authority proof."""
 
 import argparse
+import gzip
 import hashlib
 import json
 import random
@@ -108,7 +109,7 @@ def initial_writer(fixture, seed, count, losses):
     return w, base, stale, prefix, full, common, excluded, watermarks
 
 
-def fork_proof(fixture, node, prefix, full, child_archive, fork):
+def fork_proof(fixture, node, prefix, full, child_archive, fork, origin_end, child_end):
     boundary = fork.end
     need_oracle(fork.start // SEGMENT == (boundary - 1) // SEGMENT and boundary % SEGMENT != 0,
                 "T12 COMMIT did not end within the fork segment")
@@ -129,9 +130,21 @@ def fork_proof(fixture, node, prefix, full, child_archive, fork):
         txt = (fixture.evidence.path / log).read_text()
         need_oracle("desc: COMMIT" in txt and f"{fork.start & LOW_XID:08X}" in txt,
                     "archive WAL lacks the decoded inherited COMMIT")
+    # Keep these synthetic archive segments with the private observations, outside
+    # fixture-data. The independent auditor can rehash the actual bytes after the
+    # stopped clusters and their archive directories have been reclaimed.
+    proof_dir = fixture.evidence.path / "private-wal"
+    proof_dir.mkdir(mode=0o700)
+    segments = {}
+    for role, archive, name, raw, through in (("origin", full, old_name, orig, origin_end),
+                                              ("prefix", prefix, old_name, clipped, boundary),
+                                              ("child", child_archive, new_name, copied, child_end)):
+        (proof_dir / f"{role}.wal.gz").write_bytes(gzip.compress(raw, compresslevel=1, mtime=0))
+        segments[role] = dict(archive=archive.name, segment=name,
+                              through=lsn_text(through), sha256=hashlib.sha256(raw).hexdigest())
     fixture.evidence.save("fork-bytes", dict(origin_segment=old_name, child_segment=new_name,
                           start=lsn_text(fork.start), end=lsn_text(boundary), authority=node.name,
-                          bytes_sha256=hashlib.sha256(orig[start:stop]).hexdigest()))
+                          bytes_sha256=hashlib.sha256(orig[start:stop]).hexdigest(), segments=segments))
 
 
 def stale_cases(fixture, stale, authority, common, lost):
@@ -268,7 +281,7 @@ def run_scenario(fixture, random_seed, count, controls):
     if foreign:
         reused_anchor(fixture, reader, target, foreign)
     observe_lossy(fixture, "T11", reader, target, common, lost)
-    fork_proof(fixture, authority_writer, prefix, full, archive, fork)
+    fork_proof(fixture, authority_writer, prefix, full, archive, fork, watermarks[-1], new[-1].end)
     observe_lossy(fixture, "T12", reader, target, common, lost)
     _, _, marks = observational_read(fixture, "T27", reader, target,
                                     [replace(a, end=end, watermark=True)
@@ -317,7 +330,7 @@ def run_scenario(fixture, random_seed, count, controls):
         incarnation_controls(fixture, authority, common, seed)
 
 
-def prune_completed_fixture(evidence, identity):
+def verify_completed_fixture(evidence, identity):
     root = evidence.path
     data = root / "fixture-data"
     physical_root = data.resolve(strict=True)
@@ -331,9 +344,15 @@ def prune_completed_fixture(evidence, identity):
         need_oracle(path.resolve(strict=True).is_relative_to(physical_root) and
                     hashlib.sha256(path.read_bytes()).hexdigest() == digest,
                     f"{root.name}: final archive hash mismatch for {path.name}")
+    return len(sealed)
+
+
+def prune_completed_fixture(evidence, identity):
+    verified = verify_completed_fixture(evidence, identity)
+    root = evidence.path
     free = shutil.disk_usage(root).free
-    shutil.rmtree(data)
-    evidence.save("storage", dict(phase="fixture pruned", verified_archive_files=len(sealed),
+    shutil.rmtree(root / "fixture-data")
+    evidence.save("storage", dict(phase="fixture pruned", verified_archive_files=verified,
                                   available_before=free, available_after=shutil.disk_usage(root).free))
 
 

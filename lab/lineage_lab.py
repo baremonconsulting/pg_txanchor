@@ -438,3 +438,8 @@ def replay_breakpoint(fixture, node, label, end, *, preceding_end=None):
             except subprocess.TimeoutExpired:
                 proc.terminate()
                 proc.wait(timeout=5)
+            log.flush()
+            fixture.evidence.save("debugger-result", dict(label=label, pid=ids[0],
+                                  exit_code=proc.returncode, reached=reached.exists(),
+                                  log_sha256=hashlib.sha256(logfile.read_bytes()).hexdigest()))
+    need_oracle(proc.returncode == 0 and reached.exists(), f"debugger gate incomplete for {label}")

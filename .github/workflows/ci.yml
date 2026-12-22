@@ -48,6 +48,7 @@ jobs:
           echo "LAB_ROOT=$RUNNER_TEMP/pg-txanchor-lab" >> "$GITHUB_ENV"
           echo "TXA3_ROOT=$RUNNER_TEMP/txa3-lineage" >> "$GITHUB_ENV"
           echo "TXA3_INPUT=$RUNNER_TEMP/txa3-lineage-input" >> "$GITHUB_ENV"
+          echo "TXA3_PUBLIC=$RUNNER_TEMP/txa3-lineage-public" >> "$GITHUB_ENV"
           echo "TXA44_CLIENT_ROOT=$RUNNER_TEMP/txa44-report-client" >> "$GITHUB_ENV"
           echo "TXA52_ROOT=$RUNNER_TEMP/txa52-checks" >> "$GITHUB_ENV"
           echo "UNQUALIFIED_SRC=$RUNNER_TEMP/postgresql-19-1" >> "$GITHUB_ENV"
@@ -217,31 +218,50 @@ jobs:
           git ls-files -z -- . ':(exclude)evidence/TXA-3/**' |
             xargs -0r sha256sum > "$TXA3_INPUT/source.sha256"
           test -s "$TXA3_INPUT/source.sha256"
-          PG_CONFIG="$PG_PREFIX/bin/pg_config" TXA3_PG_SRC="$PG_SRC" ./lab/verify_lineage.sh
+          PG_CONFIG="$PG_PREFIX/bin/pg_config" TXA3_PG_SRC="$PG_SRC" ./lab/verify_lineage.sh \
+            > "$RUNNER_TEMP/txa3-lineage-run.log" 2>&1
           sha256sum --strict --check --quiet "$TXA3_INPUT/source.sha256"
 
       - name: Scan server logs after the TXA-3 lineage matrix
         if: always() && steps.lineage.outcome != 'skipped'
         run: |
           python3 lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json \
-            --pg-ref "$PG_TAG" --label "TXA-3 lineage matrix" "$TXA3_ROOT"
+            --pg-ref "$PG_TAG" --label "TXA-3 lineage matrix" "$TXA3_ROOT" \
+            > "$RUNNER_TEMP/txa3-lineage-scan.log" 2>&1
 
-      - name: Upload TXA-3 lineage evidence
+      - name: Check public TXA-3 lineage summary
+        id: lineage_public_evidence
         if: always() && steps.lineage.outcome != 'skipped'
+        shell: bash
+        run: |
+          public="$TXA3_PUBLIC"
+          mkdir "$public"
+          cp "$TXA3_INPUT/source-commit.txt" "$TXA3_INPUT/source.sha256" "$public/"
+          for name in build-identity.txt case-counts.tsv; do
+            if test -f "$TXA3_ROOT/$name"; then cp "$TXA3_ROOT/$name" "$public/"; fi
+          done
+          python3 - "$TXA3_ROOT/audit.json" "$public/audit.json" <<'PY'
+          import json, pathlib, sys
+          sys.path.insert(0, 'lab')
+          from audit_lineage import public_summary
+          original, summary = map(pathlib.Path, sys.argv[1:])
+          if original.is_file():
+              report = public_summary(json.loads(original.read_text()))
+          else:
+              report = {'result': 'BLOCKED', 'evidence': 'audit_not_completed'}
+          summary.write_text(json.dumps(report, indent=2, sort_keys=True) + '\n')
+          PY
+          (cd "$public" && sha256sum -- * > SHA256SUMS)
+          files=()
+          for file in "$public"/*; do files+=(--file "$file"); done
+          python3 test/check_public_evidence.py "${files[@]}"
+
+      - name: Upload checked TXA-3 lineage summary
+        if: always() && steps.lineage_public_evidence.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pg-txanchor-lineage-evidence${{ matrix.artifact_suffix }}
-          path: |
-            ${{ env.TXA3_INPUT }}/
-            ${{ env.TXA3_ROOT }}/build-identity.txt
-            ${{ env.TXA3_ROOT }}/audit.json
-            ${{ env.TXA3_ROOT }}/case-counts.tsv
-            ${{ env.TXA3_ROOT }}/matrix.log
-            ${{ env.TXA3_ROOT }}/matrix/run-summary.json
-            ${{ env.TXA3_ROOT }}/matrix/s*/*.jsonl
-            !${{ env.TXA3_ROOT }}/matrix/s*/commands.jsonl
-            !${{ env.TXA3_ROOT }}/matrix/s*/failure.jsonl
-            ${{ env.TXA3_ROOT }}/matrix/s*/*.log
+          path: ${{ env.TXA3_PUBLIC }}/
           if-no-files-found: error
 
       - name: Check the remembered API calls and the history digest of timeline 2

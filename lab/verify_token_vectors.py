@@ -12,6 +12,8 @@ import subprocess
 from hashlib import sha256
 from pathlib import Path
 
+from token_report import NEGOTIATE_SQL, report_supported
+
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "test/data/token_vectors_v2.json"
@@ -103,14 +105,16 @@ def verify_validator(root, port, fixture):
                     raise AssertionError(f"{vector['name']}: {outcome}, expected {vector['validator']}")
 
             current = next(case for case in fixture["capabilities"] if case["name"] == "current")
-            cursor.execute("SELECT txanchor.capabilities()")
-            advertised, = cursor.fetchone()
-            if advertised != current["advertised"]:
-                raise AssertionError("current extension capabilities differ from the fixture")
+            cursor.execute(NEGOTIATE_SQL)
+            advertised, allowed = cursor.fetchone()
+            if (advertised, allowed) != (current["advertised"], current["allowed"]):
+                raise AssertionError("current capability negotiation differs from the fixture")
+            if report_supported(advertised, allowed) != current["report"]:
+                raise AssertionError("current report capability differs from the fixture")
     finally:
         connection.close()
 
-    print(f"PASS: {len(fixture['tokens'])} validator vectors and current capability advertisement")
+    print(f"PASS: {len(fixture['tokens'])} validator vectors and current capability negotiation")
 
 
 def main():

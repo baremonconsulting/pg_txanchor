@@ -31,8 +31,9 @@ The checks compile the formatter used by `take` and report delivery against
 the lab's PostgreSQL headers. They compare canonical results byte for byte,
 including an exact-sized output buffer and a short buffer. A read-only session
 on the lab writer checks `txanchor.validate` and the current capability
-advertisement. Every syntactically valid fixture has a synthetic identity
-different from the writer and must receive `CLUSTER_MISMATCH`. The Python
+negotiation, including the execute privilege. Every syntactically valid
+fixture has a synthetic identity different from the writer and must receive
+`CLUSTER_MISMATCH`. The Python
 and C checks run in CI, which retains the fixture hash and the C test results.
 
 Expected values follow the wire contract independently of the implementations.

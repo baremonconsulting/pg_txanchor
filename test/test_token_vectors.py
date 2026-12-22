@@ -1,13 +1,17 @@
 """The reference client consumes the same fixed vectors as the C checks."""
 
 import importlib.util
+import sys
 import unittest
 from dataclasses import asdict
+from pathlib import Path
 
-from lab.lineage import (Authority, History, Observation, Point, TokenError,
-                         coverage, parse_exact_token)
-from lab.token_report import report_supported
-from lab.verify_token_vectors import load_vectors
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lab"))
+
+from lineage import (Authority, History, Observation, Point, TokenError,
+                     coverage, parse_exact_token)
+from token_report import report_supported
+from verify_token_vectors import load_vectors
 
 
 class TokenVectorTests(unittest.TestCase):
@@ -39,7 +43,7 @@ class TokenVectorTests(unittest.TestCase):
 
     @unittest.skipUnless(importlib.util.find_spec("psycopg2"), "psycopg2 is not installed")
     def test_client_rejects_bad_tokens_before_observing_a_server(self):
-        from lab.direct_client import DirectSession
+        from direct_client import DirectSession
 
         # No connection: all these outcomes must be determined by preflight.
         session = object.__new__(DirectSession)

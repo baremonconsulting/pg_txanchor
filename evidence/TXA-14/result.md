@@ -36,3 +36,15 @@ Run `python3 -B lab/audit_candidate_matrix.py <private-matrix>` and
 against the retained complete matrix on the recorded source revision. The audit
 inputs and the public output have their own manifests. The result qualifies the
 audit of the existing direct physical laboratory profile.
+
+## Amendment — 22 December 2026
+
+The first hosted direct-profile qualification of PR #25 passed production
+capture, candidate installation, both direct groups and their independent
+protocol audit, then failed in the focused record-verification fixture. That
+fixture still used the previous signature of `fork_proof`. Revision
+`00b1a1a4557e6950f6776b53c5ddae150157f667` passes the two already-recorded
+archive cutoffs to the proof collector, and the focused B6 record-verification
+suite passed on that exact source and pinned stock binary. The change is
+limited to the focused fixture call. All 190 repository tests ran again,
+with 187 passing and three skipped. See the [focused recheck](final/record-verification-recheck.json) and its [source manifest](final/record-verification-source.sha256).

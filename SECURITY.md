@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-`pg_txanchor` has no released version. The unreleased 0.6.0 development line on `main` is the only maintained line. It carries no support-period or response-time commitment. Security assessment and fixes are provided on a best-effort basis.
+The 0.6.0 experimental preview line on `main` is the only maintained development line. Published source snapshots are listed on [GitHub Releases](https://github.com/baremonconsulting/pg_txanchor/releases). The preview carries no support-period or response-time commitment. Security assessment and fixes are provided on a best-effort basis.
 
 ## Reporting a vulnerability
 

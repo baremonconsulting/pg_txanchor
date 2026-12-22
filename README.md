@@ -4,7 +4,7 @@
 
 **Laboratory prototype.** `pg_txanchor` (TXAnchor) is a PostgreSQL extension and validation suite. It explores how a client can prove that a physical replica has replayed a specific commit before it returns a read result, including after a supported promotion.
 
-Version 0.6.0 on `main` is an unreleased candidate for an experimental preview. The tested profile uses direct connections to a PostgreSQL 19.0 writer and physical standby on Linux x86-64. Protected reads use synthetic receipts in one database. The prototype is for laboratory use only.
+Version 0.6.0 on `main` is the SQL extension version for the first experimental preview. Its GitHub tag is `v0.6.0-preview.1`. Publication status and source snapshots are listed on [GitHub Releases](https://github.com/baremonconsulting/pg_txanchor/releases). The tested profile uses direct connections to a PostgreSQL 19.0 writer and physical standby on Linux x86-64. Protected reads use synthetic receipts in one database. The prototype is for laboratory use only.
 
 ## The problem
 

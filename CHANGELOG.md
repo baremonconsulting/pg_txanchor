@@ -2,7 +2,11 @@
 
 All notable changes to `pg_txanchor` are documented in this file.
 
-No version has been released. The version numbers below are development steps of the extension's SQL interface on `main`. A version becomes a release only when a tag and release notes are published.
+The SQL version numbers below record development steps on `main`. The first experimental preview uses GitHub tag `v0.6.0-preview.1` and SQL extension version `0.6.0`. Published tags and release notes are listed on [GitHub Releases](https://github.com/baremonconsulting/pg_txanchor/releases).
+
+## v0.6.0-preview.1 — experimental preview
+
+The preview includes both the library changes and the 0.6.0 SQL interface recorded below. The historical headings use “unreleased” to describe the status of each development step at the time it was recorded. The preview is limited to the tested direct physical PostgreSQL 19.0 laboratory profile. [Scope and limitations](README.md#scope-and-limitations)
 
 ## Unreleased (library only, SQL version 0.6.0)
 

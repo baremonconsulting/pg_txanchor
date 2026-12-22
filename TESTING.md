@@ -85,9 +85,11 @@ and raw results in private evidence storage, with a verified second copy.
 `audit_sha256` records hashes of the original evidence files and
 `SHA256SUMS` covers the exact public files.
 
-The pinned `build-test-pg19 (REL_19_0)` check is the proposed required merge
-check. The maintenance-branch and scheduled qualification results have their
-own evidence boundaries. A successful check alone cannot authorize a release.
+The [Protect main ruleset](https://github.com/baremonconsulting/pg_txanchor/rules/28092662)
+requires the pinned `build-test-pg19 (REL_19_0)` check from GitHub Actions
+against the current base branch. The maintenance-branch and scheduled
+qualification results have their own evidence boundaries. A successful
+check alone cannot authorize a release.
 
 ## Evidence
 

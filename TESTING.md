@@ -41,7 +41,19 @@ Run them in this order, with the environment from the lab guide.
 
 CI runs both capture checks with `CLIENTS=32 TRANSACTIONS_PER_CLIENT=313`. The lineage matrix attaches GDB to the lab's own server processes, and the minor-release check can do so. The lab guide and the [lineage lab](lab/TXA-3.md) describe the environment variables.
 
-## 4. Laboratory suites outside CI
+## 4. Full direct-profile qualification
+
+The [direct-profile workflow](.github/workflows/direct-profile.yml) runs the full
+laboratory qualification on a GitHub-hosted runner every Monday and on manual
+dispatch. A change to the entry point or its workflow also runs it on pull
+requests and pushes to `main`. The [same entry point](lab/verify_direct_profile.py)
+runs the qualification locally, including an assertion-free production build,
+the separate replay-barrier build, the direct-protocol and candidate suites,
+the audited 20-seed matrix, the runtime suite and TLC. It records the exact
+source and binary identities and produces a checksummed evidence report.
+See the [qualification command](lab/README.md#qualify-the-direct-profile).
+
+The individual suites used by the entry point remain available:
 
 | Suite | Entry point | Extra requirements |
 | --- | --- | --- |
@@ -62,6 +74,20 @@ The workflow in `.github/workflows/ci.yml` runs on pushes to `main`, on pull req
 
 - `build-test-pg19 (REL_19_0)` builds the pinned PostgreSQL 19.0 source. Only this job counts as evidence for a release.
 - `build-test-pg19 (REL_19_STABLE)` builds the head of the PostgreSQL 19 maintenance branch as an early warning. Its failure does not fail a push or a pull request, but it fails the weekly and manual runs. When that branch reports 19.1, the job will fail at the extension build until the extension is qualified for that release.
+
+The separate `qualify-direct-profile (REL_19_0)` job runs the full direct-profile
+qualification above. Its manifest identifies the pinned PostgreSQL source and
+both builds, the exact extension revision, the driver and the validation
+inputs. Its public artifact contains the audited summaries, manifest, source
+checksums and report. A hosted runner discards its private fixture output when
+the job ends. A release-grade laboratory run retains the original audit inputs
+and raw results in private evidence storage, with a verified second copy.
+`audit_sha256` records hashes of the original evidence files and
+`SHA256SUMS` covers the exact public files.
+
+The pinned `build-test-pg19 (REL_19_0)` check is the proposed required merge
+check. The maintenance-branch and scheduled qualification results have their
+own evidence boundaries. A successful check alone cannot authorize a release.
 
 ## Evidence
 

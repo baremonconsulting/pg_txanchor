@@ -419,6 +419,47 @@ and history checks. Run `python3 lab/verify_direct_protocol.py --help` for the s
 and replay-barrier suites and `python3 lab/audit_direct_protocol.py --help` for their
 evidence checks.
 
+## Qualify the direct profile
+
+Use the same entry point as the scheduled direct-profile workflow to run the
+complete qualification against a clean, explicitly identified extension
+revision. It exports both source trees, builds stock PostgreSQL 19.0 without
+assertions and a separate instrumented replay-barrier build, and installs the
+extension into their isolated prefixes. The stock build retains debug symbols
+for the seeded matrix. Supply the pinned PostgreSQL source checkout at
+`5c839a2a08b9b87a349be97371fac6c5a2873b10` (`REL_19_0`), GDB with permission to
+attach to the disposable lab processes, PgBouncer, Python with psycopg2, Java
+17 and the pinned TLA+ tools v1.7.4 JAR.
+
+```bash
+revision=$(git rev-parse HEAD)
+run_parent=$(mktemp -d)
+python3 -B lab/verify_direct_profile.py \
+    --revision "$revision" --postgres-source "$PG19_SOURCE" \
+    --root "$run_parent/direct-profile" \
+    --pgbouncer "$(command -v pgbouncer)" --tlc "$TLA2TOOLS_JAR" \
+    --port 25000 --jobs 2 --build-jobs 2 \
+    --gdb-prefix "sudo -n timeout -k 5s 85s"
+```
+
+Set `PG19_SOURCE` and `TLA2TOOLS_JAR` to the verified local inputs first.
+The run directory must be new and outside both source checkouts. Select a
+free block of 480 loopback ports outside the ephemeral range and adjust
+`--jobs` to the available resources. The entry point runs the production
+capture, PGXS and replay checks, candidate installation, stock and
+replay-barrier matrices and their audit, record verification, the 20-seed
+candidate matrix and audit, runtime and model. It checks the source bytes
+and binary identities again before reporting success.
+
+For release evidence, retain `private/` in private evidence storage with a
+verified second copy. The files in `public/` contain
+the release manifest, source manifest, checked results and SHA-256 checksums.
+Verify them using `(cd "$run_parent/direct-profile/public" && sha256sum -c SHA256SUMS)`.
+The workflow checks these exact files for confidentiality before uploading
+them. Hosted jobs retain these checked public summaries as artifacts, while
+their raw fixture output is discarded with the runner. A failed stage leaves
+a failure report and does not qualify the revision.
+
 ## Validate TXA-7
 
 Build PostgreSQL at the pinned `REL_19_0` revision and install the candidate,

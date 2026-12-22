@@ -1,0 +1,78 @@
+name: pg_txanchor direct profile
+
+on:
+  schedule:
+    - cron: "43 6 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/direct-profile.yml"
+      - "lab/verify_direct_profile.py"
+      - "test/test_direct_profile.py"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/direct-profile.yml"
+      - "lab/verify_direct_profile.py"
+      - "test/test_direct_profile.py"
+
+permissions:
+  contents: read
+
+jobs:
+  qualify-direct-profile:
+    name: qualify-direct-profile (REL_19_0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Install qualification dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bison flex gdb libicu-dev libreadline-dev libssl-dev zlib1g-dev python3-psycopg2 pgbouncer openjdk-17-jre-headless
+
+      - name: Prepare pinned PostgreSQL and TLC inputs
+        shell: bash
+        run: |
+          git clone --depth 1 --branch REL_19_0 https://github.com/postgres/postgres.git "$RUNNER_TEMP/postgresql-19"
+          test "$(git -C "$RUNNER_TEMP/postgresql-19" rev-parse HEAD)" = "5c839a2a08b9b87a349be97371fac6c5a2873b10"
+          curl --fail --location --silent --show-error \
+            --output "$RUNNER_TEMP/tla2tools.jar" \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          printf '%s  %s\n' 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88 "$RUNNER_TEMP/tla2tools.jar" | sha256sum --check
+
+      - name: Qualify the pinned direct physical profile
+        id: qualification
+        run: |
+          python3 -B lab/verify_direct_profile.py \
+            --revision "$(git rev-parse HEAD)" \
+            --postgres-source "$RUNNER_TEMP/postgresql-19" \
+            --root "$RUNNER_TEMP/direct-profile" \
+            --pgbouncer "$(command -v pgbouncer)" \
+            --tlc "$RUNNER_TEMP/tla2tools.jar" \
+            --java /usr/lib/jvm/java-17-openjdk-amd64/bin/java \
+            --jobs 2 --build-jobs 2 \
+            --gdb-prefix "sudo -n timeout -k 5s 85s"
+
+      - name: Check public qualification evidence
+        id: public_evidence
+        if: always() && steps.qualification.outcome != 'skipped'
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/direct-profile/public"
+          sha256sum --strict --check SHA256SUMS
+          files=()
+          for file in *; do files+=(--file "$PWD/$file"); done
+          cd "$GITHUB_WORKSPACE"
+          python3 test/check_public_evidence.py "${files[@]}"
+
+      - name: Upload checked qualification evidence
+        if: always() && steps.public_evidence.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pg-txanchor-direct-profile-evidence
+          path: ${{ runner.temp }}/direct-profile/public/
+          if-no-files-found: error

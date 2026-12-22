@@ -72,7 +72,7 @@ The lab guide gives the commands. The exact commands of the recorded runs are in
 
 The workflow in `.github/workflows/ci.yml` runs on pushes to `main`, on pull requests, every Monday and on manual start. It has two jobs.
 
-- `build-test-pg19 (REL_19_0)` builds the pinned PostgreSQL 19.0 source. Only this job counts as evidence for a release.
+- `build-test-pg19 (REL_19_0)` builds the pinned PostgreSQL 19.0 source. Of these two jobs, only this job counts as evidence for a release.
 - `build-test-pg19 (REL_19_STABLE)` builds the head of the PostgreSQL 19 maintenance branch as an early warning. Its failure does not fail a push or a pull request, but it fails the weekly and manual runs. When that branch reports 19.1, the job will fail at the extension build until the extension is qualified for that release.
 
 The separate `qualify-direct-profile (REL_19_0)` job runs the full direct-profile

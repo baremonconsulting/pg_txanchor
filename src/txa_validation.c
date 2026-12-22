@@ -15,8 +15,8 @@
 
 #include "txa_dml.h"
 #include "txa_history.h"
+#include "txa_token.h"
 
-#define TXA_TOKEN_V2_MAX 232
 #define TXA_TOKEN_FIELDS 9
 
 typedef struct TxaAnchor

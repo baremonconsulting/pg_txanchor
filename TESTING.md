@@ -11,6 +11,40 @@ shellcheck lab/*.sh
 
 The Python tests check the repository layout, the CI workflow, the lab scripts and the server log scan, among others. They need Python 3.11 or newer, Bash and Git. Tests that need `psycopg2` are skipped without it.
 
+### Shared TXA v2 token vectors
+
+[`test/data/token_vectors_v2.json`](test/data/token_vectors_v2.json) is the
+versioned fixture for the existing [exact token format](lab/README.md#exact-token-v2).
+The Python tests compare every parsed field with the fixture, check foreign
+identity refusal in the reference model, check the client's preflight
+refusals and exercise report capability negotiation. Bounded legacy v1 tokens
+receive `UNSUPPORTED` from the client preflight and the C validator. The
+exact-v2 parser itself classifies them as `INVALID_TOKEN`.
+
+After starting the disposable lab, run the C checks with the same fixture.
+
+```bash
+python3 -B lab/verify_token_vectors.py --root "$LAB_ROOT"
+```
+
+The checks compile the formatter used by `take` and report delivery against
+the lab's PostgreSQL headers. They compare canonical results byte for byte,
+including an exact-sized output buffer and a short buffer. A read-only session
+on the lab writer checks `txanchor.validate` and the current capability
+advertisement. Every syntactically valid fixture has a synthetic identity
+different from the writer and must receive `CLUSTER_MISMATCH`. The Python
+and C checks run in CI, which retains the fixture hash and the C test results.
+
+Expected values follow the wire contract independently of the implementations.
+The timestamp boundaries use `MIN_TIMESTAMP` and exclusive `END_TIMESTAMP`
+in PostgreSQL's [REL_19_0 timestamp header](https://github.com/postgres/postgres/blob/5c839a2a08b9b87a349be97371fac6c5a2873b10/src/include/datatype/timestamp.h).
+LSN endpoints and integer bounds use unsigned 32-bit and 64-bit arithmetic.
+The ancestry fixtures were checked independently with `sha256sum` on the
+empty string and on the synthetic entry `1:0000000000000010`. The fixture
+includes the 232-byte input boundary, a 233-byte rejection, and the longest
+canonical fields. Successful parsing establishes syntax only. Token origin
+requires the protocol's separate evidence and trust assumptions.
+
 ## 2. PGXS regression
 
 ```bash
@@ -27,6 +61,7 @@ Run them in this order, with the environment from the lab guide.
 | --- | --- |
 | The server log scan reports deliberate crashes | `./lab/verify_log_scan.sh` |
 | Start the primary and the streaming standby | `./lab/start_lab.sh` |
+| Shared TXA v2 formatter and validator vectors | `python3 -B lab/verify_token_vectors.py --root "$LAB_ROOT"` |
 | Exact capture matrix | `./lab/verify_exact_capture.sh` |
 | Bulk sample of the capture matrix with the token report | `./lab/verify_report_capture.sh` |
 | PGXS regression | `make installcheck` as above |

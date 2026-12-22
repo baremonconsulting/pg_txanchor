@@ -1,0 +1,33 @@
+{
+  "audit_sha256": {
+    "candidate": "bfa148f6b762368cc6f07bce148311ee22a505fdb2536d8f83918cf175485bc4",
+    "capture/application-oracle.jsonl": "3fd55e32e9124d6f56ee677a829ca67dc32c0e4ed74a8918608b4291e759ccec",
+    "capture/attempts.jsonl": "18619fe72bd60d77211eafdf2842b67c67ad3e71185ccf8564f1ba46682f937b",
+    "capture/cases.jsonl": "4f2e0ff16e05d45b00137c2610801c76cc0bf03830bd3cca7d7d627121a419fa",
+    "capture/oracle.jsonl": "24a6d312fe80531dd9a188afbd47b10c6071fb2ae05777351b11d3656e6bb22b",
+    "direct": "5bee90ffeed1809462fa80d06d3d6656b2603d3816f1e8fc9ece966f77893688",
+    "matrix": "4085ea96cddabe6d1c004cf15013ea9c8e61624aebbf2b1d4a8705856b01448a",
+    "model": "1f412f2de06c0f1b69e650c77a4327451bdd4d1fc29a07a52ae196496816e447",
+    "record-verification": "e7515c0f8d697fd3ba665bc4840dc672697a1415809ee35d2644157937c29f40",
+    "runtime": "4f7a9cfce6d8a932e0d1735b681f1964065065240b1ea8726daa1c0b81e805b4"
+  },
+  "manifest_sha256": "aa4a461225c3b92a42f524805540975eb858764e6635ff06041b1bb960b476f8",
+  "phases": {
+    "build-replay-barrier": "PASS",
+    "build-stock": "PASS",
+    "candidate-audit": "PASS",
+    "candidate-installation": "PASS",
+    "direct-audit": "PASS",
+    "direct-replay-barrier": "PASS",
+    "direct-stock": "PASS",
+    "loopback-ports": "PASS",
+    "production-capture-audit": "PASS",
+    "production-capture-pgxs-replay": "PASS",
+    "production-runtime": "PASS",
+    "record-verification": "PASS",
+    "seeded-candidate-matrix": "PASS",
+    "tlc-model": "PASS",
+    "verify-inputs": "PASS"
+  },
+  "result": "PASS"
+}

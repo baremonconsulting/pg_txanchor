@@ -1,0 +1,82 @@
+{
+  "builds": {
+    "replay-barrier": {
+      "configure_flags": [
+        "--enable-debug",
+        "--with-openssl",
+        "--enable-cassert",
+        "--enable-injection-points"
+      ],
+      "postgres_version": "19.0",
+      "sha256": {
+        "initdb": "fb38f847f794b9379e75f82bfec13e74fbd489f2c737e610e3597bffca29d04f",
+        "injection_points.so": "6f81a50cf46db9b304ab44e406c78d448b34a8405fccc84d7b6e0cbce9208cb6",
+        "pg_basebackup": "375155e35720702e55c3695e9ac6df1ff6ff1eaf2a9be3eb8af7891d5f99ed27",
+        "pg_config": "6d2e980a567df7368522b1d256d5f330b47ca3a0bba70bf807fb01aea3d4a305",
+        "pg_ctl": "d0f4ae81ba111cdfa3d80163b73105dec10e1bf1de0aaffa0ded86ef00e5889d",
+        "pg_txanchor.so": "c796e99fd040cfc944e1f66ceb06e55f6f53b7025176a396f21b376ade5c20a3",
+        "pg_verifybackup": "e6a9faca7500f0a3ed6d9dffa3c4a92bd934196ff5c3b23ee3c0ab22205f8a07",
+        "pg_waldump": "bd9bcd88b1f625e98fd82d1c52e3b70af5a166abc1587ce68a6c7eb89958fa91",
+        "pg_walinspect.so": "21d49142f048b964c5a6bab869225f51d28f0c35d21316c28287e85c8f464e4c",
+        "pgbench": "445b22eb6afc2cbbae83c1c8a1122ae31944748b4c2a79aa84b4f8e43eb702ba",
+        "postgres": "879df9a58387e40722378be587e744a17cea82eb00b3523859bb62d7c70201fb",
+        "psql": "4776bce85724613a3a1c1a2df4603eb9bb75b6aa760d07cc18efb14028774d06"
+      }
+    },
+    "stock": {
+      "configure_flags": [
+        "--enable-debug",
+        "--with-openssl",
+        "--disable-cassert",
+        "--disable-injection-points"
+      ],
+      "postgres_version": "19.0",
+      "sha256": {
+        "initdb": "5e959c30b347a31919fecff0203661d32be54fd77daca4c58b98b2cc23dbc4c9",
+        "pg_basebackup": "a49675a174cd5b2f8a0d79a94a8f744b8908b13d58477f286d3cad01b3e46212",
+        "pg_config": "99e6e16e92ef4e3f7edf2d5ee0fbb4d08ad59598cc7819d07af4f2ac32e3e1cb",
+        "pg_ctl": "bff856182f4ee3f5ce8ccd3b025d87fafb84abb68ef2c44b51e325477d8a5522",
+        "pg_txanchor.so": "d7743eda6a1cd4556204c00f714571caabf3cbd74e348c08e5565a33c16f377a",
+        "pg_verifybackup": "279e166d8447eb02631c1984979d3b2c47995370088e8439b85f15da19c101e8",
+        "pg_waldump": "34cb12d439e670805292062ff2cfe3ace1ce82a8c2e9caf3be64872b6d1a0bff",
+        "pg_walinspect.so": "e0a3b2b138a9e5879c9382b71cc5edf7af16d4eead2d1b02862637194dc9e201",
+        "pgbench": "a730c931c90c99afa6f8bc969b971630db42b9161a706af310fcb0d154c84a75",
+        "postgres": "32f8f11730ea3c1f0b95901eca4c8619d287515ffa37f9e238cb2d6082568f63",
+        "psql": "dca5b71b6cb99b3a4b99937ea8af222ed60d4a6d407811353e292f3e4f3be0cc"
+      }
+    }
+  },
+  "compiler": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+  "inputs": {
+    "anchors_per_seed": 100,
+    "build_jobs": 4,
+    "capture_clients": 32,
+    "first_port": 25000,
+    "first_seed": 43002,
+    "matrix_jobs": 2,
+    "runtime_seed": 44011,
+    "seeds": 20,
+    "transactions_per_client": 313,
+    "transport_cycles": 1000
+  },
+  "java": "openjdk version \"17.0.21.1\" 2026-11-17",
+  "libpq": 190000,
+  "os": {
+    "architecture": "x86_64",
+    "id": "ubuntu",
+    "kernel": "7.0.0-44-generic",
+    "version": "24.04"
+  },
+  "pgbouncer": "PgBouncer 1.22.0",
+  "pgbouncer_sha256": "3b27eeb8ed4ab007f46a35ba00543f92b2bcb92465fbe141476cebb4774c10c6",
+  "postgres_revision": "5c839a2a08b9b87a349be97371fac6c5a2873b10",
+  "postgres_tag": "REL_19_0",
+  "psycopg2": "2.9.9",
+  "python": "3.12.3",
+  "replay_barrier_patch_sha256": "2bb95280676340f16e82b8d34f8e031d3931fa4f306cf32c557094cc38701252",
+  "runner_sha256": "f05841617d106535d53368caaacb80429130f1514c036c3ee21c0718e8d1a7c6",
+  "source_manifest_sha256": "dfd4a684b9fc31fc4eee783bcda51d1acda58ad490e26603840d909881570ee8",
+  "source_revision": "97aa2dbd769743cb8838f76b3f179ecf587183e3",
+  "source_tree": "b3aeb76ced42bcff88224a05d4c7ee4eb11eb4fb",
+  "tlc_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+}

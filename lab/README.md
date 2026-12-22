@@ -42,7 +42,7 @@ Stage the public copies and run `python3 test/check_public_evidence.py`. The che
 
 ## Continuous integration
 
-The GitHub workflow runs the build, the TXA-2 matrix, PGXS regression, the replay proof and the TXA-3 matrix in two jobs. The `REL_19_0` job builds the pinned source above. Only this job is evidence for a release. After the regression and replay proof, it also builds the pinned source with the version in `configure` set to 19.1, so that the server reports `server_version_num` 190001, and runs `lab/verify_unqualified_server.sh` against that server with the extension that the job installed. The `REL_19_STABLE` job builds the current head of the PostgreSQL 19 maintenance branch as an early warning for the next minor release. Its results are not release evidence. The workflow also runs every Monday and can be started manually. A failed `REL_19_STABLE` job does not fail the workflow for a push or pull request, but it fails the weekly and manual runs, so GitHub reports it. When the maintenance branch reports 19.1, the job will fail at the extension build until the extension is qualified for that release, because the extension builds only against PostgreSQL 19.0.
+The GitHub workflow runs the build, the TXA-2 matrix, PGXS regression, the replay proof and the TXA-3 matrix in two jobs. The `REL_19_0` job builds the pinned source above. Of these two jobs, only this job is evidence for a release. After the regression and replay proof, it also builds the pinned source with the version in `configure` set to 19.1, so that the server reports `server_version_num` 190001, and runs `lab/verify_unqualified_server.sh` against that server with the extension that the job installed. The `REL_19_STABLE` job builds the current head of the PostgreSQL 19 maintenance branch as an early warning for the next minor release. Its results are not release evidence. The workflow also runs every Monday and can be started manually. A failed `REL_19_STABLE` job does not fail the workflow for a push or pull request, but it fails the weekly and manual runs, so GitHub reports it. When the maintenance branch reports 19.1, the job will fail at the extension build until the extension is qualified for that release, because the extension builds only against PostgreSQL 19.0.
 
 CI runs `lab/scan_server_logs.py` after the TXA-2 matrix, after the regression and replay proof once the lab servers have stopped, after the TXA-3 matrix and after the checks of the remembered results. Each scan reads every `*.log` file below the lab or TXA-3 root, so a line can be reported by more than one scan. A line that starts with `TRAP:` (a failed assertion) or has severity `PANIC` fails the step. So does the postmaster's message that a server process was terminated by a signal or exited with an exit code other than 0, such as `client backend (PID 4245) was terminated by signal 11: Segmentation fault` or `client backend (PID 4246) exited with exit code 2` (a backend exits so after `SIGQUIT`). Exit code 1 of a background worker is not reported: it asks the postmaster to restart the worker, and the logical replication launcher exits with it at every shutdown. After such a crash PostgreSQL restarts, so a test that does not watch the crashed process can still pass. A failed assertion aborts its process, so the termination by signal 6 that follows a `TRAP:` line of the same process belongs to that line and is not reported again, unless the server reinitialized, shut down or started in between. An immediate shutdown, as in the T06 durability control, logs no such message. `lab/known_server_log_issues.json` lists known PostgreSQL defects, the refs on which each one is accepted, and a link to the upstream fix. A line that matches an entry's pattern is reported as a warning instead. The only entry is the PostgreSQL 19.0 assertion at the end of recovery that upstream fixed in `REL_19_STABLE` commit `5fb0166`. It matches only that assertion's site, `procarray.c` line 2071, and only on `REL_19_0`, so the maintenance-branch job fails if it appears there. A directory or log file that cannot be read also fails the step. The TXA-3 artifact includes the server logs of every node.
 
@@ -418,6 +418,47 @@ Run `python3 lab/verify_candidate.py --help` for the targeted installation, priv
 and history checks. Run `python3 lab/verify_direct_protocol.py --help` for the stock
 and replay-barrier suites and `python3 lab/audit_direct_protocol.py --help` for their
 evidence checks.
+
+## Qualify the direct profile
+
+Use the same entry point as the scheduled direct-profile workflow to run the
+complete qualification against a clean, explicitly identified extension
+revision. It exports both source trees, builds stock PostgreSQL 19.0 without
+assertions and a separate instrumented replay-barrier build, and installs the
+extension into their isolated prefixes. The stock build retains debug symbols
+for the seeded matrix. Supply the pinned PostgreSQL source checkout at
+`5c839a2a08b9b87a349be97371fac6c5a2873b10` (`REL_19_0`), GDB with permission to
+attach to the disposable lab processes, PgBouncer, Python with psycopg2, Java
+17 and the pinned TLA+ tools v1.7.4 JAR.
+
+```bash
+revision=$(git rev-parse HEAD)
+run_parent=$(mktemp -d)
+python3 -B lab/verify_direct_profile.py \
+    --revision "$revision" --postgres-source "$PG19_SOURCE" \
+    --root "$run_parent/direct-profile" \
+    --pgbouncer "$(command -v pgbouncer)" --tlc "$TLA2TOOLS_JAR" \
+    --port 25000 --jobs 2 --build-jobs 2 \
+    --gdb-prefix "sudo -n timeout -k 5s 85s"
+```
+
+Set `PG19_SOURCE` and `TLA2TOOLS_JAR` to the verified local inputs first.
+The run directory must be new and outside both source checkouts. Select a
+free block of 480 loopback ports outside the ephemeral range and adjust
+`--jobs` to the available resources. The entry point runs the production
+capture, PGXS and replay checks, candidate installation, stock and
+replay-barrier matrices and their audit, record verification, the 20-seed
+candidate matrix and audit, runtime and model. It checks the source bytes
+and binary identities again before reporting success.
+
+For release evidence, retain `private/` in private evidence storage with a
+verified second copy. The files in `public/` contain
+the release manifest, source manifest, checked results and SHA-256 checksums.
+Verify them using `(cd "$run_parent/direct-profile/public" && sha256sum -c SHA256SUMS)`.
+The workflow checks these exact files for confidentiality before uploading
+them. Hosted jobs retain these checked public summaries as artifacts, while
+their raw fixture output is discarded with the runner. A failed stage leaves
+a failure report and does not qualify the revision.
 
 ## Validate TXA-7
 

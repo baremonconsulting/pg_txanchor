@@ -1,0 +1,38 @@
+{
+  "builds": {
+    "replay-barrier": {
+      "cflags": "-Wall -Wmissing-prototypes -Wpointer-arith -Wdeclaration-after-statement -Werror=vla -Wmissing-format-attribute -Wold-style-declaration -Wimplicit-fallthrough=5 -Wcast-function-type -Wshadow=compatible-local -Wformat-security -fno-strict-aliasing -fwrapv -fexcess-precision=standard -Wno-format-truncation -Wno-stringop-truncation -g -O2 -Wstrict-prototypes -Wold-style-definition",
+      "compiler": "gcc",
+      "compiler_version": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+      "configure_flags": [
+        "--enable-debug",
+        "--with-openssl",
+        "--enable-cassert",
+        "--enable-injection-points"
+      ],
+      "source_patch_sha256": "2bb95280676340f16e82b8d34f8e031d3931fa4f306cf32c557094cc38701252",
+      "source_patch_verified": true
+    },
+    "stock": {
+      "cflags": "-Wall -Wmissing-prototypes -Wpointer-arith -Wdeclaration-after-statement -Werror=vla -Wmissing-format-attribute -Wold-style-declaration -Wimplicit-fallthrough=5 -Wcast-function-type -Wshadow=compatible-local -Wformat-security -fno-strict-aliasing -fwrapv -fexcess-precision=standard -Wno-format-truncation -Wno-stringop-truncation -g -O2 -Wstrict-prototypes -Wold-style-definition",
+      "compiler": "gcc",
+      "compiler_version": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+      "configure_flags": [
+        "--enable-debug",
+        "--with-openssl",
+        "--disable-cassert",
+        "--disable-injection-points"
+      ],
+      "source_patch_sha256": "2bb95280676340f16e82b8d34f8e031d3931fa4f306cf32c557094cc38701252",
+      "source_patch_verified": true
+    }
+  },
+  "candidate_audit_recheck_sha256": "4085ea96cddabe6d1c004cf15013ea9c8e61624aebbf2b1d4a8705856b01448a",
+  "direct_audit_recheck_sha256": "5bee90ffeed1809462fa80d06d3d6656b2603d3816f1e8fc9ece966f77893688",
+  "retained_evidence_manifest_sha256": "6bb4379a6bfb3569d35cc3b80843086abb715dd9621be050c3beda80dd5534e9",
+  "runner_revision": "5813731a6df496071642824c6cd625479c67c76f",
+  "source_manifest_sha256": "dfd4a684b9fc31fc4eee783bcda51d1acda58ad490e26603840d909881570ee8",
+  "source_revision": "97aa2dbd769743cb8838f76b3f179ecf587183e3",
+  "verified_evidence_files": 1268,
+  "verified_public_report_sha256": "511088028bf14c53386d75fe3e187e1165f189794f4f03dd7cc661cc59c4645b"
+}

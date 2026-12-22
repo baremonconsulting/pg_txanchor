@@ -1,0 +1,12 @@
+{
+  "counts": {
+    "backend": 5,
+    "policy": 4,
+    "promotion": 5,
+    "replay": 3,
+    "timeout": 3
+  },
+  "faults": 20,
+  "load_exact": 64,
+  "result": "PASS"
+}

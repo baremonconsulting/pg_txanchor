@@ -44,6 +44,7 @@
 
 #include "txa_dml.h"
 #include "txa_history.h"
+#include "txa_token.h"
 
 PG_MODULE_MAGIC;
 
@@ -61,7 +62,6 @@ PG_MODULE_MAGIC;
  * and the request ID, after the prefix and each followed by a colon but the
  * last.
  */
-#define TXA_TOKEN_V2_MAX 232
 StaticAssertDecl(TXA_TOKEN_V2_MAX ==
                  sizeof("TXA1:v2:exact:") - 1 +
                  3 * TXA_U64_CHARS + 2 * TXA_U32_CHARS + 2 * TXA_LSN_CHARS +
@@ -1224,14 +1224,12 @@ txa_format_outcome(const TxaResult *taken, char *buf, size_t size)
     if (taken->reason != TXA_REASON_NONE)
         length = snprintf(buf, size, "UNAVAILABLE:%s", txa_reason_name(taken->reason));
     else if (taken->token_v2)
-        length = snprintf(buf, size,
-                          "TXA1:v2:exact:" UINT64_FORMAT ":%u:%u:" UINT64_FORMAT
-                          ":%X/%X:%X/%X:" INT64_FORMAT ":%s:%s",
-                          taken->system_identifier, taken->database_oid, taken->timeline,
-                          U64FromFullTransactionId(taken->full_xid),
-                          LSN_FORMAT_ARGS(taken->commit_start),
-                          LSN_FORMAT_ARGS(taken->commit_end),
-                          taken->commit_time, taken->ancestry, taken->request.id);
+        return txa_format_exact_v2(buf, size,
+                                   taken->system_identifier, taken->database_oid,
+                                   taken->timeline, U64FromFullTransactionId(taken->full_xid),
+                                   taken->commit_start, taken->commit_end,
+                                   taken->commit_time, taken->ancestry,
+                                   taken->request.id);
     else
         length = snprintf(buf, size,
                           "TXA1:v1:exact:" UINT64_FORMAT ":%u:%u:" UINT64_FORMAT ":%X/%X:%s",

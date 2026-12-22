@@ -102,6 +102,12 @@ jobs:
         run: |
           PG_CONFIG="$PG_PREFIX/bin/pg_config" ./lab/start_lab.sh
 
+      - name: Verify shared TXA v2 token vectors
+        shell: bash
+        run: |
+          python3 -B lab/verify_token_vectors.py --root "$LAB_ROOT" \
+            |& tee "$LAB_ROOT/evidence/token-vectors.log"
+
       - name: Run TXA-2 exact capture matrix
         id: txa2
         run: |

@@ -1,0 +1,471 @@
+{
+  "schema_version": 1,
+  "token_format": "TXA v2 exact",
+  "tokens": [
+    {
+      "name": "epoch-zero",
+      "token": "TXA1:v2:exact:123:5:1:42:0/10:0/20:0:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": {
+        "system": 123,
+        "database": 5,
+        "timeline": 1,
+        "xid": 42,
+        "start": 16,
+        "end": 32,
+        "commit_time_us": 0,
+        "ancestry": "e3b0c44298fc1c149afbf4c8996fb924",
+        "request": "vector"
+      },
+      "canonical": true,
+      "validator": "CLUSTER_MISMATCH"
+    },
+    {
+      "name": "lsn-variant",
+      "token": "TXA1:v2:exact:123:5:1:42:0/11:0/30:0:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": {
+        "system": 123,
+        "database": 5,
+        "timeline": 1,
+        "xid": 42,
+        "start": 17,
+        "end": 48,
+        "commit_time_us": 0,
+        "ancestry": "e3b0c44298fc1c149afbf4c8996fb924",
+        "request": "vector"
+      },
+      "canonical": true,
+      "validator": "CLUSTER_MISMATCH"
+    },
+    {
+      "name": "xid-variant",
+      "token": "TXA1:v2:exact:123:5:1:4294967338:0/10:0/20:0:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": {
+        "system": 123,
+        "database": 5,
+        "timeline": 1,
+        "xid": 4294967338,
+        "start": 16,
+        "end": 32,
+        "commit_time_us": 0,
+        "ancestry": "e3b0c44298fc1c149afbf4c8996fb924",
+        "request": "vector"
+      },
+      "canonical": true,
+      "validator": "CLUSTER_MISMATCH"
+    },
+    {
+      "name": "request-variant",
+      "token": "TXA1:v2:exact:123:5:1:42:0/10:0/20:0:e3b0c44298fc1c149afbf4c8996fb924:Vector_2.1-alt",
+      "parsed": {
+        "system": 123,
+        "database": 5,
+        "timeline": 1,
+        "xid": 42,
+        "start": 16,
+        "end": 32,
+        "commit_time_us": 0,
+        "ancestry": "e3b0c44298fc1c149afbf4c8996fb924",
+        "request": "Vector_2.1-alt"
+      },
+      "canonical": true,
+      "validator": "CLUSTER_MISMATCH"
+    },
+    {
+      "name": "digest-variant",
+      "token": "TXA1:v2:exact:123:5:1:42:0/10:0/20:0:0a74d99632e3c9648c48cd6a2fccf3a1:vector",
+      "parsed": {
+        "system": 123,
+        "database": 5,
+        "timeline": 1,
+        "xid": 42,
+        "start": 16,
+        "end": 32,
+        "commit_time_us": 0,
+        "ancestry": "0a74d99632e3c9648c48cd6a2fccf3a1",
+        "request": "vector"
+      },
+      "canonical": true,
+      "validator": "CLUSTER_MISMATCH"
+    },
+    {
+      "name": "time-variant",
+      "token": "TXA1:v2:exact:123:5:1:42:0/10:0/20:-1:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": {
+        "system": 123,
+        "database": 5,
+        "timeline": 1,
+        "xid": 42,
+        "start": 16,
+        "end": 32,
+        "commit_time_us": -1,
+        "ancestry": "e3b0c44298fc1c149afbf4c8996fb924",
+        "request": "vector"
+      },
+      "canonical": true,
+      "validator": "CLUSTER_MISMATCH"
+    },
+    {
+      "name": "time-minimum",
+      "token": "TXA1:v2:exact:123:5:1:42:0/10:0/20:-211813488000000000:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": {
+        "system": 123,
+        "database": 5,
+        "timeline": 1,
+        "xid": 42,
+        "start": 16,
+        "end": 32,
+        "commit_time_us": -211813488000000000,
+        "ancestry": "e3b0c44298fc1c149afbf4c8996fb924",
+        "request": "vector"
+      },
+      "canonical": true,
+      "validator": "CLUSTER_MISMATCH"
+    },
+    {
+      "name": "time-last-valid",
+      "token": "TXA1:v2:exact:123:5:1:42:0/10:0/20:9223371331199999999:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": {
+        "system": 123,
+        "database": 5,
+        "timeline": 1,
+        "xid": 42,
+        "start": 16,
+        "end": 32,
+        "commit_time_us": 9223371331199999999,
+        "ancestry": "e3b0c44298fc1c149afbf4c8996fb924",
+        "request": "vector"
+      },
+      "canonical": true,
+      "validator": "CLUSTER_MISMATCH"
+    },
+    {
+      "name": "lsn-minimum",
+      "token": "TXA1:v2:exact:123:5:1:42:0/1:0/2:0:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": {
+        "system": 123,
+        "database": 5,
+        "timeline": 1,
+        "xid": 42,
+        "start": 1,
+        "end": 2,
+        "commit_time_us": 0,
+        "ancestry": "e3b0c44298fc1c149afbf4c8996fb924",
+        "request": "vector"
+      },
+      "canonical": true,
+      "validator": "CLUSTER_MISMATCH"
+    },
+    {
+      "name": "lsn-cross-high-word",
+      "token": "TXA1:v2:exact:123:5:1:42:0/FFFFFFFF:1/0:0:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": {
+        "system": 123,
+        "database": 5,
+        "timeline": 1,
+        "xid": 42,
+        "start": 4294967295,
+        "end": 4294967296,
+        "commit_time_us": 0,
+        "ancestry": "e3b0c44298fc1c149afbf4c8996fb924",
+        "request": "vector"
+      },
+      "canonical": true,
+      "validator": "CLUSTER_MISMATCH"
+    },
+    {
+      "name": "request-minimum",
+      "token": "TXA1:v2:exact:123:5:1:42:0/10:0/20:0:e3b0c44298fc1c149afbf4c8996fb924:a",
+      "parsed": {
+        "system": 123,
+        "database": 5,
+        "timeline": 1,
+        "xid": 42,
+        "start": 16,
+        "end": 32,
+        "commit_time_us": 0,
+        "ancestry": "e3b0c44298fc1c149afbf4c8996fb924",
+        "request": "a"
+      },
+      "canonical": true,
+      "validator": "CLUSTER_MISMATCH"
+    },
+    {
+      "name": "largest-canonical-fields",
+      "token": "TXA1:v2:exact:18446744073709551615:4294967295:4294967295:18446744073709551615:FFFFFFFF/FFFFFFFE:FFFFFFFF/FFFFFFFF:9223371331199999999:e3b0c44298fc1c149afbf4c8996fb924:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-",
+      "parsed": {
+        "system": 18446744073709551615,
+        "database": 4294967295,
+        "timeline": 4294967295,
+        "xid": 18446744073709551615,
+        "start": 18446744073709551614,
+        "end": 18446744073709551615,
+        "commit_time_us": 9223371331199999999,
+        "ancestry": "e3b0c44298fc1c149afbf4c8996fb924",
+        "request": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+      },
+      "canonical": true,
+      "validator": "CLUSTER_MISMATCH",
+      "bytes": 231
+    },
+    {
+      "name": "size-limit",
+      "token": "TXA1:v2:exact:18446744073709551615:4294967295:4294967295:18446744073709551615:FFFFFFFF/FFFFFFFE:FFFFFFFF/FFFFFFFF:-0211813488000000000:e3b0c44298fc1c149afbf4c8996fb924:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-",
+      "parsed": {
+        "system": 18446744073709551615,
+        "database": 4294967295,
+        "timeline": 4294967295,
+        "xid": 18446744073709551615,
+        "start": 18446744073709551614,
+        "end": 18446744073709551615,
+        "commit_time_us": -211813488000000000,
+        "ancestry": "e3b0c44298fc1c149afbf4c8996fb924",
+        "request": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+      },
+      "canonical": false,
+      "validator": "CLUSTER_MISMATCH",
+      "bytes": 232
+    },
+    {
+      "name": "over-size-limit",
+      "token": "TXA1:v2:exact:18446744073709551615:4294967295:4294967295:18446744073709551615:FFFFFFFF/FFFFFFFE:FFFFFFFF/FFFFFFFF:-0211813488000000000:e3b0c44298fc1c149afbf4c8996fb924:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-a",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN",
+      "bytes": 233
+    },
+    {
+      "name": "empty",
+      "token": "",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    },
+    {
+      "name": "truncated",
+      "token": "TXA1:v2:exact:123:5:1:42:0/10:0/20:0:e3b0c44298fc1c149afbf4c8996fb924",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    },
+    {
+      "name": "legacy-v1",
+      "token": "TXA1:v1:exact:123:5:1:42:0/20:vector",
+      "parsed": null,
+      "canonical": false,
+      "validator": "UNSUPPORTED"
+    },
+    {
+      "name": "unknown-version",
+      "token": "TXA1:v3:exact:123:5:1:42:0/10:0/20:0:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    },
+    {
+      "name": "unsupported-kind",
+      "token": "TXA1:v2:watermark:123:5:1:42:0/10:0/20:0:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    },
+    {
+      "name": "zero-system",
+      "token": "TXA1:v2:exact:0:5:1:42:0/10:0/20:0:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    },
+    {
+      "name": "system-overflow",
+      "token": "TXA1:v2:exact:18446744073709551616:5:1:42:0/10:0/20:0:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    },
+    {
+      "name": "database-zero",
+      "token": "TXA1:v2:exact:123:0:1:42:0/10:0/20:0:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    },
+    {
+      "name": "database-overflow",
+      "token": "TXA1:v2:exact:123:4294967296:1:42:0/10:0/20:0:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    },
+    {
+      "name": "timeline-zero",
+      "token": "TXA1:v2:exact:123:5:0:42:0/10:0/20:0:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    },
+    {
+      "name": "timeline-overflow",
+      "token": "TXA1:v2:exact:123:5:4294967296:42:0/10:0/20:0:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    },
+    {
+      "name": "xid-reserved",
+      "token": "TXA1:v2:exact:123:5:1:2:0/10:0/20:0:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    },
+    {
+      "name": "xid-reserved-after-wrap",
+      "token": "TXA1:v2:exact:123:5:1:4294967298:0/10:0/20:0:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    },
+    {
+      "name": "xid-overflow",
+      "token": "TXA1:v2:exact:123:5:1:18446744073709551616:0/10:0/20:0:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    },
+    {
+      "name": "lsn-zero",
+      "token": "TXA1:v2:exact:123:5:1:42:0/0:0/20:0:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    },
+    {
+      "name": "lsn-equal",
+      "token": "TXA1:v2:exact:123:5:1:42:0/20:0/20:0:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    },
+    {
+      "name": "lsn-reversed",
+      "token": "TXA1:v2:exact:123:5:1:42:0/21:0/20:0:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    },
+    {
+      "name": "lsn-overflow",
+      "token": "TXA1:v2:exact:123:5:1:42:0/10:100000000/0:0:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    },
+    {
+      "name": "lsn-malformed",
+      "token": "TXA1:v2:exact:123:5:1:42:0-G:0/20:0:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    },
+    {
+      "name": "time-before-minimum",
+      "token": "TXA1:v2:exact:123:5:1:42:0/10:0/20:-211813488000000001:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    },
+    {
+      "name": "time-at-exclusive-end",
+      "token": "TXA1:v2:exact:123:5:1:42:0/10:0/20:9223371331200000000:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    },
+    {
+      "name": "time-overflow",
+      "token": "TXA1:v2:exact:123:5:1:42:0/10:0/20:9223372036854775808:e3b0c44298fc1c149afbf4c8996fb924:vector",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    },
+    {
+      "name": "digest-short",
+      "token": "TXA1:v2:exact:123:5:1:42:0/10:0/20:0:e3b0c44298fc1c149afbf4c8996fb92:vector",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    },
+    {
+      "name": "digest-uppercase",
+      "token": "TXA1:v2:exact:123:5:1:42:0/10:0/20:0:E3B0C44298FC1C149AFBF4C8996FB924:vector",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    },
+    {
+      "name": "request-empty",
+      "token": "TXA1:v2:exact:123:5:1:42:0/10:0/20:0:e3b0c44298fc1c149afbf4c8996fb924:",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    },
+    {
+      "name": "request-too-long",
+      "token": "TXA1:v2:exact:123:5:1:42:0/10:0/20:0:e3b0c44298fc1c149afbf4c8996fb924:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-a",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    },
+    {
+      "name": "request-invalid-character",
+      "token": "TXA1:v2:exact:123:5:1:42:0/10:0/20:0:e3b0c44298fc1c149afbf4c8996fb924:vector/alt",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    },
+    {
+      "name": "request-non-ascii",
+      "token": "TXA1:v2:exact:123:5:1:42:0/10:0/20:0:e3b0c44298fc1c149afbf4c8996fb924:v\u00e9ctor",
+      "parsed": null,
+      "canonical": false,
+      "validator": "INVALID_TOKEN"
+    }
+  ],
+  "capabilities": [
+    {
+      "name": "current",
+      "advertised": "pg_txanchor/0.6.0 txa-v2-exact direct-physical token-report",
+      "allowed": true,
+      "report": true
+    },
+    {
+      "name": "before-report",
+      "advertised": "pg_txanchor/0.5.0 txa-v2-exact direct-physical",
+      "allowed": true,
+      "report": false
+    },
+    {
+      "name": "similar-name",
+      "advertised": "pg_txanchor/0.6.0 txa-v2-exact direct-physical token-report-next",
+      "allowed": true,
+      "report": false
+    },
+    {
+      "name": "permission-denied",
+      "advertised": "pg_txanchor/0.6.0 txa-v2-exact direct-physical token-report",
+      "allowed": false,
+      "report": false
+    },
+    {
+      "name": "permission-unknown",
+      "advertised": "pg_txanchor/0.6.0 txa-v2-exact direct-physical token-report",
+      "allowed": null,
+      "report": false
+    },
+    {
+      "name": "missing-capabilities",
+      "advertised": null,
+      "allowed": true,
+      "report": false
+    }
+  ]
+}

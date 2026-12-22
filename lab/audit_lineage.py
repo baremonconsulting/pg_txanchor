@@ -35,7 +35,7 @@ REFUSALS = {
     "T34": "CLUSTER_MISMATCH",
     "T34b": "UNSUPPORTED",
 }
-READ_OUTCOMES = {"SATISFIED", "DIVERGED", "HISTORY_UNKNOWN", "AUTHORITY_UNKNOWN", "CLUSTER_MISMATCH",
+READ_OUTCOMES = {"SATISFIED", "BEHIND", "DIVERGED", "HISTORY_UNKNOWN", "AUTHORITY_UNKNOWN", "CLUSTER_MISMATCH",
                  "UNSUPPORTED", "TOPOLOGY_CHANGED", "INVALID_TOKEN", "NOT_COVERED", "TIMEOUT", "CANCELLED"}
 
 
@@ -605,6 +605,9 @@ def write_case_counts(path, measurements):
 
 def audit(root, *, case_counts=None):
     results = read_json(root / "run-summary.json")
+    seed_ids = [result["seed"] for result in results]
+    check(len(set(seed_ids)) == len(seed_ids), "duplicate seed")
+    check(all(result["result"] == "PASS" for result in results), "failed seed")
     if len(results) < 20:
         raise MissingEvidence("G1-C2 requires 20 independent seeded runs per scenario")
     seeds = set()
@@ -616,7 +619,6 @@ def audit(root, *, case_counts=None):
     systems = set()
     for result in results:
         seed = result["seed"]
-        check(seed not in seeds and result["result"] == "PASS", "duplicate or failed seed")
         path = root / f"s{seed}"
         identity, = rows(path, "run")
         check(identity["seed"] == seed, f"{path.name}: wrong seed identity")

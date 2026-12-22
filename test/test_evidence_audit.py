@@ -46,11 +46,19 @@ class EvidenceAuditTests(unittest.TestCase):
                          {"result": "BLOCKED"})
         report = dict(result="PASS", seeds=[1], independent_writer_systems=1, runs_per_core_case=1,
                       controls_runs=1, false_satisfied=0, false_diverged=0, eligible_refusals=0,
-                      outcome_mismatches=0, known_limitation_witnesses=0, outcomes={"SATISFIED": 1},
+                      outcome_mismatches=0, known_limitation_witnesses=0, outcomes={"SATISFIED": 1, "BEHIND": 1},
                       evidence_checks={"T12_wal_proofs": 1})
         self.assertEqual(audit.public_summary(report), report)
         report["outcomes"]["unexpected detail"] = 1
         self.assertEqual(self.verdict(lambda: audit.public_summary(report)), (1, "FAIL"))
+
+    def test_partial_matrix_distinguishes_duplicate_or_failed_seed(self):
+        summary = self.path / "run-summary.json"
+        for records, wanted in (([{"seed": 1, "result": "PASS"}], (2, "BLOCKED")),
+                                ([{"seed": 1, "result": "PASS"}] * 2, (1, "FAIL")),
+                                ([{"seed": 1, "result": "FAIL"}], (1, "FAIL"))):
+            summary.write_text(json.dumps(records))
+            self.assertEqual(self.verdict(lambda: audit.audit(self.path)), wanted)
 
     def fork_fixture(self):
         size = 1 << 20

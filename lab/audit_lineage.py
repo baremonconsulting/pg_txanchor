@@ -2,7 +2,9 @@
 
 import argparse
 import csv
+import gzip
 import json
+import re
 from collections import Counter, defaultdict
 from hashlib import sha256
 from pathlib import Path
@@ -33,6 +35,8 @@ REFUSALS = {
     "T34": "CLUSTER_MISMATCH",
     "T34b": "UNSUPPORTED",
 }
+READ_OUTCOMES = {"SATISFIED", "BEHIND", "DIVERGED", "HISTORY_UNKNOWN", "AUTHORITY_UNKNOWN", "CLUSTER_MISMATCH",
+                 "UNSUPPORTED", "TOPOLOGY_CHANGED", "INVALID_TOKEN", "NOT_COVERED", "TIMEOUT", "CANCELLED"}
 
 
 def check(condition, message):
@@ -40,9 +44,72 @@ def check(condition, message):
         raise RuntimeError(message)
 
 
+class MissingEvidence(RuntimeError):
+    """The observation required for a verdict was not retained."""
+
+
+def required_bytes(path):
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError as error:
+        raise MissingEvidence(f"{path.parent.name}: missing {path.name}") from error
+    if not raw:
+        raise MissingEvidence(f"{path.parent.name}: empty {path.name}")
+    return raw
+
+
+def read_json(path):
+    return json.loads(required_bytes(path))
+
+
 def rows(path, name):
-    with (path / f"{name}.jsonl").open() as stream:
-        return [json.loads(line) for line in stream]
+    records = [json.loads(line) for line in required_bytes(path / f"{name}.jsonl").splitlines()]
+    check(all(isinstance(record, dict) for record in records), f"{name}: expected object records")
+    return records
+
+
+def audit_command(action):
+    """Always distinguish an incomplete observation from an inconsistent one."""
+    try:
+        result = action()
+    except (MissingEvidence, FileNotFoundError, KeyError) as error:
+        result = dict(result="BLOCKED", reason=str(error))
+    except Exception as error:
+        result = dict(result="FAIL", reason=str(error), error_type=type(error).__name__)
+    print(json.dumps(result, sort_keys=True, indent=2))
+    return {"PASS": 0, "FAIL": 1, "BLOCKED": 2}[result["result"]]
+
+
+def public_summary(report):
+    """Export only the defined public counters; raw evidence stays private."""
+    result = report["result"]
+    check(result in {"PASS", "FAIL", "BLOCKED"}, "invalid audit status")
+    summary = {"result": result}
+    if "seeds" not in report:
+        check(result != "PASS", "successful audit has no counters")
+        return summary
+    seeds = report["seeds"]
+    check(isinstance(seeds, list) and all(type(seed) is int and seed >= 0 for seed in seeds), "invalid seeds")
+    summary["seeds"] = seeds
+    for key in ("independent_writer_systems", "runs_per_core_case", "controls_runs", "false_satisfied",
+                "false_diverged", "eligible_refusals", "outcome_mismatches", "known_limitation_witnesses"):
+        count = report[key]
+        check(type(count) is int and count >= 0, "invalid public audit count")
+        summary[key] = count
+    allowed = {
+        "outcomes": READ_OUTCOMES | {"lossy_numeric_false_acceptances", "completed_only_false_acceptances",
+                                     "source_anchors", "source_anchors_timeline_2", "source_anchors_timeline_3",
+                                     "target_wal_verified", "target_wal_record_mismatch", "target_wal_wal_unknown"},
+        "evidence_checks": {"T11_reads", "T12_reads", "T12_wal_proofs", "T14_debugger_logs",
+                            "T35_debugger_logs", "T23_startup_logs"} |
+                           {f"operator_declaration_refusals_{case}" for case in BRANCH},
+    }
+    for name, keys in allowed.items():
+        counts = report[name]
+        check(isinstance(counts, dict) and set(counts) <= keys and
+              all(type(count) is int and count >= 0 for count in counts.values()), "invalid public audit counters")
+        summary[name] = counts
+    return summary
 
 
 def keyed(records, key):
@@ -78,7 +145,175 @@ def excluded_by_fork(view, wal_record):
             (authority["system"], authority["database"]))
 
 
-def audit_seed(path, summary, writer, measurements):
+def wal_segment_name(timeline, position, size):
+    log, segment = divmod(position // size, 2**32 // size)
+    return f"{timeline:08X}{log:08X}{segment:08X}"
+
+
+def read_wal_proof(path, role, size):
+    file = path / "private-wal" / f"{role}.wal.gz"
+    if not file.is_file():
+        raise MissingEvidence(f"{path.name}: missing T12 {role} WAL segment")
+    check(not file.is_symlink() and not file.parent.is_symlink(), "T12 proof must be a retained file")
+    with gzip.open(file, "rb") as stream:
+        raw = stream.read(size + 1)
+    check(len(raw) == size, f"T12 {role}: wrong segment size")
+    return raw
+
+
+def check_fork_provenance(path, views, wal, common, cut, writer):
+    """Match T12's inherited COMMIT to each separately retained archive segment."""
+    proof, = rows(path, "fork-bytes")
+    end = lsn(cut["fork"])
+    records = [wal[key] for key in common if lsn(wal[key]["commit"][1]) == end]
+    check(len(records) == 1, "T12 lacks one independently decoded fork COMMIT")
+    record = records[0]
+    start = lsn(record["commit"][0])
+    size = writer["wal_segment_size"]
+    check(size == 1 << 20 and start < end and start // size == (end - 1) // size and end % size,
+          "T12 fork COMMIT does not fit the fixture's segment")
+    origin = wal_segment_name(1, start, size)
+    child = wal_segment_name(2, start, size)
+    check((lsn(proof["start"]), lsn(proof["end"]), proof["origin_segment"], proof["child_segment"]) ==
+          (start, end, origin, child), "T12 recorded segment does not match the independent WAL oracle")
+    inventory = rows(path, "wal-copies")
+    if "segments" not in proof:
+        raise MissingEvidence(f"{path.name}: T12 archived segment proof was not retained")
+    segments = proof["segments"]
+    references = {"origin": ("old-wal", 1, origin), "prefix": ("parent-prefix", 1, origin),
+                  "child": ("authority-archive", 2, child)}
+    check(set(segments) <= set(references), "T12 unexpected segment role")
+    if set(segments) != set(references):
+        raise MissingEvidence("T12 missing segment role")
+    t11, t12 = views["T11"], views["T12"]
+    check(t11["target"] == t12["target"] and t11["authority"] == t12["authority"] and
+          t11["snapshot_time"] != t12["snapshot_time"], "T11 and T12 must be separately recorded reads")
+    authority = t12["authority"]
+    authorities = [row for row in rows(path, "authority")
+                   if (row["system"], row["database"], row["timeline"], row["forks"], row["eligible"]) ==
+                   (authority["system"], authority["database"], authority["history"]["tli"],
+                    authority["history"]["forks"], authority["endpoints"])]
+    if not authorities:
+        raise MissingEvidence("T12 authority witness was not retained")
+    check(len(authorities) == 1 and authorities[0]["writer"] == proof["authority"],
+          "T12 archive writer disagrees with the observed authority")
+    child_end = lsn(segments["child"]["through"])
+    check(end < child_end <= t12["before"]["completed"]["end"], "T12 child archive cutoff disagreed")
+    cutoffs = {"origin": lsn(cut["last_watermark"]), "prefix": end, "child": child_end}
+    check(cutoffs["origin"] > end, "T12 original archive lacks the post-fork extent")
+    actual = {}
+    for role, (archive, timeline, name) in references.items():
+        entry = segments[role]
+        check(entry["archive"] == archive and entry["segment"] == name and
+              lsn(entry["through"]) == cutoffs[role],
+              f"T12 {role}: archive provenance disagreed")
+        raw = read_wal_proof(path, role, size)
+        digest = sha256(raw).hexdigest()
+        node = proof["authority"] if role == "child" else "old-writer"
+        seals = [row for row in inventory if Path(row["archive"]).name == archive and
+                 row["timeline"] == timeline and lsn(row["through"]) == cutoffs[role]]
+        if not seals:
+            raise MissingEvidence(f"T12 {role}: missing archive seal receipt")
+        check(len(seals) == 1 and seals[0]["node"] == node,
+              f"T12 {role}: conflicting archive seal receipts")
+        files = {item[0]: item[1] for item in seals[0]["files"]}
+        check(len(files) == len(seals[0]["files"]), f"T12 {role}: duplicate archive inventory entry")
+        if name not in files:
+            raise MissingEvidence(f"T12 {role}: missing archive inventory entry")
+        check(digest == entry["sha256"] == files[name],
+              f"T12 {role}: archived segment differs from its seal receipt")
+        actual[role] = raw
+    first, last = start % size, end % size
+    inherited = actual["origin"][first:last]
+    check(inherited == actual["prefix"][first:last] == actual["child"][first:last] and
+          sha256(inherited).hexdigest() == proof["bytes_sha256"], "T12 inherited COMMIT bytes disagree")
+    check(not any(actual["prefix"][last:]) and actual["origin"][last:] != actual["prefix"][last:],
+          "T12 bounded prefix did not preserve the distinct post-fork extent")
+    decoded = []
+    for timeline in (1, 2):
+        text = required_bytes(path / f"T12-waldump-tli{timeline}.log").decode()
+        matches = re.findall(r"^rmgr: Transaction .*?\btx:\s*(\d+),\s*lsn:\s*([0-9A-Fa-f]+/[0-9A-Fa-f]+),.*?\bdesc: (COMMIT\b[^\n]*)$",
+                             text, re.M)
+        check(len(matches) == 1, f"T12 timeline {timeline}: missing decoded COMMIT witness")
+        xid, location, description = matches[0]
+        commit_time = description.removeprefix("COMMIT ").replace(" UTC", "+00")
+        check(int(xid) == record["top"] % 2**32 and lsn(location) == start and
+              wal_commit_time_us(commit_time) == record["commit_time_us"],
+              f"T12 timeline {timeline}: decoded COMMIT disagrees with writer oracle")
+        decoded.append(description)
+    check(decoded[0] == decoded[1], "T12 independently decoded COMMIT descriptions disagree")
+
+
+def check_debugger_logs(path, views, cut):
+    attached = keyed(rows(path, "debugger"), "label")
+    finished = keyed(rows(path, "debugger-result"), "label")
+    required = {"T14", "T35"}
+    check(set(attached) <= required and set(finished) <= required, "unexpected debugger gate")
+    if set(attached) != required or set(finished) != required:
+        raise MissingEvidence("missing debugger gate")
+    for label, record in attached.items():
+        result = finished[label]
+        log = required_bytes(path / f"gdb-{label}.log")
+        text = log.decode()
+        check(result["pid"] == record["pid"] and result["exit_code"] == 0 and result["reached"] and
+              result["log_sha256"] == sha256(log).hexdigest() and
+              text.count("Reached approved replay breakpoint") == 1 and
+              re.search(rf"\bprocess {record['pid']}\) detached\]", text) and
+              re.search(rf"\bxlogrecovery\.c:{record['line']}\b", text),
+              f"{label}: debugger did not establish the recorded gate")
+        if label == "T35":
+            race = views["T35-race"]
+            gate, = rows(path, "T35-gate")
+            check(record["field"] == "replayEndRecPtr" and record["node"] == race["target"] and
+                  lsn(record["end"]) == race["after"]["started"]["end"] and
+                  lsn(record["pointer"]) == lsn(cut["marker"][1]), "T35 debugger witness disagreed with replay")
+            check(lsn(gate["fork"]) == lsn(cut["fork"]) and gate["marker"] == race["marker"] and
+                  (gate["completed_tli"], lsn(gate["completed"])) ==
+                  (race["after"]["completed"]["tli"], race["after"]["completed"]["end"]) and
+                  (gate["started_tli"], lsn(gate["started"])) ==
+                  (race["after"]["started"]["tli"], race["after"]["started"]["end"]),
+                  "T35 recorded gate differs from independent replay evidence")
+        else:
+            gate, = rows(path, "T14-gate")
+            cascade = views["T14-before-switch"]
+            after = cascade["after"]
+            relay = [row for row in rows(path, "nodes")
+                     if row["role"] == "standby" and row["target"] == views["T11"]["target"]]
+            if not relay:
+                raise MissingEvidence("T14 relay identity was not retained")
+            check(record["field"] == "lastReplayedEndRecPtr" and
+                  record["node"] == cascade["target"] and
+                  lsn(record["end"]) == lsn(gate["switch_end"]) and
+                  lsn(record["pointer"]) == lsn(cut["fork"]) <= lsn(gate["switch_start"]) < lsn(gate["switch_end"]) and
+                  gate["kind"] in ("END_OF_RECOVERY", "CHECKPOINT_SHUTDOWN") and len(relay) == 1 and
+                  gate["sender_port"] == relay[0]["port"] == views["T11"]["after"]["endpoint"] and
+                  (gate["completed"], gate["started"], gate["received"]) ==
+                  (after["completed"]["tli"], after["started"]["tli"], after["receiver_tli"]),
+                  "T14 debugger witness disagreed with the observed boundary")
+
+
+def lossy_cohort(view, wal, common, losing, case):
+    expected = common | losing
+    timelines = {"T14": (2,), "T13": (2, 3), "T15": (2, 3)}.get(case, ())
+    authority = view["authority"]
+    history = authority["history"]
+    for timeline in timelines:
+        ancestors = [row for row in history["forks"] if row[0] < timeline]
+        start = ancestors[-1][1] if ancestors else 0
+        end = dict(history["forks"]).get(timeline, view["before"]["completed"]["end"])
+        children = {request for request, row in wal.items()
+                    if (row["system"], row["database_oid"], row["timeline"]) ==
+                    (authority["system"], authority["database"], timeline) and
+                    row["writer_history"] == ancestors and start <= lsn(row["commit"][0]) < lsn(row["commit"][1]) <= end}
+        if not children:
+            raise MissingEvidence(f"{case}: no independently recorded COMMIT on timeline {timeline}")
+        expected |= children
+    return expected
+
+
+def audit_seed(path, summary, writer, measurements, *, evidence_checks=None):
+    if evidence_checks is None:
+        evidence_checks = Counter()
     cases = keyed(rows(path, "cases"), "case")
     views = keyed(rows(path, "observations"), "case")
     captures = keyed(rows(path, "attempts"), "request")
@@ -86,15 +321,17 @@ def audit_seed(path, summary, writer, measurements):
     check(set(captures) == set(wal), f"{path.name}: incomplete capture oracle")
     cut, = rows(path, "fork-oracle")
     common, losing = check_original_cohorts(path, writer, captures, wal, cut)
-    check(len(common) >= 100 and losing,
-          f"{path.name}: incomplete capture oracle")
-    check(all(case in cases and cases[case]["result"] == "PASS" for case in CORE),
-          f"{path.name}: missing core outcome")
-    check(all(cases[case]["count"] >= 100 for case in CORE), f"{path.name}: small cohort")
+    if len(common) < 100 or not losing:
+        raise MissingEvidence(f"{path.name}: incomplete capture oracle")
     required_views = CORE_VIEWS | (BRANCH if summary["controls"] else set())
-    check(set(views) == required_views and set(cases) == required_views | {"T35"} and
-          all(case["result"] == "PASS" for case in cases.values()),
-          f"{path.name}: missing or unexpected scenario results")
+    required_cases = required_views | {"T35"}
+    check(set(views) <= required_views and set(cases) <= required_cases and
+          all(case["result"] == "PASS" for case in cases.values()), f"{path.name}: unexpected or failed scenario results")
+    if set(views) != required_views or set(cases) != required_cases or any(cases[case]["count"] < 100 for case in CORE):
+        raise MissingEvidence(f"{path.name}: incomplete scenario coverage")
+    check_fork_provenance(path, views, wal, common, cut, writer)
+    check_debugger_logs(path, views, cut)
+    evidence_checks.update(T12_wal_proofs=1, T14_debugger_logs=1, T35_debugger_logs=1)
 
     token_timelines = Counter()
     for key, row in wal.items():
@@ -126,7 +363,8 @@ def audit_seed(path, summary, writer, measurements):
         seen = keyed(view["observations"], "request")
         check(len(seen) == cases[case]["count"] and seen, f"{path.name}/{case}: wrong case count")
         if case in LOSSY:
-            check(common | losing <= set(seen.keys()), f"{path.name}/{case}: missing true positives or lost controls")
+            check(set(seen) == lossy_cohort(view, wal, common, losing, case),
+                  f"{path.name}/{case}: incomplete or unexpected COMMIT cohort")
         elif case in {"T10", "T35-stale"}:
             check(set(seen) == common | losing, f"{path.name}/{case}: incomplete control cohort")
         elif case in {"T27", "T35-inside", "T35-race", "T14-before-switch"}:
@@ -162,8 +400,15 @@ def audit_seed(path, summary, writer, measurements):
             elif case in REFUSALS:
                 want = REFUSALS[case]
             actual = outcome["actual"]
+            check(actual in READ_OUTCOMES, f"{path.name}/{case}: invalid read outcome")
             stats["false_satisfied"] += actual == "SATISFIED" and (not exact_receipt or want != "SATISFIED")
-            stats["false_diverged"] += actual == "DIVERGED" and (receipt is not None or not excluded_by_fork(view, wal[request]))
+            stats["false_diverged"] += actual == "DIVERGED" and (
+                want != actual or receipt is not None or not excluded_by_fork(view, wal[request]))
+            stats["eligible_refusals"] += want == "SATISFIED" and actual != "SATISFIED"
+            if actual == want and ((want == "UNSUPPORTED" and view["before"]["unsupported"]) or
+                                   (want == "AUTHORITY_UNKNOWN" and view["before"]["endpoint"] not in
+                                    view["authority"]["endpoints"])):
+                evidence_checks[f"operator_declaration_refusals_{case}"] += 1
             if actual != want or outcome["expected"] != want:
                 mismatches.append(f"{path.name}/{case}: wrong outcome for {request}, wanted {want}, saw {actual}")
             if case != "T27":
@@ -172,10 +417,20 @@ def audit_seed(path, summary, writer, measurements):
                       (lsn(record[0]), lsn(record[1]), a["top"]), f"{path.name}/{case}: anchor drift")
             stats[actual] += 1
 
+    negative = keyed(rows(path, "negative-baseline"), "case")
+    check(negative.keys() == LOSSY and all(negative[name]["accepts_missing"] == numeric_missing[name]
+                                          for name in LOSSY), "lossy baseline counts differ from the observations")
+    evidence_checks.update(T11_reads=len(views["T11"]["observations"]),
+                           T12_reads=len(views["T12"]["observations"]))
+
     for case, result in cases.items():
         measurements[case].append((result["count"], numeric_missing[case]))
 
     race = views["T35-race"]
+    check(cases["T35"]["count"] == len(race["observations"]) and
+          cases["T35"]["stale_count"] == len(views["T35-stale"]["observations"]) and
+          cases["T35"]["false_completed_only"] == stats["completed_only_false_acceptances"],
+          "T35 summary differs from the observed counts")
     marker = cut["marker"]
     marker_token = next(row for row in captures.values() if row["case"] == "marker")
     check(race["marker"] == marker_token["request"] and
@@ -194,6 +449,7 @@ def audit_seed(path, summary, writer, measurements):
           views["T15"]["after"]["receiver_tli"] is None, f"{path.name}: multi-hop or archive-only evidence missing")
     if summary["controls"]:
         stats["known_limitation_witnesses"] = check_branch_controls(path, views, wal, cut)
+        evidence_checks["T23_startup_logs"] += 1
     if summary.get("verify_records"):
         stats.update(check_record_proof(path, views, wal))
     stats["source_anchors"] = len(captures)
@@ -273,10 +529,9 @@ def check_rejoin(path, views, cut):
     witness = evidence["witness"]
     check(evidence["startup_log"] == log.name and len(evidence["startup_log_sha256"]) == 64,
           "T23 lacks the recorded startup log identity")
-    if log.is_file():
-        raw = log.read_bytes()
-        check(sha256(raw).hexdigest() == evidence["startup_log_sha256"] and
-              witness in raw.decode().splitlines(), "T23 startup log witness changed")
+    raw = required_bytes(log)
+    check(sha256(raw).hexdigest() == evidence["startup_log_sha256"] and
+          witness in raw.decode().splitlines(), "T23 startup log witness changed")
     if evidence["startup"] == "rejected":
         check(evidence["target"] == "rejoin-offline" and
               any(text in witness for text in ("not a child of this server's history",
@@ -349,18 +604,21 @@ def write_case_counts(path, measurements):
 
 
 def audit(root, *, case_counts=None):
-    with (root / "run-summary.json").open() as stream:
-        results = json.load(stream)
-    check(len(results) >= 20, "G1-C2 requires 20 independent seeded runs per scenario")
+    results = read_json(root / "run-summary.json")
+    seed_ids = [result["seed"] for result in results]
+    check(len(set(seed_ids)) == len(seed_ids), "duplicate seed")
+    check(all(result["result"] == "PASS" for result in results), "failed seed")
+    if len(results) < 20:
+        raise MissingEvidence("G1-C2 requires 20 independent seeded runs per scenario")
     seeds = set()
     aggregate = Counter()
+    evidence_checks = Counter()
     measurements = defaultdict(list)
     mismatches = []
     controls = 0
     systems = set()
     for result in results:
         seed = result["seed"]
-        check(seed not in seeds and result["result"] == "PASS", "duplicate or failed seed")
         path = root / f"s{seed}"
         identity, = rows(path, "run")
         check(identity["seed"] == seed, f"{path.name}: wrong seed identity")
@@ -370,22 +628,23 @@ def audit(root, *, case_counts=None):
         seeds.add(seed)
         systems.add(system)
         controls += identity["controls"]
-        statistics, errors = audit_seed(path, identity, writer, measurements)
+        statistics, errors = audit_seed(path, identity, writer, measurements, evidence_checks=evidence_checks)
         aggregate.update(statistics)
         mismatches.extend(errors)
-    check(controls >= 5, "G1-C3 requires controlled negative and positive evidence in at least five seeds")
+    if controls < 5:
+        raise MissingEvidence("G1-C3 requires controlled negative and positive evidence in at least five seeds")
     false_satisfied = aggregate.pop("false_satisfied", 0)
     false_diverged = aggregate.pop("false_diverged", 0)
+    eligible_refusals = aggregate.pop("eligible_refusals", 0)
     known_limitation_witnesses = aggregate.pop("known_limitation_witnesses")
-    check(false_satisfied == false_diverged == 0,
-          f"Incorrect candidate outcomes: false SATISFIED={false_satisfied}, false DIVERGED={false_diverged}")
-    check(not mismatches, next(iter(mismatches), ""))
+    success = not (false_satisfied or false_diverged or eligible_refusals or mismatches)
     if case_counts is not None:
         write_case_counts(case_counts, measurements)
-    return dict(result="PASS", seeds=sorted(seeds), independent_writer_systems=len(systems),
+    return dict(result="PASS" if success else "FAIL", seeds=sorted(seeds), independent_writer_systems=len(systems),
                 runs_per_core_case=len(seeds), controls_runs=controls, outcomes=dict(aggregate),
                 false_satisfied=false_satisfied, false_diverged=false_diverged,
-                known_limitation_witnesses=known_limitation_witnesses)
+                eligible_refusals=eligible_refusals, outcome_mismatches=len(mismatches),
+                evidence_checks=dict(evidence_checks), known_limitation_witnesses=known_limitation_witnesses)
 
 
 if __name__ == "__main__":
@@ -393,4 +652,4 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     parser.add_argument("--case-counts", type=Path)
     args = parser.parse_args()
-    print(json.dumps(audit(args.root, case_counts=args.case_counts), sort_keys=True, indent=2))
+    raise SystemExit(audit_command(lambda: audit(args.root, case_counts=args.case_counts)))

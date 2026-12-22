@@ -2,11 +2,10 @@
 
 import argparse
 import hashlib
-import json
 from collections import Counter
 from pathlib import Path
 
-from audit_lineage import check, keyed, rows
+from audit_lineage import READ_OUTCOMES, audit_command, check, keyed, required_bytes, rows
 from lineage import parse_exact_token, parse_lsn
 
 
@@ -122,13 +121,20 @@ def audit_reads(directory, expected, cases):
     case_counts = {case: cases[case]["count"] if case == "G1-C5" else 1 for case in expected}
     check(by_case == case_counts, f"{directory.name}: missing or duplicate protected-read observations")
     traces = keyed(rows(directory, "traces"), "case")
+    trace_cases = set(expected) - {"G1-C5"}
+    if expected == STOCK_READS:
+        trace_cases |= {"T20b", "T28-interleave", "T28-interleave-nested"}
+    check(traces.keys() == trace_cases, f"{directory.name}: missing or unexpected protocol traces")
     errors = []
     false_satisfied = false_diverged = 0
     for row in records:
         case = row["case"]
         anchor = parse_exact_token(row["token"])
         want = expected[case]
+        check(row["outcome"] in READ_OUTCOMES, f"{case}: invalid read outcome")
         receipt = [anchor.request, f"op-{anchor.request}", anchor.xid] if want == "SATISFIED" else None
+        if case != "T24-cross-request":
+            check(row["request"] == anchor.request, f"{case}: observed request does not match the token")
         false_satisfied += row["outcome"] == "SATISFIED" and (want != "SATISFIED" or row["receipt"] != receipt)
         false_diverged += row["outcome"] == "DIVERGED" and want != "DIVERGED"
         if (row["outcome"], row["receipt"]) != (want, receipt):
@@ -137,14 +143,15 @@ def audit_reads(directory, expected, cases):
               f"{case}: fixture expectation disagreed with the audit")
         if case in {"T18-authority-changed", "T32-authority-replaced"}:
             check(row["policy_before"] != row["policy_after"], f"{case}: authority control did not change")
-        if want == "SATISFIED" and row["outcome"] == want and case != "G1-C5":
+        if want == "SATISFIED" and (row["outcome"], row["receipt"]) == (want, receipt) and case != "G1-C5":
             check_release(row, traces[case], anchor)
         if case == "T24-cross-request":
             check(row["request"] != anchor.request and not traces[case]["events"],
                   "cross-request token reached the protocol")
-    check(not errors, f"{directory.name}: false SATISFIED={false_satisfied}, "
-          f"false DIVERGED={false_diverged}, mismatched cases={errors}")
-    return records, {case: by_case[case] for case in sorted(cases)}, false_satisfied, false_diverged
+    verdicts = dict(false_satisfied=false_satisfied, false_diverged=false_diverged,
+                    eligible_refusals=sum(expected[row["case"]] == "SATISFIED" and row["outcome"] != "SATISFIED"
+                                          for row in records), outcome_mismatches=len(errors))
+    return records, {case: by_case[case] for case in sorted(cases)}, verdicts
 
 
 def transport(directory, read_records):
@@ -173,8 +180,11 @@ def transport(directory, read_records):
               observed["outcome"] == "SATISFIED", f"wrong transport receipt for {request}")
     isolation = Counter(row["isolation"] for row in read.values())
     check(set(isolation) == {"read committed", "repeatable read"}, "missing a supported isolation mode")
+    disclosures = sum(row["receipt"] is not None and row["receipt"][0] != row["request"]
+                      for row in read_records if row["case"] in {"G1-C5", "T24-cross-request"})
+    check(disclosures == 0, "unexpected receipt for another request")
     return dict(cycles=len(emitted), writer_sessions=len(writer_sessions), isolation=dict(isolation),
-                cross_request_disclosures=0)
+                cross_request_disclosures=disclosures)
 
 
 def replay_barrier(directory):
@@ -250,7 +260,7 @@ def audit(stock_root, barrier_root, source_manifest):
     stock = stock_root / "stock"
     promotions = stock_root / "promotions"
     barrier = barrier_root / "replay-barrier"
-    source_hash = hashlib.sha256(source_manifest.read_bytes()).hexdigest()
+    source_hash = hashlib.sha256(required_bytes(source_manifest)).hexdigest()
     builds = {}
     for directory, mode in ((stock, "stock"), (promotions, "stock"), (barrier, "replay-barrier")):
         (build,) = rows(directory, "build")
@@ -265,11 +275,17 @@ def audit(stock_root, barrier_root, source_manifest):
     promotion_cases = check_cases(promotions, PROMOTION_CASES)
     barrier_cases = check_cases(barrier, BARRIER_CASES)
     audit_routes(stock_cases)
-    stock_reads, stock_counts, stock_false_satisfied, stock_false_diverged = audit_reads(stock, STOCK_READS, stock_cases)
-    promotion_reads, promotion_counts, promotion_false_satisfied, promotion_false_diverged = audit_reads(
+    stock_reads, stock_counts, stock_verdicts = audit_reads(stock, STOCK_READS, stock_cases)
+    promotion_reads, promotion_counts, promotion_verdicts = audit_reads(
         promotions, PROMOTION_READS, promotion_cases)
-    barrier_reads, barrier_counts, barrier_false_satisfied, barrier_false_diverged = audit_reads(
+    barrier_reads, barrier_counts, barrier_verdicts = audit_reads(
         barrier, BARRIER_READS, barrier_cases)
+    verdicts = {key: stock_verdicts[key] + promotion_verdicts[key] + barrier_verdicts[key] for key in stock_verdicts}
+    counts = Counter(row["outcome"] for row in stock_reads + promotion_reads + barrier_reads)
+    case_counts = {"stock": stock_counts, "promotions": promotion_counts, "replay-barrier": barrier_counts}
+    if any(verdicts.values()):
+        return dict(result="FAIL", read_outcomes=dict(counts), case_counts=case_counts,
+                    source_manifest_sha256=source_hash, builds=builds, **verdicts)
     audit_authoritative_branch(barrier, barrier_reads)
     promoted = keyed(rows(promotions, "traces"), "case")
     for case, status in (("T22-waiting", "not in recovery"), ("T22-wait-finished", "success")):
@@ -277,7 +293,6 @@ def audit(stock_root, barrier_root, source_manifest):
         waits = [event["status"] for event in events if event["phase"] == "wait_finished"]
         check(waits == [status] and not any(event["phase"] == "snapshot" for event in events),
               f"{case}: promotion missed its WAIT or allowed a protected snapshot")
-    counts = Counter(row["outcome"] for row in stock_reads + promotion_reads + barrier_reads)
     continuity = rows(stock, "continuity")
     (reconnect,) = [row for row in continuity if row["case"] == "T19"]
     check(reconnect["original_pid"] != reconnect["replacement_pid"], "T19 did not open a new backend")
@@ -292,9 +307,7 @@ def audit(stock_root, barrier_root, source_manifest):
           "single-statement numeric control had no false acceptance")
     return dict(result="PASS", transport=transport(stock, stock_reads), read_outcomes=dict(counts),
                 source_manifest_sha256=source_hash, builds=builds,
-                case_counts={"stock": stock_counts, "promotions": promotion_counts, "replay-barrier": barrier_counts},
-                false_satisfied=stock_false_satisfied + promotion_false_satisfied + barrier_false_satisfied,
-                false_diverged=stock_false_diverged + promotion_false_diverged + barrier_false_diverged,
+                case_counts=case_counts, **verdicts,
                 lookalike_sessions_refused=len(lookalikes),
                 distinct_asserted_cases=len(STOCK_CASES | PROMOTION_CASES | BARRIER_CASES),
                 replay_barrier=replay_barrier(barrier))
@@ -306,5 +319,5 @@ if __name__ == "__main__":
     parser.add_argument("--barrier", type=Path, required=True)
     parser.add_argument("--source-manifest", type=Path, required=True)
     args = parser.parse_args()
-    print(json.dumps(audit(args.stock, args.barrier, args.source_manifest), indent=2, sort_keys=True))
+    raise SystemExit(audit_command(lambda: audit(args.stock, args.barrier, args.source_manifest)))
 

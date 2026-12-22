@@ -56,14 +56,15 @@ class ServerLogScanWorkflowTests(unittest.TestCase):
         for name, step in piped.items():
             self.assertRegex(step, r"(?m)^        shell: bash$", name)
 
-    def test_txa3_evidence_is_scanned_and_uploaded_after_a_cancelled_matrix(self):
-        # A hang that hits the job timeout cancels the step; its logs matter most then.
+    def test_txa3_evidence_is_scanned_and_checked_after_a_cancelled_matrix(self):
+        # A cancelled matrix must still be scanned and report the missing audit.
         condition = "if: always() && steps.lineage.outcome != 'skipped'"
         scan = self.ci.index('--label "TXA-3 lineage matrix"')
         upload = self.ci.index("name: pg-txanchor-lineage-evidence")
         self.assertEqual(2, self.ci.count(condition))
         self.assertLess(self.ci.rindex(condition, 0, scan), scan)
         self.assertLess(scan, self.ci.rindex(condition, 0, upload))
+        self.assertIn("steps.lineage_public_evidence.outcome == 'success'", self.ci)
         self.assertNotIn("steps.lineage.outcome == 'success'", self.ci)
 
     def test_txa52_check_evidence_is_scanned_and_uploaded(self):
@@ -76,9 +77,15 @@ class ServerLogScanWorkflowTests(unittest.TestCase):
         self.assertLess(self.ci.index("lab/verify_history_cache.py"), scan)
         self.assertLess(scan, upload)
 
-    def test_txa3_node_logs_are_uploaded(self):
-        self.assertIn("${{ env.TXA3_ROOT }}/matrix/s*/*.log", self.ci)
-        self.assertIn("${{ env.TXA3_ROOT }}/matrix.log", self.ci)
+    def test_txa3_only_checked_summaries_are_uploaded(self):
+        self.assertIn('> "$RUNNER_TEMP/txa3-lineage-run.log" 2>&1', self.ci)
+        self.assertIn("python3 test/check_public_evidence.py \"${files[@]}\"", self.ci)
+        upload = self.ci.index("name: pg-txanchor-lineage-evidence")
+        section = self.ci[upload:].split("\n      - name:", 1)[0]
+        self.assertIn("path: ${{ env.TXA3_PUBLIC }}/", section)
+        self.assertNotIn("TXA3_ROOT", section)
+        self.assertNotIn("*.log", section)
+        self.assertNotIn("*.jsonl", section)
 
     def test_artifact_uploads_use_the_node24_release(self):
         uses = re.findall(r"(?m)^[ \t]+uses: actions/upload-artifact@([0-9a-f]{40})[ \t]+# (v\d+)$", self.ci)
@@ -118,7 +125,7 @@ class BuildStepSourceCommitTests(unittest.TestCase):
 
             def git(*args):
                 return subprocess.run(
-                    ["git", "-C", str(source), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                ["git", "-C", str(source), "-c", "user.name=t", "-c", "user.email=t@example.com",
                      "-c", "commit.gpgsign=false", *args],
                     check=True, capture_output=True, text=True,
                 ).stdout.strip()
@@ -166,7 +173,7 @@ class LineagePinTests(unittest.TestCase):
 
             def git(*args):
                 return subprocess.run(
-                    ["git", "-C", str(source), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+            ["git", "-C", str(source), "-c", "user.name=t", "-c", "user.email=t@example.com",
                      "-c", "commit.gpgsign=false", *args],
                     check=True, capture_output=True, text=True,
                 ).stdout.strip()

@@ -1,0 +1,52 @@
+{
+  "base_revision": "561f5887033b0aab601bce18491b9fce39f16097",
+  "direct_stock": {
+    "cycles": 1000
+  },
+  "matrix": {
+    "common_minimum": 100,
+    "seeds": [
+      43002,
+      43003,
+      43004,
+      43005,
+      43006,
+      43007,
+      43008,
+      43009,
+      43010,
+      43011,
+      43012,
+      43013,
+      43014,
+      43015,
+      43016,
+      43017,
+      43018,
+      43019,
+      43020,
+      43021
+    ]
+  },
+  "model": {
+    "checks": 13,
+    "model_sha256": "142ca01f7df739b442648e89d5af561da69fe1c49548b32827102dc37746112c",
+    "tlc_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+  },
+  "postgres_revision": "5c839a2a08b9b87a349be97371fac6c5a2873b10",
+  "postgres_tag": "REL_19_0",
+  "recorded_evidence_sha256": {
+    "first_group": "f94a94ff08b8ac24bdd3349a362cc87ef3c67024ae7138a48683c71de5dcfc2f",
+    "second_group": "3302c4485fb67d985b4b24ec2f5853d79fff2d0fdb817ed5409c3175fc093b1a",
+    "third_group": "995400f3e57707b0fb25a3dd953099d03171c0d6e70ea5cc669ae20dbc48a6f3"
+  },
+  "source_manifest_sha256": "024427da4b36b03af4ad696dddd4945f2cb9db5d1633b16c45725d3d6461b36f",
+  "stock_binary_sha256": {
+    "pg_txanchor.so": "e14a196a0165a1b6a4ca3ac74f43b8baba90e477b21efdca43c8125a4039554e",
+    "pg_waldump": "34cb12d439e670805292062ff2cfe3ace1ce82a8c2e9caf3be64872b6d1a0bff",
+    "pg_walinspect.so": "e0a3b2b138a9e5879c9382b71cc5edf7af16d4eead2d1b02862637194dc9e201",
+    "postgres": "32f8f11730ea3c1f0b95901eca4c8619d287515ffa37f9e238cb2d6082568f63"
+  },
+  "tested_source_revision": "1ba3434f57634f0d398cbf560faa877ee5a91708",
+  "tested_source_tree": "f48b749caafc23e99f56b4dcf00625cfe006b621"
+}

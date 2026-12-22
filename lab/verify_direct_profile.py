@@ -21,6 +21,10 @@ CYCLES = 1000
 RUNTIME_SEED = 44011
 
 
+class QualificationBlocked(RuntimeError):
+    """The required evidence for a qualification phase is incomplete."""
+
+
 def digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -156,10 +160,24 @@ def scan_logs(source, log, directory, env):
 
 
 def read_pass(path):
+    if not path.is_file() or path.stat().st_size == 0:
+        raise QualificationBlocked("required audit result was not retained")
     result = json.loads(path.read_text(encoding="utf-8"))
+    if result.get("result") == "BLOCKED":
+        raise QualificationBlocked("audit reports incomplete evidence")
     if result.get("result") != "PASS":
         raise RuntimeError("audit did not report PASS")
     return result
+
+
+def run_audit(log, command, *, cwd, env, stdout):
+    try:
+        run(log, command, cwd=cwd, env=env, stdout=stdout)
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 2:
+            read_pass(stdout)
+        raise
+    return read_pass(stdout)
 
 
 def only_record(path):
@@ -219,6 +237,10 @@ def qualification(args, private, public, manifest, report):
         print(f"{name}: START", flush=True)
         try:
             action()
+        except QualificationBlocked:
+            report["phases"][name] = "BLOCKED"
+            print(f"{name}: BLOCKED", flush=True)
+            raise
         except BaseException:
             report["phases"][name] = "FAIL"
             print(f"{name}: FAIL", flush=True)
@@ -324,10 +346,9 @@ def qualification(args, private, public, manifest, report):
 
     def direct_audit():
         path = private / "direct-audit.json"
-        run(private / "direct-audit.log",
-            [sys.executable, "-B", "lab/audit_direct_protocol.py", "--stock", tests / "direct",
-             "--barrier", tests / "barrier", *source_option], cwd=stock, env=stock_env, stdout=path)
-        result = read_pass(path)
+        result = run_audit(private / "direct-audit.log",
+                           [sys.executable, "-B", "lab/audit_direct_protocol.py", "--stock", tests / "direct",
+                            "--barrier", tests / "barrier", *source_option], cwd=stock, env=stock_env, stdout=path)
         if (result["source_manifest_sha256"] != source_hash or
                 result["false_satisfied"] or result["false_diverged"]):
             raise RuntimeError("direct audit did not prove the requested inputs and outcomes")
@@ -350,14 +371,17 @@ def qualification(args, private, public, manifest, report):
 
     def matrix_audit():
         path = private / "matrix-audit.json"
-        run(private / "matrix-audit.log", [sys.executable, "-B", "lab/audit_candidate_matrix.py",
-            tests / "matrix"], cwd=stock, env=stock_env, stdout=path)
-        result = read_pass(path)
+        result = run_audit(private / "matrix-audit.log", [sys.executable, "-B", "lab/audit_candidate_matrix.py",
+                           tests / "matrix"], cwd=stock, env=stock_env, stdout=path)
         if (result["source_manifest_sha256"] != source_hash or
                 result["seeds"] != list(range(SEED, SEED + RUNS)) or
                 result["false_satisfied"] or result["false_diverged"] or
                 result["eligible_refusals"]):
             raise RuntimeError("candidate audit did not prove the requested inputs and outcomes")
+        evidence = result["evidence_checks"]
+        if any(evidence[name] != RUNS for name in ("T12_wal_proofs", "T14_debugger_logs",
+                                                    "T35_debugger_logs", "T23_startup_logs")):
+            raise QualificationBlocked("incomplete independent seed evidence")
         write_json(public / "matrix-audit.json", result)
         report["audit_sha256"]["matrix"] = digest(path)
 
@@ -449,12 +473,14 @@ def main():
         # Do not publish raw diagnostic strings or arbitrary fixture output.
         (private / "failure.txt").write_text(repr(error) + "\n", encoding="utf-8")
         report["error_type"] = type(error).__name__
+        if isinstance(error, QualificationBlocked):
+            report["result"] = "BLOCKED"
         if isinstance(error, subprocess.CalledProcessError):
             report["exit_code"] = error.returncode
-        print(f"Qualification failed ({type(error).__name__}).", file=sys.stderr)
+        print(f"Qualification {report['result']} ({type(error).__name__}).", file=sys.stderr)
     finally:
         finalize(public, manifest, report)
-    return 0 if report["result"] == "PASS" else 1
+    return {"PASS": 0, "FAIL": 1, "BLOCKED": 2}[report["result"]]
 
 
 if __name__ == "__main__":

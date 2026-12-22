@@ -21,7 +21,7 @@ from direct_fixture import ProtocolFixture
 from lineage import Point
 from lineage_lab import PORTS_PER_SEED, observe
 from verify_candidate import substitute_history
-from verify_lineage import check_loopback_ports, prune_completed_fixture, run_scenario
+from verify_lineage import check_loopback_ports, prune_completed_fixture, run_scenario, verify_completed_fixture
 
 
 WRITERS = 2
@@ -164,7 +164,9 @@ class CandidateFixture(ProtocolFixture):
         writer = self.authority_writers[self._lineage(authority)]
         wants = [expected(a) if callable(expected) else expected for a in anchors]
         refused_route = unsupported or all(w == "AUTHORITY_UNKNOWN" for w in wants)
-        self.declare(authority, writer, [] if refused_route else [node])
+        declaration = self.declare(authority, writer, [] if refused_route else [node])
+        declared_readers = json.loads(self.document.read_text())["readers"]
+        require(declared_readers == declaration["readers"], "operator reader declaration changed before the case")
         dials = len(self.client.dials)
         gate_observation = None
         gated = False
@@ -246,12 +248,13 @@ class CandidateFixture(ProtocolFixture):
         require(gate is None or gated, f"{label} did not reach the protected snapshot gate")
         self.evidence.save("candidate-observations", dict(case=label, target=node.name,
                           oracle_before=asdict(before), gated_oracle=asdict(gate_observation) if gate_observation else None,
-                          dialed=len(self.client.dials) - dials, observations=outcomes))
+                          declared_readers=declared_readers, dialed=len(self.client.dials) - dials,
+                          observations=outcomes))
         self.candidate_cases[label] += len(outcomes)
         self.candidate_outcomes.update(x["actual"] for x in outcomes)
 
 
-def run_seed(root, seed, port, count, source_hash):
+def run_seed(root, seed, port, count, source_hash, keep_fixtures=False):
     root.mkdir()
     evidence = Evidence(root)
     data = root / "fixture-data"
@@ -268,7 +271,11 @@ def run_seed(root, seed, port, count, source_hash):
         for case in ("T10", "T11", "T12", "T13", "T14", "T15", "T27",
                      "T35-inside", "T35-race", "T35-stale"):
             require(fixture.candidate_cases[case] >= count, f"{case} needs at least {count} protected attempts")
-        prune_completed_fixture(evidence, identity)
+        if keep_fixtures:
+            verified = verify_completed_fixture(evidence, identity)
+            evidence.save("storage", dict(phase="fixture retained", verified_archive_files=verified))
+        else:
+            prune_completed_fixture(evidence, identity)
     except Exception as error:
         evidence.save("failure", dict(error=repr(error), traceback=traceback.format_exc()))
         raise
@@ -287,6 +294,7 @@ def main():
     parser.add_argument("--runs", type=int, default=20)
     parser.add_argument("--count", type=int, default=100)
     parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--keep-fixtures", action="store_true", help="retain stopped fixture data after verifying archives")
     parser.add_argument("--source-manifest", type=Path, required=True)
     args = parser.parse_args()
     require(args.root.is_absolute(), "run root must be a fresh absolute path")
@@ -300,7 +308,7 @@ def main():
         for i in range(args.runs):
             seed = args.seed + i
             jobs.append(workers.submit(run_seed, args.root / f"s{seed}", seed,
-                                       args.port + i * PORTS_PER_SEED, args.count, source_hash))
+                                       args.port + i * PORTS_PER_SEED, args.count, source_hash, args.keep_fixtures))
         try:
             results = [job.result() for job in jobs]
         except BaseException:

@@ -36,7 +36,11 @@ The T35 debugger stops startup after redo of the first out-of-prefix COMMIT and 
 
 ## Evidence
 
-Each seed records the source anchors and decoded WAL, sealed archive hashes, branch and authority observations, snapshot receipts, and comparisons with the baselines. `audit_lineage.py` derives lost commits from the recorded fork, counts incorrect candidate verdicts, reports the limitation witnesses separately, and emits `case-counts.tsv` beside `audit.json`. A missing oracle or fixture barrier leaves the run blocked.
+Each seed records the source anchors and decoded WAL, sealed archive hashes, branch and authority observations, snapshot receipts, and comparisons with the baselines. `audit_lineage.py` derives lost commits from the recorded fork, counts incorrect candidate verdicts, reports the limitation witnesses and operator-declaration refusals separately, and emits `case-counts.tsv` beside `audit.json`. T11 and T12 must be separately recorded reads. The T12 audit rehashes the three retained synthetic WAL segments against their archive inventory and checks both decoded COMMIT witnesses. The T14 and T35 debugger logs and the T23 startup log are required evidence.
+
+The audit reports `PASS` for complete, consistent observations, `BLOCKED` for missing evidence and `FAIL` for an inconsistent observation. Both `BLOCKED` and `FAIL` return a nonzero exit status. The strengthened audit needs the private segment witnesses from a new run. Historical archives remain reproducible with their recorded auditor revision.
+
+Keep the raw observation, log and segment files in private evidence storage. New hosted lineage artifacts contain checked source and build metadata and audit summaries. The private WAL segment directory is excluded from publication.
 
 The client proof in TXA-4 covers the initial coverage decision, authority configuration and change detection, production endpoint identity, and token transport. TXA-6 covers token v2 and the bounded history and replay checks under application privileges. TXA-7 reruns the evidence against the C validator with varied fork placement and write load. TXA-8 measures extra WAL in the capture path. [Carried-over acceptance items](../docs/decisions.md#carried-over-acceptance-items)
 

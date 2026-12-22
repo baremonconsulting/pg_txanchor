@@ -1,0 +1,7 @@
+{
+  "inconsistent_evidence_rejected": 11,
+  "missing_evidence_rejected": 5,
+  "result": "PASS",
+  "scope": "recorded laboratory evidence integrity",
+  "valid_inputs": 2
+}

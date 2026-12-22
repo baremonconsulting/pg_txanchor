@@ -60,6 +60,17 @@ class DirectProfileTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             profile.single_record(path)
 
+    def test_missing_or_blocked_audit_is_not_a_qualification_pass(self):
+        path = self.root / "audit.json"
+        with self.assertRaises(profile.QualificationBlocked):
+            profile.read_pass(path)
+        path.touch()
+        with self.assertRaises(profile.QualificationBlocked):
+            profile.read_pass(path)
+        path.write_text('{"result": "BLOCKED"}')
+        with self.assertRaises(profile.QualificationBlocked):
+            profile.read_pass(path)
+
     def test_subprocess_environment_has_no_connection_or_ci_channels(self):
         variables = {"PATH": "/usr/bin", "LANG": "C", "PGHOST": "unrelated",
                      "GITHUB_ACTIONS": "true", "GITHUB_STEP_SUMMARY": "summary",

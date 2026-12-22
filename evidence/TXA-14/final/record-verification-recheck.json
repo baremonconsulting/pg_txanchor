@@ -1,0 +1,18 @@
+{
+  "focused_suites": [
+    "named-record-verification",
+    "collision-record-verification",
+    "retained-record-verification"
+  ],
+  "postgres_revision": "5c839a2a08b9b87a349be97371fac6c5a2873b10",
+  "repository_tests": {
+    "passed": 187,
+    "skipped": 3,
+    "total": 190
+  },
+  "result": "PASS",
+  "server_log_scan": "PASS",
+  "source_manifest_sha256": "3a090d80a28ab8a9187a91862c5de54c2e37a3c6ab8fe290efaaf9f134eaf62f",
+  "tested_source_revision": "00b1a1a4557e6950f6776b53c5ddae150157f667",
+  "tested_source_tree": "6562056113eccdc32dec9fe64d9ee72b808bbea6"
+}

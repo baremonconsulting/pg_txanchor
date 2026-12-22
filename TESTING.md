@@ -121,6 +121,15 @@ and raw results in private evidence storage, with a verified second copy.
 `audit_sha256` records hashes of the original evidence files and
 `SHA256SUMS` covers the exact public files.
 
+The lineage and candidate auditors distinguish missing evidence (`BLOCKED`)
+from inconsistent evidence (`FAIL`). A successful summary derives its verdict
+counts from the observations and independent oracle, including evidence for
+the archived WAL, debugger and startup checks. Both non-success outcomes have
+nonzero exit status. The current lineage CI artifact contains checked metadata
+and summaries; original observations, logs and retained WAL segments belong in
+private evidence storage. Replaying a historical archive requires its recorded
+auditor revision.
+
 The [Protect main ruleset](https://github.com/baremonconsulting/pg_txanchor/rules/28092662)
 requires the pinned `build-test-pg19 (REL_19_0)` check from GitHub Actions
 against the current base branch. The maintenance-branch and scheduled

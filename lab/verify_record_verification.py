@@ -19,7 +19,7 @@ from verify_lineage import check_loopback_ports, fork_proof, initial_writer, los
 
 
 def named_cases(fixture, seed):
-    _, base, stale, prefix, full, common, lost, _ = initial_writer(
+    _, base, stale, prefix, full, common, lost, watermarks = initial_writer(
         fixture, seed, 100 + seed.randrange(4), 12 + seed.randrange(5)
     )
     fork = common[-1]
@@ -45,7 +45,7 @@ def named_cases(fixture, seed):
     authority = fixture.authority(writer, [reader])
     reused_anchor(fixture, reader, authority, foreign)
     observe_lossy(fixture, "T11", reader, authority, common, lost)
-    fork_proof(fixture, writer, prefix, full, archive, fork)
+    fork_proof(fixture, writer, prefix, full, archive, fork, watermarks[-1], current[-1].end)
     observe_lossy(fixture, "T12", reader, authority, common, lost)
 
     identical_timeline(fixture, base, prefix, writer, authority, fork, current[-1], seed)

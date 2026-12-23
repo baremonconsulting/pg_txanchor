@@ -1209,13 +1209,16 @@ def fastpath_in_transaction(session, row, where):
     return "arm=%s take=%s" % (armed, exact(token))
 
 
-def fastpath_before_arm(session, call_arm=False):
-    """TXA-31: a simple-protocol BEGIN, then nextval through PQfn, then arm.  With
+def fastpath_before_arm(session, call_arm=False, extended=False):
+    """TXA-31: an explicit BEGIN, then nextval through PQfn, then arm.  With
     call_arm the FunctionCall calls arm itself, which is not a controlled call."""
     request = "pl-libpq-fastpath-before-arm"
     nextval, sequence = fastpath_setup(session)
     arm = session.oid("arm oid", "txanchor.arm(pg_catalog.text)")
-    session.simple("begin", "BEGIN")
+    if extended:
+        session.extended("begin", "BEGIN", [])
+    else:
+        session.simple("begin", "BEGIN")
     if call_arm:
         first = "fastpath=%s " % session.fastpath("fastpath arm", arm, [request]).decode()
     else:
@@ -1227,27 +1230,130 @@ def fastpath_before_arm(session, call_arm=False):
     return "%sarm=%s take=%s" % (first, armed, taken)
 
 
-def fastpath_before_extended_begin(session):
+def fastpath_virtual_xid(observer, pid):
+    """Observe the transaction's exclusive virtual-XID lock from another backend."""
+    locks = observer.rows("virtual transaction", """
+        SELECT virtualxid FROM pg_catalog.pg_locks
+         WHERE pid = %d AND locktype = 'virtualxid'
+           AND mode = 'ExclusiveLock' AND granted
+    """ % pid)
+    if len(locks) > 1 or (locks and not locks[0]):
+        fail("virtual transaction", "unexpected locks: %r" % locks)
+    return locks[0] if locks else None
+
+
+def fastpath_fresh_commit(session, observer, pid, request):
+    """Verify a real commit of the freshly armed transaction independently."""
+    row, operation = "39", "fastpath fresh commit"
+    session.extended("fresh insert", "INSERT INTO txa_pl_libpq VALUES ($1, $2)", [row, operation])
+    xid = session.simple("fresh xid", XID_PROBE)
+    if xid is None or not xid.isdecimal() or int(xid) < 3:
+        fail("fresh xid", "expected the assigned XID, got %r" % xid)
+    count = observer.extended("fresh row before commit",
+                              "SELECT count(*) FROM txa_pl_libpq WHERE id = $1", [row])
+    if count != "0":
+        fail("fresh row before commit", "uncommitted insert is visible")
+    session.simple("fresh commit", "COMMIT")
+    if fastpath_virtual_xid(observer, pid) is not None:
+        fail("fresh commit", "transaction is still open")
+    flush = observer.simple("fresh flush", "SELECT pg_catalog.pg_current_wal_flush_lsn()")
+    taken = session.extended("fresh take", "SELECT txanchor.take_commit_token($1)", [request])
+    fields = taken.split(":") if taken is not None else []
+    if len(fields) != 12 or describe(taken, request, xid) != "EXACT":
+        fail("fresh take", "expected the exact token for XID %s, got %r" % (xid, taken))
+    committed = observer.extended("fresh commit witness", """
+        SELECT pg_catalog.pg_xact_status($1::pg_catalog.xid8) = 'committed'
+           AND $2::pg_catalog.pg_lsn <= $3::pg_catalog.pg_lsn
+    """, [xid, fields[8], flush])
+    if committed != "t":
+        fail("fresh commit witness", "commit status or flush does not match the token")
+    stored = observer.extended("fresh row after commit",
+                               "SELECT op FROM txa_pl_libpq WHERE id = $1", [row])
+    if stored != operation:
+        fail("fresh row after commit", "committed insert is missing")
+    second = session.extended("fresh second take", "SELECT txanchor.take_commit_token($1)", [request])
+    if second != "UNAVAILABLE:NO_TOKEN":
+        fail("fresh second take", "token was not consumed")
+
+
+def fastpath_before_extended_begin(session, commit=False):
     """TXA-31: an Execute of a WITH HOLD cursor portal from an earlier transaction
     reads the cursor's stored rows and reaches no hook.  Without a Sync it leaves
-    its transaction open, so the FunctionCall that follows joins it, and so do an
-    extended BEGIN and arm.  libpq cannot send this sequence, so the messages go
-    to the connection's socket directly."""
+    its transaction open for the FunctionCall.  PostgreSQL's maintenance-branch
+    fix 3af6f9e ends that implicit block at FunctionCall; the original 19.0
+    build keeps it open.  Check ReadyForQuery against the virtual-XID lock of
+    the executing backend before judging the following BEGIN and arm."""
     request = "pl-libpq-fastpath-before-begin"
+    if commit:
+        request += "-commit"
     nextval, sequence = fastpath_setup(session)
+    pid = int(session.simple("backend pid", "SELECT pg_catalog.pg_backend_pid()"))
     session.simple("declare", "DECLARE txa_pl_hold CURSOR WITH HOLD FOR SELECT 1")
-    raw = RawProtocol(session)
-    raw.send("execute held portal", raw_execute("txa_pl_hold"), RAW_FLUSH)
-    raw.until("execute held portal", b"C")
-    raw.send("fastpath", raw_function_call(nextval, [struct.pack("!I", sequence)]))
-    raw.until("fastpath", b"Z")
-    raw.send("begin and arm", raw_parse("BEGIN", 0), raw_bind([]), raw_execute(""),
-             raw_parse("SELECT txanchor.arm($1)", 1), raw_bind([request.encode()]),
-             raw_execute(""), RAW_SYNC)
-    armed = raw.until("begin and arm", b"Z")[-1]
-    session.simple("rollback", "ROLLBACK")
-    taken = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
-    return "arm=%s take=%s" % (armed, taken)
+    observer = Session(DBNAME)
+    try:
+        if fastpath_virtual_xid(observer, pid) is not None:
+            fail("declare", "held cursor's transaction did not end")
+
+        raw = RawProtocol(session)
+        raw.send("execute held portal", raw_execute("txa_pl_hold"), RAW_FLUSH)
+        if raw.until("execute held portal", b"C") != ["1"]:
+            fail("execute held portal", "expected the held row")
+        before = fastpath_virtual_xid(observer, pid)
+        if before is None:
+            fail("execute held portal", "transaction is not open")
+
+        raw.send("fastpath", raw_function_call(nextval, [struct.pack("!I", sequence)]))
+        kind, body = raw.receive("fastpath result")
+        if kind != b"V" or len(body) != 12 or struct.unpack("!i", body[:4])[0] != 8:
+            fail("fastpath result", "expected a binary bigint FunctionCallResponse")
+        kind, status = raw.receive("fastpath ReadyForQuery")
+        if kind != b"Z" or status not in (b"I", b"T"):
+            fail("fastpath ReadyForQuery", "unexpected response: %r %r" % (kind, status))
+        after = fastpath_virtual_xid(observer, pid)
+        same_transaction = status == b"T"
+        if after != (before if same_transaction else None):
+            fail("fastpath boundary", "status=%r before=%r after=%r" % (status, before, after))
+
+        raw.send("begin and arm", raw_parse("BEGIN", 0), raw_bind([]), raw_execute(""),
+                 raw_parse("SELECT txanchor.arm($1)", 1), raw_bind([request.encode()]),
+                 raw_execute(""), RAW_SYNC)
+        expected = "UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS" if same_transaction else "ARMED"
+        values = raw.until("begin and arm", b"Z")
+        if values != [expected]:
+            fail("begin and arm", "status=%r expected=%s got=%r" % (status, expected, values))
+        active = fastpath_virtual_xid(observer, pid)
+        if active is None or (active == before) != same_transaction:
+            fail("begin boundary", "status=%r before=%r active=%r" % (status, before, active))
+
+        if same_transaction or not commit:
+            session.simple("rollback", "ROLLBACK")
+            if fastpath_virtual_xid(observer, pid) is not None:
+                fail("rollback", "transaction is still open")
+            expected = "UNAVAILABLE:NO_TOKEN" if same_transaction else "UNAVAILABLE:ABORTED"
+            taken = session.extended("take", "SELECT txanchor.take_commit_token($1)", [request])
+            if taken != expected:
+                fail("take", "status=%r expected=%s got=%r" % (status, expected, taken))
+            if not commit:
+                return "boundary=VERIFIED rollback=VERIFIED"
+
+            # The pinned build refused the original arm.  Prove a new commit
+            # after that transaction has been rolled back.
+            request += "-fresh"
+            values = session.pipeline("fresh begin and arm", [
+                send_params("BEGIN", []),
+                send_params("SELECT txanchor.arm($1)", [request]),
+            ])
+            active = fastpath_virtual_xid(observer, pid)
+            if values != [None, "ARMED"] or active is None or active == before:
+                fail("fresh begin and arm", "values=%r before=%r active=%r" % (values, before, active))
+
+        # With the upstream fix, this is the transaction armed immediately
+        # after FunctionCall.  On the pinned build it is the fresh transaction
+        # after the refused attempt above.  Observe its genuine commit.
+        fastpath_fresh_commit(session, observer, pid, request)
+        return "boundary=VERIFIED commit=EXACT"
+    finally:
+        observer.finish()
 
 
 def fastpath_xid_probe(session):
@@ -2479,8 +2585,10 @@ CASES = {
     "fastpath-pending-result": lambda s: fastpath_in_transaction(s, 31, "pending"),
     "fastpath-own-transaction": lambda s: fastpath_in_transaction(s, 32, "own"),
     "fastpath-before-arm": fastpath_before_arm,
+    "fastpath-before-arm-extended": lambda s: fastpath_before_arm(s, extended=True),
     "fastpath-arm-before-arm": lambda s: fastpath_before_arm(s, call_arm=True),
     "fastpath-before-extended-begin": fastpath_before_extended_begin,
+    "fastpath-before-extended-begin-commit": lambda s: fastpath_before_extended_begin(s, commit=True),
     "fastpath-xid-probe": fastpath_xid_probe,
     "fastpath-take": fastpath_take,
     "fastpath-before-load": fastpath_before_load,
@@ -2581,7 +2689,8 @@ CONNECT_OPTIONS = {
 }
 
 # Cases whose messages go to the socket directly need a connection without encryption.
-RAW_CASES = {"fastpath-before-extended-begin", "generic-bind-before-arm",
+RAW_CASES = {"fastpath-before-extended-begin", "fastpath-before-extended-begin-commit",
+             "generic-bind-before-arm",
              "utility-bind-before-begin", "utility-bind-synced-control",
              "preload-bind-before-first-hook", "preload-bind-before-first-hook-synced",
              "failed-bind-in-savepoint", "savepoint-rollback-before-arm",

@@ -54,6 +54,14 @@ class ReadResult:
     receipt: tuple | None = None
 
 
+@dataclass(frozen=True)
+class _ReadCycle:
+    outcome: str
+    held: object = None
+    revision: tuple | None = None
+    observation: Observation | None = None
+
+
 def _send(connection, sql, *params):
     with connection.cursor() as cursor:
         cursor.execute(sql, params or None)
@@ -219,6 +227,21 @@ class DirectSession:
         if anchor.request != request:
             return ReadResult("INVALID_TOKEN")
 
+        cycle = self._read_cycle(anchor, lambda: self._snapshot(request, isolation), wait_ms)
+        if cycle.outcome != COVERED:
+            return ReadResult(cycle.outcome)
+        if cycle.held is None or cycle.held[2] != anchor.xid:
+            return ReadResult("HISTORY_UNKNOWN")
+        return ReadResult("SATISFIED", cycle.held)
+
+    def _read_cycle(self, anchor, snapshot, wait_ms, *, confirm_divergence=False):
+        """Complete the physical proof before returning any held read value.
+
+        COVERED here is private protocol evidence. Each laboratory workload
+        has its own admission and result contract; the receipt caller still
+        verifies its receipt before returning SATISFIED.
+        """
+        token = anchor.token
         transaction_started = False
         try:
             self._idle()
@@ -233,24 +256,31 @@ class DirectSession:
                 future_origin = (local_outcome == "HISTORY_UNKNOWN" and
                                  before.history.branch(anchor.timeline) is None)
                 if local_outcome != "BEHIND" and not future_origin:
-                    return ReadResult("HISTORY_UNKNOWN")
+                    return _ReadCycle("HISTORY_UNKNOWN")
                 compatibility = eligibility(authority, before, before.started)
                 if compatibility != COVERED:
-                    return ReadResult(compatibility)
+                    return _ReadCycle(compatibility)
                 self._same_policy(initial_policy)
                 self._wait(anchor.end, wait_ms)
                 self._same_policy(initial_policy)
                 before, local_outcome = self._observe("after_wait", token)
                 pre_snapshot = coverage(authority, before, anchor)
             if pre_snapshot != COVERED:
-                return ReadResult(pre_snapshot)
+                if confirm_divergence and pre_snapshot == "DIVERGED":
+                    self._bound()
+                    self._same_policy(initial_policy)
+                    return _ReadCycle(pre_snapshot, revision=initial_policy.revision,
+                                      observation=before)
+                return _ReadCycle(pre_snapshot)
             if local_outcome != COVERED:
-                return ReadResult(local_outcome)
+                if confirm_divergence and local_outcome == "DIVERGED":
+                    return _ReadCycle("HISTORY_UNKNOWN")
+                return _ReadCycle(local_outcome)
 
             self._phase("pre_snapshot", observation=before)
             self._same_policy(initial_policy)
             transaction_started = True
-            held = self._snapshot(request, isolation)
+            held = snapshot()
             transaction_started = False
             self._phase("before_release")
             after, local_outcome = self._observe("release", token)
@@ -258,24 +288,27 @@ class DirectSession:
             self._same_policy(initial_policy)
             verdict = release(authority, before, after, anchor, pre_snapshot=pre_snapshot)
             if verdict != "SATISFIED":
-                return ReadResult(verdict)
+                if confirm_divergence and verdict == "DIVERGED":
+                    return _ReadCycle(verdict, revision=initial_policy.revision,
+                                      observation=after)
+                return _ReadCycle(verdict)
             if local_outcome != COVERED:
-                return ReadResult(local_outcome)
-            if held is None or held[2] != anchor.xid:
-                return ReadResult("HISTORY_UNKNOWN")
-            return ReadResult("SATISFIED", held)
+                if confirm_divergence and local_outcome == "DIVERGED":
+                    return _ReadCycle("HISTORY_UNKNOWN")
+                return _ReadCycle(local_outcome)
+            return _ReadCycle(COVERED, held, initial_policy.revision, after)
         except Refusal as error:
             if transaction_started:
                 self._original.close()
-            return ReadResult(error.outcome)
+            return _ReadCycle(error.outcome)
         except (psycopg2.Error, OSError) as error:
             self._original.close()
             code = getattr(error, "pgcode", None)
             if code == "57014":
-                return ReadResult("CANCELLED")
+                return _ReadCycle("CANCELLED")
             if code is None or code.startswith("08") or code in {"57P01", "57P02", "40001"}:
-                return ReadResult("TOPOLOGY_CHANGED")
-            return ReadResult("HISTORY_UNKNOWN")
+                return _ReadCycle("TOPOLOGY_CHANGED")
+            return _ReadCycle("HISTORY_UNKNOWN")
 
     def _report_delivery(self):
         """Whether this session may arm with report delivery, asked once while
@@ -305,6 +338,16 @@ class DirectSession:
         pg_txanchor.commit_token with COMMIT's ReadyForQuery, if the server and
         role offer it; the client pairs it with its own arm by sequence number
         and request ID, compared as strings (design 4.8)."""
+        def write_receipt():
+            captured, = _send(self._bound(), "SELECT txanchor.capture_write(%s, %s, %s)",
+                              request, operation, payload)
+            if captured != "CAPTURED":
+                raise Refusal(captured)
+
+        return self._capture_cycle(request, write_receipt, delivery=delivery)
+
+    def _capture_cycle(self, request, write, *, delivery="take"):
+        """Keep the original backend through the armed write, COMMIT and take."""
         if not self._writer:
             return CaptureResult("UNSUPPORTED")
         if not isinstance(request, str) or not REQUEST.fullmatch(request):
@@ -329,11 +372,10 @@ class DirectSession:
                 armed, = _send(self._bound(), "SELECT txanchor.arm(%s)", request)
                 if armed != "ARMED":
                     raise Refusal(armed)
-            captured, = _send(self._bound(), "SELECT txanchor.capture_write(%s, %s, %s)",
-                              request, operation, payload)
-            if captured != "CAPTURED":
-                raise Refusal(captured)
+            write()
             xid, = _send(self._bound(), "SELECT pg_catalog.pg_current_xact_id_if_assigned()")
+            if xid is None:
+                raise Refusal("WRITE_FAILED")
             self._same_policy(policy)
             commit_sent = True
             _send(self._bound(), "COMMIT")

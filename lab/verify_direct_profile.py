@@ -361,6 +361,32 @@ def qualification(args, private, public, manifest, report):
         report["audit_sha256"]["direct"] = digest(path)
 
     phase("direct-audit", direct_audit)
+    phase("application-stock", lambda: suite("application", "verify_application_profile",
+          ["--mode", "stock", *source_option]))
+    phase("application-replay-barrier", lambda: suite("application-barrier", "verify_application_profile",
+          ["--mode", "replay-barrier", *source_option], barrier, barrier_env))
+
+    def application_audit():
+        path = private / "application-audit.json"
+        result = run_audit(private / "application-audit.log", [sys.executable, "-B", "lab/audit_application_profile.py",
+                           "--stock", tests / "application", "--barrier", tests / "application-barrier", *source_option],
+                           cwd=stock, env=stock_env, stdout=path)
+        if (result["source_manifest_sha256"] != source_hash or result["false_satisfied"] or
+                result["false_diverged"] or not result["satisfied"] or not result["diverged"]):
+            raise RuntimeError("application audit did not prove the requested inputs and outcomes")
+        for group in result["groups"]:
+            profile = "replay-barrier" if group["group"] == "replay-barrier" else "stock"
+            hashes = manifest["builds"][profile]["sha256"]
+            build = group["build"]
+            if (build["postgres_sha256"] != hashes["postgres"] or
+                    build["extension_sha256"] != hashes["pg_txanchor.so"]):
+                raise RuntimeError("application audit did not use the recorded binaries")
+            # The configure string contains the private installation prefix.
+            del build["configure"]
+        write_json(public / "application-audit.json", result)
+        report["audit_sha256"]["application"] = digest(path)
+
+    phase("application-audit", application_audit)
     phase("record-verification", lambda: suite("records", "verify_record_verification", []))
     record_result = tests / "records/result.json"
     read_pass(record_result)
@@ -396,22 +422,23 @@ def qualification(args, private, public, manifest, report):
     write_json(public / "runtime.json", runtime)
     report["audit_sha256"]["runtime"] = digest(tests / "runtime/runtime-result.jsonl")
 
-    def model():
-        run(private / "model.log", [sys.executable, "-B", "lab/verify_model.py",
-            "--root", tests / "model", "--tlc", args.tlc, "--java", args.java],
+    def model(name, script, filename):
+        run(private / f"{name}.log", [sys.executable, "-B", f"lab/{script}.py",
+            "--root", tests / name, "--tlc", args.tlc, "--java", args.java],
             cwd=stock, env=stock_env)
-        path = tests / "model/audit.json"
+        path = tests / name / "audit.json"
         result = read_pass(path)
-        if (result["model_sha256"] != digest(stock / "model/TXAnchor.tla") or
+        if (result["model_sha256"] != digest(stock / "model" / filename) or
                 result["tlc_sha256"] != TLC_SHA256):
             raise RuntimeError("TLC audit did not use the recorded model and tool")
         # Commands in the original audit contain machine-local paths.
         for case in result["cases"]:
             del case["argv"]
-        write_json(public / "model-audit.json", result)
-        report["audit_sha256"]["model"] = digest(path)
+        write_json(public / f"{name}-audit.json", result)
+        report["audit_sha256"][name] = digest(path)
 
-    phase("tlc-model", model)
+    phase("tlc-model", lambda: model("model", "verify_model", "TXAnchor.tla"))
+    phase("tlc-application-model", lambda: model("application-model", "verify_application_model", "TXAnchorApplication.tla"))
 
     def verify_inputs():
         pinned_tree(args.source, args.revision)

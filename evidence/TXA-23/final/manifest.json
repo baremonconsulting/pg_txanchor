@@ -1,0 +1,49 @@
+{
+  "base_revision": "31d0e3f75d631607461f86b4c3032d63a46a7eac",
+  "builds": {
+    "replay-barrier": {
+      "configure_flags": [
+        "--enable-debug",
+        "--with-openssl",
+        "--enable-cassert",
+        "--enable-injection-points"
+      ],
+      "extension_sha256": "268dd0f07112153348ca66d30bcad10bf03362fe6578d128dbdcc558ee4f5c6e",
+      "mode": "replay-barrier",
+      "postgres_sha256": "879df9a58387e40722378be587e744a17cea82eb00b3523859bb62d7c70201fb",
+      "source_manifest_sha256": "8ba5db824f1bb461c57cb5dd3ec16ea49176272391f1c19fea81ced95af89b09",
+      "version": "postgres (PostgreSQL) 19.0"
+    },
+    "stock": {
+      "configure_flags": [
+        "--enable-debug",
+        "--with-openssl",
+        "--disable-cassert",
+        "--disable-injection-points"
+      ],
+      "extension_sha256": "c380d41d317d9569e3a7eae828be54affb7d97547987ddfeeb4805eddfb6dd8f",
+      "mode": "stock",
+      "postgres_sha256": "32f8f11730ea3c1f0b95901eca4c8619d287515ffa37f9e238cb2d6082568f63",
+      "source_manifest_sha256": "8ba5db824f1bb461c57cb5dd3ec16ea49176272391f1c19fea81ced95af89b09",
+      "version": "postgres (PostgreSQL) 19.0"
+    }
+  },
+  "postgres_revision": "5c839a2a08b9b87a349be97371fac6c5a2873b10",
+  "postgres_tag": "REL_19_0",
+  "replay_barrier_patch_sha256": "2bb95280676340f16e82b8d34f8e031d3931fa4f306cf32c557094cc38701252",
+  "scope": "Focused bounded direct physical application-table and receipt regression qualification",
+  "source_files": 309,
+  "source_manifest_sha256": "8ba5db824f1bb461c57cb5dd3ec16ea49176272391f1c19fea81ced95af89b09",
+  "source_revision": "4aba53ea66b738278bc2c0199ffe236fc8245819",
+  "source_tree": "a2b1fa0934458786038f133f172ce25fbe4818ef",
+  "tlc_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
+  "toolchain": {
+    "architecture": "x86_64",
+    "compiler": "gcc 13.3.0",
+    "libpq": 190000,
+    "os": "ubuntu",
+    "os_version": "24.04",
+    "psycopg2": "2.9.9",
+    "python": "3.12.3"
+  }
+}

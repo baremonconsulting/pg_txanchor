@@ -1,0 +1,181 @@
+{
+  "cases": [
+    {
+      "case": "candidate",
+      "exit_code": 0,
+      "generated": 457,
+      "invariants": [
+        "Bounds",
+        "OneUse",
+        "SnapshotSafety",
+        "ReleaseEligibility",
+        "DivergenceSafety"
+      ],
+      "mode": "candidate",
+      "queued": 0,
+      "sha256": "8fef6796744fea34c75ad8b86fa41dfba491e94b9580e782a8700dc6880231d9",
+      "state_count": 412,
+      "witness": null
+    },
+    {
+      "case": "inherited-read",
+      "exit_code": 12,
+      "generated": 409,
+      "invariants": [
+        "NoInheritedRead"
+      ],
+      "mode": "candidate",
+      "queued": 25,
+      "sha256": "d64dda4a8f5fab0afefd3d34cd55a3276fa6730417dc939fd0b3bc0025413e3c",
+      "state_count": 368,
+      "witness": "NoInheritedRead"
+    },
+    {
+      "case": "wait-read",
+      "exit_code": 12,
+      "generated": 451,
+      "invariants": [
+        "NoWaitRead"
+      ],
+      "mode": "candidate",
+      "queued": 10,
+      "sha256": "10e5b3c39046ece58094a1c33b187ac6e2c3cf7f96155a507ef9db27d2bb5839",
+      "state_count": 406,
+      "witness": "NoWaitRead"
+    },
+    {
+      "case": "fresh-reconnect",
+      "exit_code": 12,
+      "generated": 457,
+      "invariants": [
+        "NoReconnectRead"
+      ],
+      "mode": "candidate",
+      "queued": 6,
+      "sha256": "c38ce97b14b04dfed7722391720385e8db0dca7a3c58aa3ffce6bb451293b7c8",
+      "state_count": 412,
+      "witness": "NoReconnectRead"
+    },
+    {
+      "case": "real-divergence",
+      "exit_code": 12,
+      "generated": 341,
+      "invariants": [
+        "NoRealDivergence"
+      ],
+      "mode": "candidate",
+      "queued": 28,
+      "sha256": "02a47924ca18f3f3d5816b5a97c2f7926d5a94c588e1e3787092503eea2d4049",
+      "state_count": 303,
+      "witness": "NoRealDivergence"
+    },
+    {
+      "case": "async-refusal",
+      "exit_code": 12,
+      "generated": 394,
+      "invariants": [
+        "NoAsyncRefusal"
+      ],
+      "mode": "candidate",
+      "queued": 24,
+      "sha256": "a617c12570a023b97f28efb70f89cbf86de83abc7b1bb0146dc24133647b4887",
+      "state_count": 355,
+      "witness": "NoAsyncRefusal"
+    },
+    {
+      "case": "lifecycle",
+      "exit_code": 12,
+      "generated": 290,
+      "invariants": [
+        "NoLifecycleExercise"
+      ],
+      "mode": "candidate",
+      "queued": 28,
+      "sha256": "9e0f8edce87270a5409d0832f8487079ded463ae96f94e75659f0c7f54dc9e2d",
+      "state_count": 262,
+      "witness": "NoLifecycleExercise"
+    },
+    {
+      "case": "in-flight-refusal",
+      "exit_code": 12,
+      "generated": 445,
+      "invariants": [
+        "NoUnsafeSnapshotRelease"
+      ],
+      "mode": "candidate",
+      "queued": 13,
+      "sha256": "99b578460952e2068cbdc06cf5a41269854852fdbc1e2272434b1a307047a0a9",
+      "state_count": 400,
+      "witness": "NoUnsafeSnapshotRelease"
+    },
+    {
+      "case": "numeric",
+      "exit_code": 12,
+      "generated": 411,
+      "invariants": [
+        "NoNumericLoss"
+      ],
+      "mode": "numeric",
+      "queued": 29,
+      "sha256": "e5f8f96ded846ddaf89e78d4294ae1547c5c0d69bb9dba2a7c105dd25fb8e547",
+      "state_count": 371,
+      "witness": "NoNumericLoss"
+    },
+    {
+      "case": "strict-collision",
+      "exit_code": 12,
+      "generated": 436,
+      "invariants": [
+        "NoStrictCollision"
+      ],
+      "mode": "strict",
+      "queued": 18,
+      "sha256": "65996e76bdb1404d45af9ff03ddea9dd7ef95488fa987cdeeb39cd2e01707f9c",
+      "state_count": 393,
+      "witness": "NoStrictCollision"
+    },
+    {
+      "case": "strict-inherited",
+      "exit_code": 12,
+      "generated": 344,
+      "invariants": [
+        "NoStrictRejection"
+      ],
+      "mode": "strict",
+      "queued": 28,
+      "sha256": "41fe285b83e145102fa8240ae5c2ca0ae0703ef634762df30fe3db3b3e70c199",
+      "state_count": 306,
+      "witness": "NoStrictRejection"
+    },
+    {
+      "case": "local",
+      "exit_code": 12,
+      "generated": 407,
+      "invariants": [
+        "NoLocalStale"
+      ],
+      "mode": "local",
+      "queued": 27,
+      "sha256": "cb26936c95a3999e2f2ecae8893d755a15b0090bd4af202e5789abc036795d3a",
+      "state_count": 368,
+      "witness": "NoLocalStale"
+    },
+    {
+      "case": "completed-only",
+      "exit_code": 12,
+      "generated": 447,
+      "invariants": [
+        "NoCompletedOnlyCounterexample"
+      ],
+      "mode": "completed",
+      "queued": 13,
+      "sha256": "0d0ff8bd1cae752ad98f3e7fff8559764e73b3b3fa66b2bfb4341dcda0b17a76",
+      "state_count": 402,
+      "witness": "NoCompletedOnlyCounterexample"
+    }
+  ],
+  "java": "openjdk version \"17.0.21.1\" 2026-11-17\nOpenJDK Runtime Environment (build 17.0.21.1+2-1-24.04.1-Ubuntu)\nOpenJDK 64-Bit Server VM (build 17.0.21.1+2-1-24.04.1-Ubuntu, mixed mode, sharing)\n",
+  "model_sha256": "142ca01f7df739b442648e89d5af561da69fe1c49548b32827102dc37746112c",
+  "result": "PASS",
+  "tlc_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+}

@@ -85,7 +85,8 @@ dispatch. A change to the entry point or its workflow also runs it on pull
 requests and pushes to `main`. The [same entry point](lab/verify_direct_profile.py)
 runs the qualification locally, including an assertion-free production build,
 the separate replay-barrier build, the direct-protocol and candidate suites,
-the audited 20-seed matrix, the runtime suite and TLC. It records the exact
+the bounded application-table proof, the audited 20-seed matrix, the runtime
+suite and both TLC models. It records the exact
 source and binary identities and produces a checksummed evidence report.
 See the [qualification command](lab/README.md#qualify-the-direct-profile).
 
@@ -97,12 +98,18 @@ The individual suites used by the entry point remain available:
 | Direct protocol, stock | `lab/verify_direct_protocol.py --mode stock` | PgBouncer |
 | Direct protocol, replay barrier | `lab/verify_direct_protocol.py --mode replay-barrier` | A PostgreSQL build with `--enable-injection-points` and `lab/txa4-replay-barrier.patch` |
 | Audit of the direct protocol | `lab/audit_direct_protocol.py` | — |
+| Application-table proof (TXA-23), stock and replay barrier | `lab/verify_application_profile.py` | The same pinned stock and replay-barrier builds |
+| Independent audit of the application-table proof | `lab/audit_application_profile.py` | — |
+| Bounded application-table TLA+ model | `lab/verify_application_model.py` | TLA+ tools v1.7.4 and Java 17 |
 | Seeded candidate matrix | `lab/verify_candidate_matrix.py`, then `lab/audit_candidate_matrix.py` | GDB |
 | Runtime under load | `lab/verify_candidate_runtime.py` | A build without assertions, with `pg_walinspect` and `pgbench` |
 | Bounded TLA+ model | `lab/verify_model.py` | TLA+ tools v1.7.4 and Java 17 |
 | Optional target WAL verification | `lab/verify_record_verification.py` | — |
 
-The lab guide gives the commands. The exact commands of the recorded runs are in the evidence: [TXA-4](evidence/TXA-4/result.md) and [TXA-7](evidence/TXA-7/result.md).
+The lab guide gives the commands, including the scope and limitations of the
+[application-table proof](lab/README.md#validate-txa-23). The exact commands of
+the earlier recorded runs are in the evidence [TXA-4](evidence/TXA-4/result.md)
+and [TXA-7](evidence/TXA-7/result.md).
 
 ## CI jobs
 

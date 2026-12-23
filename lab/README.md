@@ -447,8 +447,9 @@ The run directory must be new and outside both source checkouts. Select a
 free block of 480 loopback ports outside the ephemeral range and adjust
 `--jobs` to the available resources. The entry point runs the production
 capture, PGXS and replay checks, candidate installation, stock and
-replay-barrier matrices and their audit, record verification, the 20-seed
-candidate matrix and audit, runtime and model. It checks the source bytes
+replay-barrier matrices and their audit, the bounded application-table proof
+and audit, record verification, the 20-seed candidate matrix and audit,
+runtime and both models. It checks the source bytes
 and binary identities again before reporting success.
 
 For release evidence, retain `private/` in private evidence storage with a
@@ -459,6 +460,57 @@ The workflow checks these exact files for confidentiality before uploading
 them. Hosted jobs retain these checked public summaries as artifacts, while
 their raw fixture output is discarded with the runner. A failed stage leaves
 a failure report and does not qualify the revision.
+
+## Validate TXA-23
+
+The experimental application-table laboratory profile qualifies a fixed,
+parameterized, read-only lookup over a synthetic integer-keyed table. Its
+trusted in-process capture adapter performs ordinary INSERT, UPDATE and
+DELETE with the existing exact-token capture contract. The reader has only
+its required validation and table-read privileges. Separate roles, direct
+authenticated connections, an exclusive session lease, fresh READ COMMITTED
+and REPEATABLE READ snapshots, a one-row bound and a byte bound constrain
+the experiment. The original receipt profile retains its receipt/XID check.
+
+The application proof checks independently recorded genuine COMMIT and heap
+records, authoritative history, target replay observations and a conservative
+snapshot horizon. A successful read may return a later application value or
+an empty result after a genuine later DELETE. An ambiguous observation leaves
+the proof incomplete. The replay-barrier qualification requires refusal with
+no released rows. Lossless and lossy promotion qualify exact inherited and
+excluded commits. Target WAL inspection is an additional diagnostic when
+the relevant WAL is retained. The bounded model checks its own independent
+safety invariants and reachability conditions.
+
+The full qualification command above runs all four application-proof phases.
+For focused local qualification, use two already verified, isolated builds
+of the same source revision, with the stock and replay-barrier settings
+described above. Set `STOCK_PG_CONFIG`, `BARRIER_PG_CONFIG` and
+`TLA2TOOLS_JAR` to those verified inputs. Choose an unused loopback port block.
+Run the following inside a clean candidate checkout as an unprivileged user.
+
+```bash
+proof=$(mktemp -d)
+git ls-files -z | xargs -0 sha256sum > "$proof/source.sha256"
+PG_CONFIG="$STOCK_PG_CONFIG" python3 -B lab/verify_application_profile.py \
+    --root "$proof/stock" --port 25000 --mode stock \
+    --source-manifest "$proof/source.sha256"
+PG_CONFIG="$BARRIER_PG_CONFIG" python3 -B lab/verify_application_profile.py \
+    --root "$proof/barrier" --port 25000 --mode replay-barrier \
+    --source-manifest "$proof/source.sha256"
+python3 -B lab/audit_application_profile.py --stock "$proof/stock" \
+    --barrier "$proof/barrier" --source-manifest "$proof/source.sha256"
+python3 -B lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json \
+    --pg-ref REL_19_0 "$proof/stock" "$proof/barrier"
+python3 -B lab/verify_application_model.py --root "$proof/model" --tlc "$TLA2TOOLS_JAR"
+```
+
+Keep raw observations private and verify the source and build digests against
+the recorded inputs. The qualification is scoped to the pinned direct physical
+laboratory profile, bounded reads, supported DML and trusted capture owner.
+The finite model has explicit bounds. Stable client API, arbitrary SQL,
+external token transport, other topologies and end-to-end wait capacity have
+separate qualification requirements.
 
 ## Validate TXA-7
 

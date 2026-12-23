@@ -8,12 +8,20 @@ on:
     paths:
       - ".github/workflows/direct-profile.yml"
       - "lab/verify_direct_profile.py"
+      - "lab/direct_client.py"
+      - "lab/*application*.py"
+      - "model/TXAnchorApplication.tla"
+      - "test/test_application_profile.py"
       - "test/test_direct_profile.py"
   push:
     branches: [main]
     paths:
       - ".github/workflows/direct-profile.yml"
       - "lab/verify_direct_profile.py"
+      - "lab/direct_client.py"
+      - "lab/*application*.py"
+      - "model/TXAnchorApplication.tla"
+      - "test/test_application_profile.py"
       - "test/test_direct_profile.py"
 
 permissions:

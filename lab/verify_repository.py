@@ -42,7 +42,9 @@ def run_check(report, name, action):
 def repository_tests(source, report, environment):
     # Use the same discovery as the ordinary development command and count
     # skipped tests explicitly. A publication check requires the full suite.
-    with contextlib.chdir(source), patch.dict(os.environ, environment, clear=True):
+    with (contextlib.chdir(source),
+          patch.dict(os.environ, environment, clear=True),
+          patch.object(sys, "path", [str(source), *sys.path])):
         suite = unittest.TestLoader().discover("test", pattern="test_*.py")
         result = unittest.TextTestRunner(verbosity=2).run(suite)
     report["tests"] = dict(total=result.testsRun, failures=len(result.failures),

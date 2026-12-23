@@ -125,14 +125,16 @@ class QualificationDecisionTests(unittest.TestCase):
 class RepositoryGateTests(unittest.TestCase):
     def test_a_failed_or_skipped_required_test_cannot_qualify(self):
         for name, body, expected in (
-                ("pass", "self.assertTrue(True)", None),
+                ("pass", "self.assertTrue(VALUE)", None),
                 ("fail", "self.assertTrue(False)", RuntimeError),
                 ("skip", "self.skipTest('missing required input')", verify_repository.VerificationBlocked)):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 (root / "test").mkdir()
+                (root / "gate_fixture_package").mkdir()
+                (root / "gate_fixture_package/__init__.py").write_text("VALUE = True\n")
                 (root / "test" / f"test_gate_fixture_{name}.py").write_text(
-                    "import unittest\nclass Case(unittest.TestCase):\n"
+                    "import unittest\nfrom gate_fixture_package import VALUE\nclass Case(unittest.TestCase):\n"
                     f"    def test_value(self):\n        {body}\n")
                 report = {}
                 with contextlib.redirect_stderr(io.StringIO()):

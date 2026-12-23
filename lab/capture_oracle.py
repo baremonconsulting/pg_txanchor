@@ -23,6 +23,8 @@ XID_SQL = "SELECT pg_catalog.pg_current_xact_id_if_assigned()"
 FLUSH_SQL = "SELECT pg_catalog.pg_current_wal_flush_lsn()"
 INSERT_SQL = "SELECT pg_catalog.pg_current_wal_insert_lsn()"
 LOW_XID = (1 << 32) - 1
+WAL_SHORT_HEADER = 24
+WAL_LONG_HEADER = 40
 
 
 def require(condition, detail):
@@ -63,6 +65,19 @@ def xid(conn):
 
 def lsn_text(number):
     return f"{number >> 32:X}/{number & LOW_XID:X}"
+
+
+def insert_record_end(insert_lsn, page_size, segment_size):
+    """Convert an observed insert pointer to the corresponding record end."""
+    pointer = lsn(insert_lsn)
+    offset = pointer % page_size
+    header = WAL_LONG_HEADER if pointer % segment_size < page_size else WAL_SHORT_HEADER
+    # On the qualified PG19 x86-64 layout, XLogBytePosToRecPtr skips
+    # the next page header at a record boundary.  XLogBytePosToEndRecPtr
+    # leaves the end before that header.  Both denote the same record boundary.
+    if offset == header:
+        return lsn_text(pointer - offset)
+    return insert_lsn
 
 
 def connect(port, database, app="txa2-oracle", **options):
@@ -249,7 +264,7 @@ class Lab:
         except psycopg2.Error as error:
             raise RuntimeError(f"BLOCKED: pg_walinspect failed for {start} through {end}") from error
 
-    def verify(self, control, attempts, start, end, extra_no_xid_records=None):
+    def verify(self, control, attempts, start, end, extra_no_xid_records=None, *, insert_bounds=None):
         need_oracle(lsn(end) >= lsn(start), f"flush before WAL interval: {start} through {end}")
         wal = self.records(control, start, end) if lsn(end) > lsn(start) else []
         xact = {}
@@ -289,6 +304,8 @@ class Lab:
                             top=a.top, commit=rec, transaction_records=records,
                             observed_receipt=receipt, scan_start=start, scan_end=end,
                             flush_before_take=a.flush, token=a.token, expected=a.want)
+            if insert_bounds is not None:
+                observed["insert_bounds"] = insert_bounds
             if a.want == EXACT:
                 need_oracle(rec is not None and rec[4] == "COMMIT" and a.top is not None and
                             isinstance(rec[6], str),

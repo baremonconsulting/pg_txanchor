@@ -15,7 +15,8 @@ from pathlib import Path
 import psycopg2
 
 from capture_oracle import (
-    INSERT_SQL, LOW_XID, Evidence, Lab, connect, lsn, lsn_text, need_oracle, query, require, settle_catalogs, value, xid,
+    INSERT_SQL, LOW_XID, WAL_SHORT_HEADER, WAL_LONG_HEADER, Evidence, Lab, connect,
+    lsn, lsn_text, need_oracle, query, require, settle_catalogs, value, xid,
 )
 from loopback_ports import check_ports
 
@@ -69,8 +70,8 @@ class Geometry:
     """Map physical LSNs to PG19 usable WAL positions on the x86-64 build."""
 
     ALIGNMENT = 8
-    SHORT_HEADER = 24
-    LONG_HEADER = 40
+    SHORT_HEADER = WAL_SHORT_HEADER
+    LONG_HEADER = WAL_LONG_HEADER
     RECORD_HEADER = 24
     MESSAGE_HEADER = 24
 

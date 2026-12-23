@@ -107,7 +107,11 @@ CI runs both capture checks with `CLIENTS=32 TRANSACTIONS_PER_CLIENT=313`. The l
 The application DML fixture settles the catalogues used during admission,
 including `pg_index`, before its isolated writes. Its independent WAL
 oracle waits up to 45 seconds for primary flush through the fixed interval
-boundary and resamples the flush LSN. This avoids forcing a checkpoint
+boundary and resamples the flush LSN. At a WAL page or segment boundary,
+the observed insert position immediately after the next page header and
+the record end before that header describe the same record boundary.
+The fixture uses the record-end representation for both interval bounds
+and retains the original insert observations. This avoids forcing a checkpoint
 between capture cases. The original pre-take flush observation remains
 the basis of the durability check. A failed capture verification retains
 the typed outcome and flush boundary alongside the existing attempt

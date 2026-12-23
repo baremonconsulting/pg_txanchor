@@ -18,7 +18,7 @@ from capture_boundaries import configure
 from capture_oracle import query, require, value
 from direct_authority import AuthorityFile
 from direct_client import DirectClient, DirectSession
-from lineage import history_bytes
+from lineage import history_bytes, parse_exact_token
 from lineage_lab import Fixture
 
 PROBE_USER = "txa4_probe"
@@ -161,10 +161,58 @@ class ProtocolFixture(Fixture):
         with node.connection() as conn:
             query(conn, "SELECT pg_catalog.pg_wal_replay_resume()")
 
-    def promote(self, node):
+    def detach_replayed_standby(self, writer, node, request):
+        # A newly readable standby may still be replaying WAL from an old
+        # base backup. Establish a covering replay point before disconnecting
+        # it, then observe the startup process waiting for unavailable WAL.
+        self.wait(node, lambda conn: value(conn, """
+            SELECT EXISTS (SELECT FROM pg_stat_wal_receiver
+                           WHERE status = 'streaming' AND sender_port = %s)
+        """, writer.port), "streaming from the intended writer")
+        anchor = parse_exact_token(self.capture(f"{request}-before-detach"))
+        self.await_replay(node, anchor.end, anchor.timeline)
+        self.reconfigure_standby(node)
+        self.wait(node, lambda conn: value(conn, """
+            SELECT NOT EXISTS (SELECT FROM pg_stat_wal_receiver)
+                AND NOT EXISTS (SELECT FROM pg_stat_activity WHERE backend_type = 'walreceiver')
+                AND EXISTS (SELECT FROM pg_stat_activity WHERE backend_type = 'startup'
+                            AND wait_event_type = 'Timeout'
+                            AND wait_event = 'RecoveryRetrieveRetryInterval')
+                AND EXISTS (SELECT FROM pg_stat_recovery WHERE NOT promote_triggered
+                            AND pause_state = 'not paused'
+                            AND last_replayed_end_lsn = replay_end_lsn
+                            AND last_replayed_tli = replay_end_tli)
+        """), "disconnected standby waiting for WAL after completed replay")
+        self.evidence.save("promotion-detach", dict(node=node.name, anchor_end=anchor.end,
+                                                    timeline=anchor.timeline, streaming=True,
+                                                    quiescent_recovery=True))
+
+    def request_promotion(self, node):
         with node.connection() as conn:
-            require(value(conn, "SELECT pg_catalog.pg_promote(true, 20)"), "promotion did not finish")
-        self.ready(node, recovery=False)
+            require(value(conn, "SELECT pg_catalog.pg_promote(false, 20)"), "promotion request failed")
+
+    def await_promotion(self, node, observer=None):
+        def completed(conn):
+            query(conn, "SET statement_timeout = '1s'")
+            (recovery, triggered), = query(conn, """
+                SELECT pg_is_in_recovery(), (SELECT promote_triggered FROM pg_stat_recovery)
+            """)
+            if observer is not None:
+                observer(recovery, triggered)
+            return not recovery
+
+        # pg_promote(true) can hold a snapshot that blocks recovery of a
+        # pending VACUUM record. Poll with short, independent transactions.
+        try:
+            self.wait(node, completed, "promotion completion", timeout=20)
+        except RuntimeError as error:
+            if isinstance(error.__cause__, psycopg2.OperationalError):
+                raise RuntimeError("promotion observation failed") from error
+            raise
+
+    def promote(self, node):
+        self.request_promotion(node)
+        self.await_promotion(node)
 
     def trace(self, case, session):
         self.evidence.save("traces", dict(case=case, endpoint=session._endpoint.label,

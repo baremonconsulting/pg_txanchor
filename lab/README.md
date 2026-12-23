@@ -473,7 +473,12 @@ An interrupted runtime case retains a structured diagnostic in
 `runtime-failure.json`. Its checked public summary includes the case, seed,
 last verified step, typed outcome, receipt comparison, observed fault and
 WAIT witness, elapsed times, deadline source and cleanup status when those
-observations are available. An invariant violation is a failure, missing
+observations are available. For promotion during WAIT it also distinguishes
+an accepted request, an observed recovery trigger and independently observed
+recovery completion. It compares the completion observation with a
+monotonic lower bound on the native WAIT deadline. A safe timeout after an
+accepted promotion request with no proof of completion within WAIT leaves
+the intended fault unproved. An invariant violation is a failure, missing
 required evidence is blocked, and an unexplained error retains its
 unclassified status. A failed server log scan also fails qualification.
 The raw receipt records, commands, fixture output and error details stay

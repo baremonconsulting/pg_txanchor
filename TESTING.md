@@ -104,6 +104,16 @@ Run them in this order, with the environment from the lab guide.
 
 CI runs both capture checks with `CLIENTS=32 TRANSACTIONS_PER_CLIENT=313`. The lineage matrix attaches GDB to the lab's own server processes, and the minor-release check can do so. The lab guide and the [lineage lab](lab/TXA-3.md) describe the environment variables.
 
+The application DML fixture settles the catalogues used during admission,
+including `pg_index`, before its isolated writes. Its independent WAL
+oracle waits up to 45 seconds for primary flush through the fixed interval
+boundary and resamples the flush LSN. This avoids forcing a checkpoint
+between capture cases. The original pre-take flush observation remains
+the basis of the durability check. A failed capture verification retains
+the typed outcome and flush boundary alongside the existing attempt
+evidence. When the complete interval is independently flushed, it also
+retains the decoded WAL records and relation mapping.
+
 ## 4. Full direct-profile qualification
 
 The [direct-profile workflow](.github/workflows/direct-profile.yml) starts
@@ -145,6 +155,19 @@ The lab guide gives the commands, including the scope and limitations of the
 the earlier recorded runs are in the evidence [TXA-4](evidence/TXA-4/result.md)
 and [TXA-7](evidence/TXA-7/result.md).
 
+Promotion during a native replay wait uses a standby that has first replayed
+a new commit from the intended writer. After disconnecting it, the fixture
+checks that the startup process is waiting for unavailable WAL and that no
+WAL receiver remains. The reader must reach `WaitForWalReplay` before the
+promotion request. The fixture sends `pg_promote(false)` and independently
+observes the end of recovery within the bounded polling budget. This avoids
+holding a promotion-command snapshot across replay of VACUUM records.
+The waiting promotion case still requires `not in recovery` and
+`TOPOLOGY_CHANGED` with no receipt. A safe native timeout after an accepted
+promotion request with valid observations but insufficient proof of timely
+completion is `BLOCKED`. Failed promotion control or observation connections
+remain qualification failures.
+
 ## CI jobs
 
 The workflow in `.github/workflows/ci.yml` runs on pushes to `main`, on pull requests, every Monday and on manual start. It has two jobs.
@@ -172,8 +195,9 @@ private evidence storage. Replaying a historical archive requires its recorded
 auditor revision.
 
 The [Protect main ruleset](https://github.com/baremonconsulting/pg_txanchor/rules/28092662)
-requires the pinned `build-test-pg19 (REL_19_0)` check from GitHub Actions
-against the current base branch. The maintenance-branch and scheduled
+requires the pinned `build-test-pg19 (REL_19_0)` and
+`direct-profile-decision (REL_19_0)` checks from GitHub Actions against the
+current base branch. The maintenance-branch and scheduled
 qualification results have their own evidence boundaries. A successful
 check alone cannot authorize a release.
 

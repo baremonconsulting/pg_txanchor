@@ -45,12 +45,18 @@ def read_case(fixture, node, case, token, wanted="SATISFIED", *, handler=None, i
     return trace
 
 
-def wait_for_query(fixture, node, pid, pattern):
-    return fixture.wait(node, lambda conn: value(conn, """
-        SELECT EXISTS (
-            SELECT FROM pg_stat_activity WHERE pid=%s AND state='active' AND query LIKE %s
-        )
-    """, pid, pattern), f"backend executing {pattern}", timeout=15)
+def wait_for_query(fixture, node, pid, pattern, *, wait_event=None):
+    try:
+        return fixture.wait(node, lambda conn: value(conn, """
+            SELECT EXISTS (
+                SELECT FROM pg_stat_activity WHERE pid=%s AND state='active' AND query LIKE %s
+                    AND (%s::text IS NULL OR wait_event=%s)
+            )
+        """, pid, pattern, wait_event, wait_event), f"backend executing {pattern}", timeout=15)
+    except RuntimeError as error:
+        if isinstance(error.__cause__, psycopg2.OperationalError):
+            raise RuntimeError("active query observation failed") from error
+        raise
 
 
 def caught(action, states):

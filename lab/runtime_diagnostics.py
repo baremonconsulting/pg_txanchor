@@ -23,6 +23,7 @@ STEPS = {
     "setup", "fixture-ready", "load-setup", "load-start", "load-capture",
     "load-drain", "load-wal", "load-replay", "load-read", "load-verified",
     "fault-prepare", "fault-token", "fault-read", "wait-witness", "fault-inject",
+    "promotion-request", "promotion-trigger", "promotion-complete",
     "fault-verify", "fault-revalidate", "fault-complete", "cleanup",
     "before_history", "replay", "preliminary", "wait_finished", "pre_snapshot",
     "transaction_open", "snapshot", "before_release",
@@ -34,7 +35,7 @@ OUTCOMES = READ_OUTCOMES | {
 CATEGORIES = {"INVARIANT", "MISSING_EVIDENCE", "INFRASTRUCTURE", "TIMEOUT", "UNCLASSIFIED"}
 WAIT_STATUSES = {"success", "timeout", "not in recovery", "UNRECOGNIZED"}
 WITNESSES = {"not_required", "pending", "observed", "missing"}
-DEADLINES = {"fixture", "process-exit", "active-wait", "worker"}
+DEADLINES = {"fixture", "process-exit", "active-wait", "worker", "promotion"}
 TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 EVENT_LIMIT = 48
 TRIAL_COUNT = sum(len(phases) for phases in PHASES.values())
@@ -46,6 +47,10 @@ class RuntimeInvariantError(RuntimeError):
 
 class RuntimeInfrastructureError(RuntimeError):
     """A workload driver or required test facility failed."""
+
+
+class RuntimePromotionEvidenceMissing(RuntimeError):
+    """The planned promotion was not proved complete during the WAIT."""
 
 
 def check_invariant(condition, message):
@@ -62,7 +67,8 @@ def typed(value, allowed):
 
 
 def missing_evidence(error):
-    return isinstance(error, RuntimeError) and str(error).startswith("BLOCKED:")
+    return (isinstance(error, RuntimePromotionEvidenceMissing) or
+            (isinstance(error, RuntimeError) and str(error).startswith("BLOCKED:")))
 
 
 def missed_wait_fault(state):
@@ -73,10 +79,22 @@ def missed_wait_fault(state):
             state["receipt_released"] is False)
 
 
+def missed_promotion_window(state):
+    """A safe timeout alone does not establish a completed promotion fault."""
+    return (state["fault"] == "promotion" and state["fault_phase"] == "waiting" and
+            state["witness"] == "observed" and state.get("promotion_requested") is True and
+            state.get("promotion_completion_before_deadline") is not True and
+            state["expected"] == "TOPOLOGY_CHANGED" and state["observed"] == "TIMEOUT" and
+            state["wait_status"] == "timeout" and state["receipt_released"] is False and
+            state["receipt_matches"] is True)
+
+
 def classification(error, state):
     expected, observed = state["expected"], state["observed"]
     missing_wal = expected == VERIFIED and observed in {WAL_UNKNOWN, PRIVILEGE_UNKNOWN}
-    safe_missed_fault = missed_wait_fault(state)
+    safe_missed_fault = (missed_wait_fault(state) or
+                         (isinstance(error, RuntimePromotionEvidenceMissing) and
+                          missed_promotion_window(state)))
     wrong_outcome = expected is not None and observed is not None and expected != observed and not missing_wal
     wrong_receipt = state["receipt_matches"] is False
     if isinstance(error, RuntimeInvariantError) or (not safe_missed_fault and (wrong_outcome or wrong_receipt)):
@@ -116,6 +134,9 @@ class RuntimeProgress:
                 "preliminary": None,
                 "wait_ms": None, "wait_status": None, "witness": "not_required",
                 "fault_observed": False, "deadline_ms": None, "deadline_source": None,
+                "promotion_requested": None, "promotion_trigger_observed": None,
+                "promotion_completion_observed": None, "promotion_completion_before_deadline": None,
+                "wait_start_elapsed_ms": None, "promotion_completion_elapsed_ms": None,
                 "process_exit_code": None,
             }
             self.case_start = time.monotonic_ns()
@@ -218,6 +239,37 @@ def public_failure_summary(record, seed, source_hash):
     require(record["result"] != "BLOCKED" or
             (record["category"] == "MISSING_EVIDENCE" and record["cleanup"] != "failed"))
     require(record["case_elapsed_ms"] <= record["elapsed_ms"])
+    promotion_booleans = {"promotion_requested", "promotion_trigger_observed", "promotion_completion_observed",
+                          "promotion_completion_before_deadline"}
+    promotion_times = {"wait_start_elapsed_ms", "promotion_completion_elapsed_ms"}
+    promotion_fields = promotion_booleans | promotion_times
+    # Older retained schema-1 reports have no separate promotion observations.
+    if promotion_fields.intersection(record):
+        require(promotion_fields.issubset(record))
+        for key in promotion_booleans:
+            require(record[key] is None or type(record[key]) is bool)
+        for key in promotion_times:
+            require(record[key] is None or integer(record[key], 0, record["elapsed_ms"]))
+        if fault != "promotion" or record["fault_phase"] != "waiting":
+            require(all(record[key] is None for key in promotion_fields))
+        else:
+            requested = record["promotion_requested"] is True
+            completed = record["promotion_completion_observed"] is True
+            timely = record["promotion_completion_before_deadline"]
+            start = record["wait_start_elapsed_ms"]
+            end = record["promotion_completion_elapsed_ms"]
+            require(completed == (end is not None) == (timely is not None))
+            if requested:
+                require(start is not None and record["witness"] == "observed")
+            if record["promotion_trigger_observed"] is True or completed:
+                require(requested)
+            if record["fault_observed"]:
+                require(requested and completed)
+            if completed:
+                require(start is not None and record["wait_ms"] is not None and start <= end)
+                deadline = start + record["wait_ms"]
+                # The public elapsed times are rounded down to milliseconds.
+                require(end <= deadline if timely else end >= deadline)
     events = record.get("events")
     require(isinstance(events, list) and len(events) <= EVENT_LIMIT)
     previous = -1
@@ -229,4 +281,5 @@ def public_failure_summary(record, seed, source_hash):
         "schema", "seed", "source_manifest_sha256", "case", "started_at", "finished_at",
         "fault_observed", "receipt_matches", "receipt_released", "events",
     }
+    keys |= promotion_fields.intersection(record)
     return {key: record[key] for key in keys}

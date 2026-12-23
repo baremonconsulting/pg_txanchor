@@ -4,6 +4,7 @@ import argparse
 import io
 import os
 import re
+import sys
 import threading
 import time
 from collections import defaultdict
@@ -18,7 +19,7 @@ from capture_oracle import (
     EXACT, FLUSH_SQL, INSERT_SQL, LOW_XID, NO_TOKEN, Evidence, connect, lsn, main_lab,
     need_oracle, query, require, settle_catalogs, value, xid,
 )
-from lineage import parse_exact_token
+from lineage import TokenError, parse_exact_token
 
 
 @dataclass(frozen=True)
@@ -186,6 +187,54 @@ def bulk(lab, clients, iterations):
                         start=start, end=end, independent_preimages=len(preimage))
 
 
+def flushed_through(observer, target):
+    """Make the fixed WAL interval readable without forcing a checkpoint."""
+    end = value(observer, FLUSH_SQL)
+    if lsn(end) < lsn(target):
+        status = value(observer, "WAIT FOR LSN %s WITH (MODE 'primary_flush', TIMEOUT '45000ms', NO_THROW)",
+                       target)
+        need_oracle(status == "success", "application WAL flush wait did not complete")
+        end = value(observer, FLUSH_SQL)
+    need_oracle(lsn(end) >= lsn(target), "application WAL was not flushed through the requested boundary")
+    return end
+
+
+def retained_outcome(token):
+    if isinstance(token, str) and re.fullmatch(r"UNAVAILABLE:[A-Z_]{1,64}", token):
+        return token
+    try:
+        parse_exact_token(token)
+    except TokenError:
+        return "INVALID_TOKEN"
+    return EXACT
+
+
+def retain_failed_capture(lab, observer, attempt, start, end):
+    """Keep the complete independently decoded interval for a failed check."""
+    failure = dict(case=attempt.case, request=attempt.request, expected=attempt.want,
+                   observed=retained_outcome(attempt.token), xid8=attempt.top,
+                   scan_start=start, scan_end=end)
+    lab.evidence.save("capture-failure", failure)
+    columns = ("start_lsn", "end_lsn", "xid", "resource_manager", "record_type",
+               "record_length", "fpi_length", "block_ref")
+    records = query(observer, """
+        SELECT start_lsn::text, end_lsn::text, xid::text, resource_manager,
+               record_type, record_length, fpi_length, block_ref
+        FROM public.pg_get_wal_records_info(%s, %s)
+        ORDER BY start_lsn
+    """, start, end)
+    lab.evidence.save("capture-failure-wal", dict(
+        **failure, records=[dict(zip(columns, row, strict=True)) for row in records]))
+    relations = query(observer, """
+        SELECT n.nspname, c.relname, pg_catalog.pg_relation_filenode(c.oid)::text
+        FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.relkind IN ('r', 'i', 't', 'm')
+    """)
+    lab.evidence.save("capture-failure-relations", dict(
+        case=attempt.case, request=attempt.request,
+        relations=[dict(namespace=n, relation=r, filenode=f) for n, r, f in relations if f]))
+
+
 def capture(lab, writer, observer, case, suffix, perform, want=EXACT, allowed_error=None):
     """Run a case with independent WAL bounds and consume its outcome twice."""
     start = value(observer, INSERT_SQL)
@@ -207,11 +256,16 @@ def capture(lab, writer, observer, case, suffix, perform, want=EXACT, allowed_er
         attempt.want = NO_TOKEN
     lab.take(writer, observer, attempt)
     insert_end = value(observer, INSERT_SQL)
-    if lsn(attempt.flush) < lsn(insert_end):
-        query(observer, "CHECKPOINT")
-    end = value(observer, FLUSH_SQL)
-    need_oracle(lsn(end) >= lsn(insert_end), f"application WAL was not flushed: {attempt}")
-    lab.verify(observer, [attempt], start, end)
+    end = flushed_through(observer, insert_end)
+    try:
+        lab.verify(observer, [attempt], start, end)
+    except Exception:
+        try:
+            retain_failed_capture(lab, observer, attempt, start, end)
+        except Exception as error:
+            # Diagnostic retention must preserve the original failure.
+            print(f"Capture failure WAL unavailable ({type(error).__name__})", file=sys.stderr)
+        raise
     return attempt, start, end
 
 

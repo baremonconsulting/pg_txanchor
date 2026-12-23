@@ -9,6 +9,7 @@ The SQL version numbers below record development steps on `main`. The first expe
 - Added the bounded TXA-23 application-table proof with genuine D5 writes, a fixed protected SELECT, an independent WAL and snapshot audit, and a separate finite TLA+ model. The laboratory receipt client retains its existing receipt/XID check.
 - The direct-profile qualification now runs the application stock and replay-barrier suites, their audit and the application model. [Evidence](evidence/TXA-23/result.md)
 - Added final-tree repository verification, scope-based direct-profile CI decisions and checked runtime failure diagnostics.
+- The application DML laboratory uses a bounded primary WAL flush wait and retains decoded WAL evidence on capture-verification failures.
 
 ## v0.6.0-preview.1 — experimental preview
 

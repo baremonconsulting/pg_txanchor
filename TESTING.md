@@ -104,6 +104,15 @@ Run them in this order, with the environment from the lab guide.
 
 CI runs both capture checks with `CLIENTS=32 TRANSACTIONS_PER_CLIENT=313`. The lineage matrix attaches GDB to the lab's own server processes, and the minor-release check can do so. The lab guide and the [lineage lab](lab/TXA-3.md) describe the environment variables.
 
+The application DML fixture settles the catalogues used during admission,
+including `pg_index`, before its isolated writes. Its independent WAL
+oracle waits up to 45 seconds for primary flush through the fixed interval
+boundary and resamples the flush LSN. This avoids forcing a checkpoint
+between capture cases. The original pre-take flush observation remains
+the basis of the durability check. A failed capture verification retains
+the typed outcome, decoded WAL interval and relation mapping alongside
+the existing attempt and commit evidence.
+
 ## 4. Full direct-profile qualification
 
 The [direct-profile workflow](.github/workflows/direct-profile.yml) starts

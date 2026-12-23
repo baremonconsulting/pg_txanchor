@@ -41,12 +41,13 @@ def query(conn, sql, *params):
 
 
 def settle_catalogs(conn):
-    # Fixture DDL leaves dead catalogue tuples. Prevent incidental catalogue
-    # pruning from changing the deliberately isolated write intervals.
+    # Fixture DDL leaves dead catalogue tuples and unset visibility hints.
+    # Settle the catalogues used during admission before isolated writes.
     query(conn, """
         VACUUM (DISABLE_PAGE_SKIPPING) pg_catalog.pg_depend, pg_catalog.pg_proc,
-            pg_catalog.pg_extension, pg_catalog.pg_class, pg_catalog.pg_attribute,
-            pg_catalog.pg_constraint, pg_catalog.pg_trigger, pg_catalog.pg_inherits
+            pg_catalog.pg_extension, pg_catalog.pg_index, pg_catalog.pg_class,
+            pg_catalog.pg_attribute, pg_catalog.pg_constraint, pg_catalog.pg_trigger,
+            pg_catalog.pg_inherits
     """)
 
 

@@ -9,10 +9,13 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lab"))
 
+from fault_schedule import plan
+
 # The audit shares constants with the laboratory driver, which needs psycopg2.
 HAVE_PSYCOPG2 = importlib.util.find_spec("psycopg2") is not None
 if HAVE_PSYCOPG2:
-    from audit_fault_timing import Results, covered_read, monotonic
+    from audit_fault_timing import (Results, check_schedule, covered_read, equal_fork_oracle, monotonic,
+                                    observed_coverage)
     from audit_lineage import MissingEvidence
 
 
@@ -66,6 +69,30 @@ class CoveredReadTests(unittest.TestCase):
         del row["authority"]
         with self.assertRaises(MissingEvidence):
             covered_read(row, anchor)
+
+
+@unittest.skipUnless(HAVE_PSYCOPG2, "psycopg2 is not installed")
+class IndependentWitnessTests(unittest.TestCase):
+    def test_a_positive_result_without_covering_replay_fails(self):
+        with self.assertRaisesRegex(RuntimeError, "uncovered"):
+            observed_coverage("SATISFIED", False, "uncovered")
+
+    def test_an_incomplete_witness_for_another_outcome_is_blocked(self):
+        with self.assertRaises(MissingEvidence):
+            observed_coverage("TIMEOUT", False, "uncovered")
+
+    def test_a_positive_read_of_the_excluded_sibling_is_a_false_satisfied(self):
+        results = Results()
+        for outcome in ("HISTORY_UNKNOWN", "AUTHORITY_UNKNOWN", "SATISFIED"):
+            results.compare(outcome, outcome, equal_fork_oracle(outcome), "SATISFIED", lost="sibling")
+        summary = results.summary()
+        self.assertEqual(summary["false_satisfied"], 1)
+        self.assertEqual(summary["outcome_mismatches"], 1)
+
+    def test_a_schedule_that_differs_from_its_seed_fails(self):
+        check_schedule(dict(group="fork", seed=19001, plan=plan("fork", 19001)), "fork", 19001)
+        with self.assertRaisesRegex(RuntimeError, "seed"):
+            check_schedule(dict(group="fork", seed=19001, plan=plan("fork", 19002)), "fork", 19001)
 
 
 @unittest.skipUnless(HAVE_PSYCOPG2, "psycopg2 is not installed")

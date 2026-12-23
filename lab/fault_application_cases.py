@@ -1,11 +1,11 @@
 """Receipt-independent controls for the shared consistency protocol."""
 
-import random
 import time
 from dataclasses import asdict
 from concurrent.futures import ThreadPoolExecutor
 
 from capture_oracle import require
+from fault_schedule import plan
 from lineage import parse_exact_token
 from lineage_lab import advance
 from record_verification import record_verified
@@ -13,7 +13,8 @@ from verify_application_profile import read_case, replay, sample
 
 
 def application_boundaries(fixture, seed):
-    rng = random.Random(seed)
+    schedule = plan("application", seed)
+    fixture.evidence.save("schedule", dict(group="application", seed=seed, plan=schedule))
     old = fixture.init_writer("original")
     fixture.declare(fixture.authority(old, []), old, [])
     base = fixture.backup(old, "base")
@@ -36,27 +37,31 @@ def application_boundaries(fixture, seed):
     policy = fixture.declare(fixture.authority(writer, [reader]), writer, [reader])
     fixture.evidence.save("app-fork", dict(fork_token=common.token, excluded_token=lost.token,
                           history=asdict(authority.history)))
-    cases = [("inherited", common, 400, "SATISFIED"),
-             ("stable-fork", lost, 400, "DIVERGED"),
-             ("authority-replaced", lost, 400, "TOPOLOGY_CHANGED")]
-    rng.shuffle(cases)
-    for case, dependency, key, expected in cases:
+    cases = {"inherited": (common, "SATISFIED"), "stable-fork": (lost, "DIVERGED"),
+             "authority-replaced": (lost, "TOPOLOGY_CHANGED")}
+    for entry in schedule:
+        case, key = entry["case"], 400
+        dependency, expected = cases[case]
         changes = []
 
         def changed(session, phase, fields):
             if case == "authority-replaced" and phase == "preliminary":
-                before = fixture.app_client._reader.authority_file.load().revision
-                fixture.replace_declaration(policy)
-                changes.append(dict(at_ns=time.monotonic_ns(), before=before,
-                                    after=fixture.app_client._reader.authority_file.load().revision))
+                before = fixture.app_client._reader.authority_file.load()
+                # A material change: the operator withdraws the reader.
+                fixture.declare(fixture.authority(writer, []), writer, [])
+                after = fixture.app_client._reader.authority_file.load()
+                changes.append(dict(at_ns=time.monotonic_ns(), before=before.revision, after=after.revision,
+                                    readers_before=sorted(before.authority.endpoints),
+                                    readers_after=sorted(after.authority.endpoints)))
 
         row = read_case(fixture, writer, reader, case, dependency, key, expected,
-                        isolation=rng.choice(("read committed", "repeatable read")), handler=changed)
+                        isolation=entry["isolation"], handler=changed)
         with reader.connection() as conn:
             actual = fixture.row(conn, key)
         final = sample(reader)
         fixture.evidence.save("app-fault-observations", dict(case=case, changed=changes, actual=actual,
                               at_ns=time.monotonic_ns(), final=final))
+        fixture.replace_declaration(policy)
 
     with fixture.app_client.open(reader.name) as reader_session:
         events = []

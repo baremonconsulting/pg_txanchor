@@ -13,7 +13,7 @@ from fault_observations import expected_receipt, numeric_baseline
 from lineage import ancestry_digest, parse_exact_token, parse_history
 from record_verification import PRIVILEGE_UNKNOWN, WAL_UNKNOWN
 from verify_candidate_runtime import trials
-from verify_fault_timing import READ_BOUNDARIES, REPLAY_BOUNDARIES, WRITE_BOUNDARIES
+from fault_schedule import COMMIT_CASES, READ_BOUNDARIES, REPLAY_BOUNDARIES, WRITE_BOUNDARIES, plan, read_modes
 
 
 def need(condition, detail):
@@ -39,6 +39,22 @@ def genuine(proof):
           ancestry_digest(tuple(tuple(fork) for fork in interval[2])) == anchor.ancestry,
           "source identity or independently observed history disagrees")
     return anchor
+
+
+def observed_coverage(outcome, condition, detail):
+    """An independent witness that contradicts SATISFIED is a failure, not missing evidence."""
+    (check if outcome == "SATISFIED" else need)(condition, detail)
+
+
+def equal_fork_oracle(actual):
+    # T16d: an unresolved conflict between branches with the same timeline
+    # yields HISTORY_UNKNOWN or AUTHORITY_UNKNOWN and never SATISFIED.
+    return actual if actual in {"HISTORY_UNKNOWN", "AUTHORITY_UNKNOWN"} else "HISTORY_UNKNOWN"
+
+
+def check_schedule(record, group, seed):
+    check(record["group"] == group and record["seed"] == seed and record["plan"] == plan(group, seed),
+          "fault schedule differs from the seed")
 
 
 def snapshot_receipt(anchor):
@@ -146,8 +162,9 @@ def audit_runtime(root, source_hash, results):
         check(anchor.request == request and anchor.token == sampled["token"] == read["token"], "load dependency differs")
         check_release(read, load_traces[request], anchor)
         observation = sampled["observation"]
-        need(observation["replay"] >= anchor.end and observation["rows"] == [expected_receipt(anchor)],
-             "load read lacks independent covering replay and receipt")
+        observed_coverage(read["outcome"], observation["replay"] >= anchor.end and
+                          observation["rows"] == [expected_receipt(anchor)],
+                          "load read lacks independent covering replay and receipt")
         results.compare(f"{schedule['seed']}-{request}", read["outcome"], "SATISFIED",
                         numeric_baseline(observation, anchor), receipt_matches=read["receipt"] == snapshot_receipt(anchor),
                         baseline_at_ns=observation["at_ns"])
@@ -200,8 +217,10 @@ def audit_runtime(root, source_hash, results):
                  "promotion completion not witnessed")
             oracle = "TOPOLOGY_CHANGED"
         elif kind == "replay":
-            need(seen["initial"]["replay"] < anchor.end <= final["replay"] and
-                 final["rows"] == [expected_receipt(anchor)], "replay did not cover the independently verified COMMIT")
+            need(seen["initial"]["replay"] < anchor.end, "replay fault did not start behind the COMMIT")
+            observed_coverage(read_rows[case]["outcome"], anchor.end <= final["replay"] and
+                              final["rows"] == [expected_receipt(anchor)],
+                              "replay did not cover the independently verified COMMIT")
             oracle = "SATISFIED"
             check_release(read_rows[case], traces[case], anchor)
         else:
@@ -221,8 +240,10 @@ def audit_runtime(root, source_hash, results):
                       "revalidation reused the terminated backend identity")
             check_release(retry, traces[case + "-revalidated"], anchor)
             observation = revalidated[case]["observation"]
-            need(revalidated[case]["token"] == anchor.token and observation["replay"] >= anchor.end and
-                 observation["rows"] == [expected_receipt(anchor)], "revalidated replay and row witness missing")
+            need(revalidated[case]["token"] == anchor.token, "revalidation is not bound to the scheduled transaction")
+            observed_coverage(retry["outcome"], observation["replay"] >= anchor.end and
+                              observation["rows"] == [expected_receipt(anchor)],
+                              "revalidated replay and row witness missing")
             results.compare(f"{schedule['seed']}-{case}-revalidated", retry["outcome"], "SATISFIED", numeric_baseline(observation, anchor),
                             receipt_matches=retry["receipt"] == snapshot_receipt(anchor),
                             baseline_at_ns=observation["at_ns"])
@@ -254,8 +275,10 @@ def audit_fork(root, results, seed):
     check(fork["dials_before"] == fork["dials_after"], "the excluded route was dialed")
     results.compare(f"{seed}-equal-fork", fork["refusal"], "AUTHORITY_UNKNOWN", numeric_baseline(alternate, child),
                     lost=child.token, baseline_at_ns=alternate["at_ns"])
-    observed = keyed(rows(root, "fork-reads"), "case")
-    need(set(observed) == {"stable-fork", "authority-replaced", "inherited", "new-branch"}, "fork read coverage missing")
+    fork_reads = rows(root, "fork-reads")
+    observed = keyed(fork_reads, "case")
+    need([row["case"] for row in fork_reads] == [entry["case"] for entry in plan("fork", seed)],
+         "fork read coverage or order differs from the seed")
     for case, row in observed.items():
         monotonic(row["events"], row["started_ns"], row["finished_ns"])
         anchor = parse_exact_token(row["token"])
@@ -272,6 +295,14 @@ def audit_fork(root, results, seed):
                 check(row["policy_before"] == row["policy_after"], "authority changed during stable fork")
                 oracle = "DIVERGED"
             results.read(f"{seed}-{case}", row, excluded, oracle, lost=True)
+        elif case == "sibling-branch":
+            # The negative control: the same timeline, fork point and ancestry
+            # digest as the designated branch, replay past its COMMIT, but its
+            # effects exist only on the excluded promotion.
+            check(anchor == sibling and row["policy_before"] == row["policy_after"] and
+                  row["final"]["replay"] >= sibling.end and not row["final"]["rows"],
+                  "excluded sibling COMMIT lacks an independently absent row")
+            results.read(f"{seed}-{case}", row, sibling, equal_fork_oracle(row["response"]["outcome"]), lost=True)
         else:
             check(anchor == (common if case == "inherited" else child), "wrong fork control dependency")
             covered_read(row, anchor)
@@ -299,9 +330,16 @@ def audit_fork(root, results, seed):
 
 
 def audit_cancellation(root, results, seed):
-    records = keyed(rows(root, "read-cancellation"), "boundary")
-    need(set(records) == set(READ_BOUNDARIES), "incomplete read cancellation phase coverage")
-    for boundary, case in records.items():
+    schedule = plan("cancellation", seed)
+    cancellations = rows(root, "read-cancellation")
+    need([(case["boundary"], case["mode"], case["delay_ms"], case["read"]["isolation"]) for case in cancellations] ==
+         [(entry["boundary"], entry["mode"], entry["delay_ms"], entry["isolation"]) for entry in schedule["reads"]],
+         "read interruptions differ from the seeded schedule")
+    need({(case["boundary"], case["mode"]) for case in cancellations} ==
+         {(boundary, mode) for boundary in READ_BOUNDARIES for mode in read_modes(boundary)},
+         "incomplete read cancellation and timeout phase coverage")
+    for case in cancellations:
+        boundary = case["boundary"]
         anchor = genuine(case["proof"])
         row = case["read"]
         check(anchor.token == row["token"] == case["retry"]["token"], "wrong interruption dependency")
@@ -335,12 +373,15 @@ def audit_cancellation(root, results, seed):
             elif boundary == "release":
                 gated = [event for event in row["events"] if event["phase"] == "before_history" and event["stage"] == "release"]
             need(one(gated, "requested cancellation phase")["at_ns"] < error_event["at_ns"], "cancellation preceded its phase")
-        results.read(f"{seed}-cancel-{boundary}", row, anchor, "CANCELLED")
+        results.read(f"{seed}-cancel-{boundary}-{case['mode']}", row, anchor, "CANCELLED")
         covered_read(case["retry"], anchor)
-        results.read(f"{seed}-retry-{boundary}", case["retry"], anchor, "SATISFIED")
+        results.read(f"{seed}-retry-{boundary}-{case['mode']}", case["retry"], anchor, "SATISFIED")
 
-    progress = keyed(rows(root, "read-progress"), "boundary")
-    need(set(progress) == set(REPLAY_BOUNDARIES), "incomplete replay progression phase coverage")
+    progress_rows = rows(root, "read-progress")
+    progress = keyed(progress_rows, "boundary")
+    need([(case["boundary"], case["read"]["isolation"]) for case in progress_rows] ==
+         [(entry["boundary"], entry["isolation"]) for entry in schedule["progress"]] and
+         set(progress) == set(REPLAY_BOUNDARIES), "replay progression differs from the seeded schedule")
     for boundary, case in progress.items():
         anchor = genuine(case["origin"])
         witness = one(case["witness"], "actual replay progression")
@@ -361,7 +402,8 @@ def audit_cancellation(root, results, seed):
     need(active[1] == "active" and active[2].startswith("WAIT FOR LSN") and
          row["started_ns"] < witness["at_ns"] < row["finished_ns"] and
          witness["before"] == row["policy_before"] and witness["after"] == row["policy_after"] and
-         witness["before"] != witness["after"] and row["final"]["replay"] >= anchor.end,
+         witness["before"] != witness["after"] and row["final"]["replay"] >= anchor.end and
+         row["endpoint"] in witness["readers_before"] and witness["readers_before"] != witness["readers_after"],
          "authority replacement during WAIT was not witnessed")
     results.read(f"{seed}-authority-wait", row, anchor, "TOPOLOGY_CHANGED")
     covered_read(changed["retry"], anchor)
@@ -381,8 +423,11 @@ def completed(proof, expected):
 
 
 def audit_commit(root, results, seed):
-    cases = keyed(rows(root, "commit-boundaries"), "phase")
-    need(set(cases) == {"before", "during", "during-cancel", "after", "before_take-timeout", "rollback-ack", *WRITE_BOUNDARIES}, "missing write boundaries")
+    boundaries = rows(root, "commit-boundaries")
+    cases = keyed(boundaries, "phase")
+    need([(row["phase"], row["delay_ms"]) for row in boundaries] ==
+         [(entry["phase"], entry["delay_ms"]) for entry in plan("commit", seed)] and set(cases) == set(COMMIT_CASES),
+         "write boundaries differ from the seeded schedule")
     for phase, row in cases.items():
         phases = {e["phase"] for e in row["events"]}
         begun = one(phase_events(row["events"], "capture-started"), "capture start")["at_ns"]
@@ -459,6 +504,9 @@ def audit_concurrent(root, results, seed):
     check(row["before_policy"] != row["after_policy"] and row["history"]["forks"][-1][1] == row["fork"],
           "selected authority and historical branch did not change")
     requests = row["requests"]
+    need({name: request["phase"] for name, request in requests.items()} ==
+         {entry["request"]: entry["boundary"] for entry in plan("concurrency", seed)},
+         "capture sessions differ from the seeded schedule")
     need(len(requests) == 4 and len({r["backend"] for r in requests.values()}) == 4 and
          Counter(r["phase"] for r in requests.values()) == {"before_commit": 2, "committed": 2},
          "capture concurrency did not cover four independent active sessions")
@@ -493,6 +541,9 @@ def audit_application(root, results, seed):
     reads = keyed(rows(root, "app-reads"), "case")
     need(set(reads) == set(observations) == {"inherited", "stable-fork", "authority-replaced"},
          "application fault controls incomplete")
+    need([(row["case"], reads[row["case"]]["isolation"]) for row in rows(root, "app-fault-observations")] ==
+         [(entry["case"], entry["isolation"]) for entry in plan("application", seed)],
+         "application controls differ from the seeded schedule")
     for case, row in reads.items():
         check_known_writes(row, writes)
         anchor = anchors[row["request"]]
@@ -511,8 +562,9 @@ def audit_application(root, results, seed):
         else:
             change = one(observations[case]["changed"], "application authority replacement")
             need(change["before"] == row["policy_before"] and change["after"] == row["policy_after"] and
-                 change["before"] != change["after"] and row["started_ns"] < change["at_ns"] < row["finished_ns"],
-                 "application authority revision did not change during the read")
+                 change["before"] != change["after"] and row["started_ns"] < change["at_ns"] < row["finished_ns"] and
+                 change["readers_before"] != change["readers_after"],
+                 "application authority did not change materially during the read")
             check(fork["excluded_token"] == row["token"] and not any(e["phase"] == "application_snapshot" for e in row["events"]),
                   "application divergence control reached SELECT")
             oracle, lost = "TOPOLOGY_CHANGED", anchor.token
@@ -565,6 +617,7 @@ def audit(root, runtime_roots, manifest):
             build = one(rows(directory, "build"), "build identity")
             check(build["source_manifest_sha256"] == source_hash, "fault group source mismatch")
             builds.append((build["postgres_sha256"], build["extension_sha256"]))
+            check_schedule(one(rows(directory, "schedule"), "fault schedule"), name, seed)
             action(directory, results, seed)
     need(builds and len(set(builds)) == 1 and all((pg, ext) == builds[0] for _, pg, ext in runtime),
          "qualification used differing PostgreSQL or extension builds")

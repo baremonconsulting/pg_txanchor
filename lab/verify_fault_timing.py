@@ -5,7 +5,6 @@ import argparse
 import hashlib
 import json
 import os
-import random
 import socket
 import time
 import traceback
@@ -31,10 +30,14 @@ from verify_direct_profile import FAULT_SEEDS
 from verify_lineage import check_loopback_ports
 
 
-READ_BOUNDARIES = ("before_history", "preliminary", "waiting", "wait-statement-timeout", "wait_finished",
-                   "pre_snapshot", "transaction_open", "snapshot", "before_release", "release")
-REPLAY_BOUNDARIES = ("pre_snapshot", "transaction_open", "snapshot", "before_release")
-WRITE_BOUNDARIES = ("before_arm", "before_write", "before_commit")
+from fault_schedule import READ_BOUNDARIES, REPLAY_BOUNDARIES, WRITE_BOUNDARIES, plan  # noqa: F401
+
+
+def scheduled(fixture, group, seed):
+    """Record the seeded schedule of a group before running it."""
+    schedule = plan(group, seed)
+    fixture.evidence.save("schedule", dict(group=group, seed=seed, plan=schedule))
+    return schedule
 
 
 def receipt_rows(node, request):
@@ -75,6 +78,7 @@ def timed_read(fixture, node, token, case, *, handler=None, isolation="read comm
 
 
 def fork_and_ownership(fixture, seed):
+    schedule = scheduled(fixture, "fork", seed)
     old = fixture.init_writer("original")
     fixture.declare(fixture.authority(old, []), old, [])
     base = fixture.backup(old, "base")
@@ -132,10 +136,12 @@ def fork_and_ownership(fixture, seed):
     require(refused == "AUTHORITY_UNKNOWN" and len(fixture.client.dials) == dials,
             "undesignated endpoint was not refused before connection")
 
-    cases = [("stable-fork", excluded), ("inherited", common), ("new-branch", child),
-             ("authority-replaced", excluded)]
-    random.Random(seed).shuffle(cases)
-    for case, token in cases:
+    # The sibling COMMIT has the same timeline and fork point as the
+    # designated branch, but only the designated branch is authoritative.
+    tokens = {"stable-fork": excluded, "inherited": common, "new-branch": child,
+              "authority-replaced": excluded, "sibling-branch": sibling_token}
+    for case in (entry["case"] for entry in schedule):
+        token = tokens[case]
         changed = []
 
         def replace_at_observation(session, phase, details):
@@ -205,10 +211,9 @@ def read_cancellation(fixture, seed):
     reader = fixture.standby(base, "reader", upstream=writer)
     fixture.ready(reader)
     fixture.declare(fixture.authority(writer, [reader]), writer, [reader])
-    schedule = list(READ_BOUNDARIES)
-    rng = random.Random(seed)
-    rng.shuffle(schedule)
-    for index, boundary in enumerate(schedule):
+    schedule = scheduled(fixture, "cancellation", seed)
+    for index, entry in enumerate(schedule["reads"]):
+        boundary, mode, delay_ms = entry["boundary"], entry["mode"], entry["delay_ms"]
         request = f"read-{index}"
         pending = boundary in {"waiting", "wait-statement-timeout", "wait_finished"}
         token = held_commit(fixture, writer, reader, request) if pending else fixture.capture(request)
@@ -218,12 +223,6 @@ def read_cancellation(fixture, seed):
             fixture.await_replay(reader, anchor.end, anchor.timeline)
         observations = []
         tasks = []
-        if boundary == "wait-statement-timeout":
-            mode = "wait-statement-timeout"
-            delay_ms = rng.randrange(400, 651)
-        else:
-            mode = "cancel" if boundary == "waiting" or rng.randrange(2) else "statement-timeout"
-            delay_ms = rng.randrange(50, 121)
         with ThreadPoolExecutor(max_workers=2) as pool:
             def handle(session, phase, details):
                 pid = session._identity[2]
@@ -271,8 +270,7 @@ def read_cancellation(fixture, seed):
                 raise RuntimeError("boundary probe was not interrupted")
 
             row = timed_read(fixture, reader, token, request, handler=handle,
-                             isolation=rng.choice(("read committed", "repeatable read")),
-                             wait_ms=15000 if pending else None)
+                             isolation=entry["isolation"], wait_ms=15000 if pending else None)
             for task in tasks:
                 task.result(timeout=25)
         if pending:
@@ -283,9 +281,8 @@ def read_cancellation(fixture, seed):
                                delay_ms=delay_ms, proof=proof, read=row, witnesses=observations,
                                retry=retry))
 
-    progress_schedule = list(REPLAY_BOUNDARIES)
-    rng.shuffle(progress_schedule)
-    for index, boundary in enumerate(progress_schedule):
+    for index, entry in enumerate(schedule["progress"]):
+        boundary = entry["boundary"]
         request = f"progress-{index}"
         token = fixture.capture(request)
         anchor = parse_exact_token(token)
@@ -303,7 +300,7 @@ def read_cancellation(fixture, seed):
                 witness.append(dict(before=before, marker=proof, after=sample(reader, request)))
 
         row = timed_read(fixture, reader, token, request, handler=replay_during_read,
-                         isolation=rng.choice(("read committed", "repeatable read")))
+                         isolation=entry["isolation"])
         fixture.evidence.save("read-progress", dict(seed=seed, boundary=boundary, origin=origin,
                               read=row, witness=witness))
 
@@ -320,10 +317,13 @@ def read_cancellation(fixture, seed):
                 def change():
                     wait_for_query(fixture, reader, pid, "WAIT FOR LSN%")
                     active = sample(reader, request, pid=pid)
-                    before = fixture.client.authority_file.load().revision
-                    fixture.replace_declaration(policy)
-                    witnesses.append(dict(at_ns=time.monotonic_ns(), active=active, before=before,
-                                          after=fixture.client.authority_file.load().revision))
+                    before = fixture.client.authority_file.load()
+                    # A material change: the operator withdraws the reader.
+                    fixture.declare(fixture.authority(writer, []), writer, [])
+                    after = fixture.client.authority_file.load()
+                    witnesses.append(dict(at_ns=time.monotonic_ns(), active=active, before=before.revision,
+                                          after=after.revision, readers_before=sorted(before.authority.endpoints),
+                                          readers_after=sorted(after.authority.endpoints)))
                     fixture.resume(reader)
                 tasks.append(pool.submit(change))
 
@@ -333,6 +333,7 @@ def read_cancellation(fixture, seed):
     fixture.resume(reader)
     point = parse_exact_token(token)
     fixture.await_replay(reader, point.end, point.timeline)
+    fixture.replace_declaration(policy)
     retry = timed_read(fixture, reader, token, request + "-retry")
     fixture.evidence.save("authority-wait", dict(seed=seed, origin=origin, read=row, witnesses=witnesses, retry=retry))
 
@@ -356,17 +357,15 @@ def commit_boundaries(fixture, seed):
     reader = fixture.standby(base, "reader", upstream=writer)
     fixture.ready(reader)
     fixture.declare(fixture.authority(writer, [reader]), writer, [reader])
-    rng = random.Random(seed)
-    schedule = ["before", "during", "during-cancel", "after", "before_take-timeout", "rollback-ack", *WRITE_BOUNDARIES]
-    rng.shuffle(schedule)
-    for index, phase in enumerate(schedule):
+    schedule = scheduled(fixture, "commit", seed)
+    for index, entry in enumerate(schedule):
+        phase, delay_ms = entry["phase"], entry["delay_ms"]
         request = f"write-{index}"
         with writer.connection() as conn:
             start_lsn = lsn(value(conn, INSERT_SQL))
         xid = None
         events = []
         witnesses = []
-        delay_ms = rng.randrange(50, 121)
         with fixture.client.open(writer=True) as session, ThreadPoolExecutor(max_workers=1) as pool:
             pid = session._identity[2]
             if phase in {"during", "during-cancel"}:
@@ -501,9 +500,7 @@ def concurrent_capture(fixture, seed):
     gates = {f"capture-{i}": Event() for i in range(4)}
     release = Event()
     details = {}
-    entries = [(request, "before_commit" if index < 2 else "committed")
-               for index, request in enumerate(gates)]
-    random.Random(seed).shuffle(entries)
+    entries = [(entry["request"], entry["boundary"]) for entry in scheduled(fixture, "concurrency", seed)]
     with ExitStack() as stack, ThreadPoolExecutor(max_workers=4) as pool:
         futures = {}
         try:

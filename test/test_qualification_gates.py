@@ -90,6 +90,26 @@ class QualificationScopeTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.select(self.base)
 
+    def test_preflight_refuses_ignored_cache_and_hidden_untracked_files(self):
+        self.file(".gitignore", "*.pyc")
+        head = self.commit()
+        verify_repository.clean_tree(self.source, head)
+        self.file("lab/old.pyc", "stale cache")
+        with self.assertRaises(verify_repository.VerificationBlocked):
+            verify_repository.clean_tree(self.source, head)
+        (self.source / "lab/old.pyc").unlink()
+        self.git("config", "status.showUntrackedFiles", "no")
+        self.file("lab/extra.py", "untracked module")
+        with self.assertRaises(verify_repository.VerificationBlocked):
+            verify_repository.clean_tree(self.source, head)
+
+    def test_preflight_refuses_executable_mode_hidden_from_git_status(self):
+        self.git("config", "core.filemode", "false")
+        self.git("update-index", "--assume-unchanged", "lab/shared.py")
+        (self.source / "lab/shared.py").chmod(0o755)
+        with self.assertRaises(RuntimeError):
+            verify_repository.clean_tree(self.source, self.base)
+
 
 class QualificationDecisionTests(unittest.TestCase):
     def test_workflow_always_produces_a_decision(self):

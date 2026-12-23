@@ -20,7 +20,8 @@ from lineage import parse_exact_token
 from lineage_lab import observe
 from record_verification import PRIVILEGE_UNKNOWN, VERIFIED, WAL_UNKNOWN, record_verified
 from runtime_diagnostics import (OUTCOMES, PHASES, WAIT_STATUSES, RuntimeProgress,
-                                 check_invariant, typed)
+                                 RuntimeInfrastructureError, RuntimeInvariantError, check_invariant, missed_wait_fault,
+                                 missing_evidence, typed)
 from verify_direct_profile import write_json
 from verify_lineage import check_loopback_ports
 
@@ -28,16 +29,19 @@ from verify_lineage import check_loopback_ports
 def runtime_read(progress, stage, fixture, node, case, token, wanted="SATISFIED", **options):
     progress.read(case, parse_exact_token(token).request, stage, wanted)
     trace = read_case(fixture, node, case, token, wanted, **options)
-    progress.mark(stage, verified=True, observed=wanted, receipt_matches=True)
+    progress.mark(stage, verified=True, observed=wanted, receipt_matches=True,
+                  receipt_released=wanted == "SATISFIED")
     return trace
 
 
 def workload(fixture, writer, reader, seed, progress):
     progress.begin("runtime-load")
-    progress.mark("load-setup", deadline_source="fixture", deadline_ms=45000)
+    progress.mark("load-setup")
     configure(writer.data, autovacuum="on", autovacuum_naptime="1s")
     fixture.programs.run("cluster.log", "pg_ctl", "-D", writer.data, "reload")
+    progress.mark("load-setup", deadline_source="fixture", deadline_ms=45000)
     fixture.wait(writer, lambda db: value(db, "SHOW autovacuum") == "on", "autovacuum on")
+    progress.mark("load-setup", verified=True, deadline_source=None, deadline_ms=None)
     with writer.connection() as conn:
         query(conn, """
             CREATE TABLE txa7_accounts (id int PRIMARY KEY, balance bigint NOT NULL)
@@ -69,24 +73,42 @@ def workload(fixture, writer, reader, seed, progress):
         proc = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
         try:
             progress.mark("load-start", deadline_source="fixture", deadline_ms=45000)
-            before = fixture.wait(writer, changes, "four-session SQL load")
-            progress.mark("load-start", verified=True)
+            try:
+                before = fixture.wait(writer, changes, "four-session SQL load")
+            except Exception as error:
+                returncode = proc.poll()
+                if returncode:
+                    progress.mark("load-start", process_exit_code=returncode, deadline_source=None, deadline_ms=None)
+                    raise RuntimeInfrastructureError("pgbench failed before SQL load was observed") from error
+                raise
+            progress.mark("load-start", verified=True, deadline_source=None, deadline_ms=None)
             with fixture.client.open(writer=True) as real_writer:
                 for index in range(64):
                     request = f"production-load-{index:03d}"
-                    progress.mark("load-capture", read_index=index, expected="EXACT", observed=None,
-                                  deadline_source="pgbench", deadline_ms=12000)
-                    check_invariant(proc.poll() is None, "pgbench stopped during capture")
+                    progress.mark("load-capture", read_index=index, expected="EXACT", observed=None)
+                    returncode = proc.poll()
+                    progress.mark("load-capture", process_exit_code=returncode)
+                    if returncode:
+                        raise RuntimeInfrastructureError("pgbench failed during capture")
+                    need_oracle(returncode is None, "pgbench ended before the capture sample completed")
                     captured = real_writer.capture(request, f"op-{request}")
                     progress.mark("load-capture", observed=typed(captured.outcome, OUTCOMES))
                     check_invariant(captured.outcome == "EXACT", f"{request} returned {captured.outcome}")
                     captures.append(parse_exact_token(captured.token))
-                    progress.mark("load-capture", verified=True)
+                    progress.mark("load-capture", verified=True, deadline_source=None, deadline_ms=None)
             with writer.connection() as conn:
                 after = changes(conn)
+            returncode = proc.poll()
+            if returncode:
+                progress.mark("load-drain", process_exit_code=returncode)
+                raise RuntimeInfrastructureError("pgbench failed during SQL load")
+            check_invariant(after >= before, "application balance decreased during capture")
+            need_oracle(after > before, "no application commits overlapped token capture")
             progress.mark("load-drain", deadline_source="process-exit", deadline_ms=30000)
-            check_invariant(after > before, "no application commits overlapped token capture")
-            check_invariant(proc.wait(timeout=30) == 0, "pgbench failed while processing SQL transactions")
+            returncode = proc.wait(timeout=30)
+            progress.mark("load-drain", process_exit_code=returncode, deadline_source=None, deadline_ms=None)
+            if returncode:
+                raise RuntimeInfrastructureError("pgbench failed while processing SQL transactions")
             progress.mark("load-drain", verified=True)
         finally:
             if proc.poll() is None:
@@ -106,7 +128,8 @@ def workload(fixture, writer, reader, seed, progress):
             check_invariant(wal.outcome == VERIFIED and anchor.end <= flush, f"missing durable WAL for {anchor.request}")
             fixture.evidence.save("runtime-load-wal", dict(request=anchor.request, token=anchor.token, **asdict(wal)))
             progress.mark("load-wal", verified=True)
-    check_invariant(0 < before < after <= total == ledger and vacuum > 0, "application SQL or autovacuum did not finish")
+    check_invariant(0 < before < after <= total == ledger, "application account and ledger totals disagree")
+    need_oracle(vacuum > 0, "autovacuum activity was not observed")
     progress.mark("load-replay", deadline_source="fixture", deadline_ms=45000)
     fixture.await_replay(reader, captures[-1].end, captures[-1].timeline)
     progress.mark("load-replay", verified=True, deadline_source=None, deadline_ms=None)
@@ -134,7 +157,7 @@ def fault_trial(fixture, writer, base, reader, trial, progress):
     kind, phase = trial["fault"], trial["phase"]
     case = f"runtime-{trial['seed']}-{kind}"
     progress.begin(case, trial)
-    progress.mark("fault-prepare", deadline_source="fixture", deadline_ms=45000)
+    progress.mark("fault-prepare")
     node = reader
     if kind == "promotion":
         node = fixture.standby(base, case, upstream=writer)
@@ -149,8 +172,10 @@ def fault_trial(fixture, writer, base, reader, trial, progress):
                   witness="pending" if pending and phase != "preliminary" else "not_required")
     if kind == "promotion" and phase == "waiting":
         fixture.reconfigure_standby(node)
+        progress.mark("fault-token", deadline_source="fixture", deadline_ms=45000)
         fixture.wait(node, lambda conn: value(conn, "SELECT count(*) FROM pg_stat_wal_receiver") == 0,
                      "streaming stopped before capture")
+        progress.mark("fault-token", deadline_source=None, deadline_ms=None)
         token = fixture.capture(case)
         with node.connection() as conn:
             check_invariant(observe(node, conn).completed.end < parse_exact_token(token).end, "WAIT target already replayed")
@@ -159,13 +184,14 @@ def fault_trial(fixture, writer, base, reader, trial, progress):
     else:
         token = fixture.capture(case)
         anchor = parse_exact_token(token)
+        progress.mark("fault-token", deadline_source="fixture", deadline_ms=45000)
         fixture.await_replay(node, anchor.end, anchor.timeline)
-    progress.mark("fault-token", verified=True)
+    progress.mark("fault-token", verified=True, deadline_source=None, deadline_ms=None)
 
     fired = []
 
     def inject(pid):
-        progress.mark("fault-inject")
+        progress.mark("fault-inject", deadline_source=None, deadline_ms=None)
         if kind == "policy":
             fixture.declare(fixture.authority(writer, []), writer, [])
         elif kind == "backend":
@@ -202,9 +228,11 @@ def fault_trial(fixture, writer, base, reader, trial, progress):
                     try:
                         wait_for_query(fixture, node, pid, "WAIT FOR LSN%")
                     except Exception:
-                        progress.mark("wait-witness", witness="missing")
+                        progress.mark("wait-witness", witness="missing",
+                                      deadline_source="active-wait", deadline_ms=15000)
                         raise
-                    progress.mark("wait-witness", verified=True, witness="observed")
+                    progress.mark("wait-witness", verified=True, witness="observed",
+                                  deadline_source=None, deadline_ms=None)
                     if phase == "waiting":
                         inject(pid)
                     else:
@@ -214,12 +242,33 @@ def fault_trial(fixture, writer, base, reader, trial, progress):
             if actual == phase and phase != "waiting":
                 inject(pid)
 
-        progress.mark("fault-read", deadline_source="sql-wait" if wait_ms else None, deadline_ms=wait_ms)
-        trace = runtime_read(progress, "fault-read", fixture, node, case, token, expected,
-                             handler=handler, isolation=trial["isolation"], wait_ms=wait_ms)
+        progress.mark("fault-read", deadline_source=None, deadline_ms=None)
+        read_error = worker_error = None
+        try:
+            trace = runtime_read(progress, "fault-read", fixture, node, case, token, expected,
+                                 handler=handler, isolation=trial["isolation"], wait_ms=wait_ms)
+        except Exception as error:
+            read_error = error
         for action in actions:
-            progress.mark("fault-verify", deadline_source="worker", deadline_ms=30000)
-            action.result(timeout=30)
+            if read_error is None:
+                progress.mark("fault-verify", deadline_source="worker", deadline_ms=30000)
+            try:
+                action.result(timeout=30)
+            except Exception as error:
+                worker_error = error
+    if read_error is not None:
+        if worker_error is not None:
+            progress.read_observation(fixture.evidence.path / "reads.jsonl")
+            # A safe SQL timeout cannot exercise a fault whose active WAIT
+            # witness was missed. Preserve both exceptions, while retaining
+            # any actual contradiction of the receipt or safety contract.
+            if (not isinstance(read_error, RuntimeInvariantError) and
+                    missing_evidence(worker_error) and missed_wait_fault(progress.state)):
+                raise worker_error from read_error
+            raise read_error from worker_error
+        raise read_error
+    if worker_error is not None:
+        raise worker_error
     progress.mark("fault-verify", deadline_source=None, deadline_ms=None)
     wait_status = [event["status"] for event in trace if event["phase"] == "wait_finished"]
     if kind in {"timeout", "replay"} or phase == "wait_finished" or (kind == "promotion" and phase == "waiting"):
@@ -235,7 +284,7 @@ def fault_trial(fixture, writer, base, reader, trial, progress):
     need_oracle(fired, "selected fault point was not observed")
     check_invariant(fired == [phase], f"{case} did not reach the selected fault point exactly once")
     progress.mark("fault-verify", verified=True)
-    progress.mark("fault-revalidate", deadline_source="fixture", deadline_ms=45000)
+    progress.mark("fault-revalidate", deadline_source=None, deadline_ms=None)
     if kind == "promotion":
         fixture.stop(node)
     else:
@@ -243,7 +292,9 @@ def fault_trial(fixture, writer, base, reader, trial, progress):
             fixture.resume(node)
         fixture.declare(authority, writer, [node])
         anchor = parse_exact_token(token)
+        progress.mark("fault-revalidate", deadline_source="fixture", deadline_ms=45000)
         fixture.await_replay(node, anchor.end, anchor.timeline)
+        progress.mark("fault-revalidate", deadline_source=None, deadline_ms=None)
         runtime_read(progress, "fault-revalidate", fixture, node, case + "-revalidated", token,
                      isolation=trial["isolation"])
     fixture.evidence.save("runtime-fault", dict(**trial, actual=expected, wait_status=wait_status,

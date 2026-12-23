@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from runtime_diagnostics import PHASES, TRIAL_COUNT, public_failure_summary
+from scan_server_logs import log_files
 
 PG_COMMIT = "5c839a2a08b9b87a349be97371fac6c5a2873b10"
 PG_TAG = "REL_19_0"
@@ -64,11 +65,9 @@ def pinned_tree(source, revision):
     return output("git", "-C", source, "rev-parse", "HEAD^{tree}")
 
 
-def source_manifest(source, revision=None):
-    """Hash the committed blobs, independently of the working tree and index."""
-    revision = revision if revision is not None else output("git", "-C", source, "rev-parse", "HEAD")
+def source_entries(source, revision):
+    """Enumerate regular files and their committed Git modes and blob IDs."""
     entries = subprocess.check_output(["git", "-C", source, "ls-tree", "-r", "-z", revision])
-    lines = []
     for entry in entries.split(b"\0"):
         if not entry:
             continue
@@ -77,6 +76,14 @@ def source_manifest(source, revision=None):
         path = os.fsdecode(raw_path)
         if mode not in {b"100644", b"100755"} or kind != b"blob" or "\n" in path or "\r" in path:
             raise RuntimeError("unsupported source manifest entry")
+        yield path, mode, identity
+
+
+def source_manifest(source, revision=None):
+    """Hash the committed blobs, independently of the working tree and index."""
+    revision = revision if revision is not None else output("git", "-C", source, "rev-parse", "HEAD")
+    lines = []
+    for path, _, identity in source_entries(source, revision):
         committed = subprocess.check_output(["git", "-C", source, "cat-file", "blob", identity])
         lines.append(f"{hashlib.sha256(committed).hexdigest()}  {path}\n")
     return "".join(lines)
@@ -238,11 +245,14 @@ def qualify_runtime(source, private, public, env, port, source_hash, postgres_ha
         finally:
             if directory.exists():
                 try:
-                    scan_logs(source, private / "runtime-scan.log", directory, env)
+                    # A validated failure before fixture construction can
+                    # legitimately have no server log to inspect.
+                    if diagnostic is None or diagnostic["cleanup"] != "not_started" or any(log_files(directory)):
+                        scan_logs(source, private / "runtime-scan.log", directory, env)
+                        scan_result = "PASS"
                 except Exception:
                     stage, scan_result = "server-log-scan", "FAIL"
                     raise
-                scan_result = "PASS"
         stage = "result-audit"
         result = single_record(directory / "runtime-result.jsonl")
         build = only_record(directory / "runtime-build.jsonl")
@@ -272,6 +282,8 @@ def qualify_runtime(source, private, public, env, port, source_hash, postgres_ha
 
 def qualification(args, private, public, manifest, report):
     env = local_environment()
+    if args.source != Path(__file__).resolve().parents[1]:
+        raise RuntimeError("run the qualification entry point from the selected source checkout")
     source_tree = pinned_tree(args.source, args.revision)
     pinned_tree(args.postgres_source, PG_COMMIT)
     if digest(args.tlc) != TLC_SHA256:

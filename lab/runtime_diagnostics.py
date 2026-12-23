@@ -34,7 +34,7 @@ OUTCOMES = READ_OUTCOMES | {
 CATEGORIES = {"INVARIANT", "MISSING_EVIDENCE", "INFRASTRUCTURE", "TIMEOUT", "UNCLASSIFIED"}
 WAIT_STATUSES = {"success", "timeout", "not in recovery", "UNRECOGNIZED"}
 WITNESSES = {"not_required", "pending", "observed", "missing"}
-DEADLINES = {"fixture", "pgbench", "process-exit", "sql-wait", "active-wait", "worker"}
+DEADLINES = {"fixture", "process-exit", "active-wait", "worker"}
 TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 EVENT_LIMIT = 48
 TRIAL_COUNT = sum(len(phases) for phases in PHASES.values())
@@ -42,6 +42,10 @@ TRIAL_COUNT = sum(len(phases) for phases in PHASES.values())
 
 class RuntimeInvariantError(RuntimeError):
     """The runtime observations contradict a required result."""
+
+
+class RuntimeInfrastructureError(RuntimeError):
+    """A workload driver or required test facility failed."""
 
 
 def check_invariant(condition, message):
@@ -57,16 +61,30 @@ def typed(value, allowed):
     return value if isinstance(value, str) and value in allowed else "UNRECOGNIZED"
 
 
+def missing_evidence(error):
+    return isinstance(error, RuntimeError) and str(error).startswith("BLOCKED:")
+
+
+def missed_wait_fault(state):
+    """A safe timeout without the required fault cannot qualify that trial."""
+    return (state["witness"] == "missing" and not state["fault_observed"] and
+            state["expected"] in {"SATISFIED", "TOPOLOGY_CHANGED"} and
+            state["observed"] == "TIMEOUT" and state["wait_status"] == "timeout" and
+            state["receipt_released"] is False)
+
+
 def classification(error, state):
     expected, observed = state["expected"], state["observed"]
     missing_wal = expected == VERIFIED and observed in {WAL_UNKNOWN, PRIVILEGE_UNKNOWN}
+    if missing_evidence(error) and missed_wait_fault(state):
+        return "MISSING_EVIDENCE", "BLOCKED"
     if (isinstance(error, RuntimeInvariantError) or
             (expected is not None and observed is not None and expected != observed and not missing_wal) or
             state["receipt_matches"] is False):
         return "INVARIANT", "FAIL"
-    if isinstance(error, RuntimeError) and str(error).startswith("BLOCKED:"):
+    if missing_evidence(error):
         return "MISSING_EVIDENCE", "BLOCKED"
-    if isinstance(error, (FileNotFoundError, PermissionError)):
+    if isinstance(error, (RuntimeInfrastructureError, FileNotFoundError, PermissionError)):
         return "INFRASTRUCTURE", "FAIL"
     if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
         return "TIMEOUT", "FAIL"
@@ -95,9 +113,11 @@ class RuntimeProgress:
                     "fault-prepare" if trial else "load-setup"),
                 "last_verified_stage": None, "read_index": None,
                 "expected": None, "observed": None, "receipt_matches": None,
+                "receipt_released": None,
                 "preliminary": None,
                 "wait_ms": None, "wait_status": None, "witness": "not_required",
                 "fault_observed": False, "deadline_ms": None, "deadline_source": None,
+                "process_exit_code": None,
             }
             self.case_start = time.monotonic_ns()
             self.events = deque(maxlen=EVENT_LIMIT)
@@ -114,7 +134,7 @@ class RuntimeProgress:
         # Only the key for selecting the private receipt record stays here.
         with self.lock:
             self.read_key = (case, request)
-        self.mark(stage, expected=expected, observed=None, receipt_matches=None)
+        self.mark(stage, expected=expected, observed=None, receipt_matches=None, receipt_released=None)
 
     def read_observation(self, path):
         if self.read_key is None:
@@ -127,6 +147,7 @@ class RuntimeProgress:
                 row = rows[0]
                 self.state["observed"] = typed(row["outcome"], OUTCOMES)
                 self.state["receipt_matches"] = row["receipt"] == row["expected_receipt"]
+                self.state["receipt_released"] = row["receipt"] is not None
         except (OSError, ValueError, KeyError, TypeError):
             # The original failure and the already observed events survive
             # missing or damaged diagnostic evidence.
@@ -178,6 +199,7 @@ def public_failure_summary(record, seed, source_hash):
         "trial_seed": (seed, seed + TRIAL_COUNT - 1, True),
         "read_index": (0, 63, True), "wait_ms": (1, 15000, True),
         "deadline_ms": (1, 45000, True), "completed_faults": (0, TRIAL_COUNT, False),
+        "process_exit_code": (-255, 255, True),
         "elapsed_ms": (0, 2**53 - 1, False), "case_elapsed_ms": (0, 2**53 - 1, False),
     }
     for key, (low, high, optional) in integers.items():
@@ -185,8 +207,8 @@ def public_failure_summary(record, seed, source_hash):
     for key in ("started_at", "finished_at"):
         require(isinstance(record.get(key), str) and TIMESTAMP.fullmatch(record[key]))
     require(type(record.get("fault_observed")) is bool)
-    require("receipt_matches" in record and
-            (record["receipt_matches"] is None or type(record["receipt_matches"]) is bool))
+    for key in ("receipt_matches", "receipt_released"):
+        require(key in record and (record[key] is None or type(record[key]) is bool))
     fault = record["fault"]
     if fault is None:
         require(record["case"] in {"setup", "runtime-load", "cleanup"} and
@@ -206,6 +228,6 @@ def public_failure_summary(record, seed, source_hash):
         previous = event["elapsed_ms"]
     keys = set(enums) | set(integers) | {
         "schema", "seed", "source_manifest_sha256", "case", "started_at", "finished_at",
-        "fault_observed", "receipt_matches", "events",
+        "fault_observed", "receipt_matches", "receipt_released", "events",
     }
     return {key: record[key] for key in keys}

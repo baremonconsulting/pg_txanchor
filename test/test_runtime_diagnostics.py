@@ -3,11 +3,13 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
-from test_lab_ports import free_block
+from test_lab_ports import ephemeral_range, free_block
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -74,6 +76,7 @@ class RuntimeDiagnosticsTests(unittest.TestCase):
 
     def test_infrastructure_timeout_and_unclassified_failures_have_distinct_categories(self):
         for error, wanted in ((FileNotFoundError("missing program"), "INFRASTRUCTURE"),
+                              (diagnostics.RuntimeInfrastructureError("workload driver failed"), "INFRASTRUCTURE"),
                               (TimeoutError("worker wait"), "TIMEOUT"),
                               (RuntimeError("unknown fixture failure"), "UNCLASSIFIED")):
             with self.subTest(wanted=wanted):
@@ -104,8 +107,9 @@ class RuntimeFailureIntegrationTests(unittest.TestCase):
         manifest.write_text("synthetic input\n")
         self.source_hash = profile.digest(manifest)
 
-    def qualify(self, env):
-        return profile.qualify_runtime(ROOT, self.private, self.public, env, str(free_block(24)),
+    def qualify(self, env, port=None):
+        port = free_block(24) if port is None else port
+        return profile.qualify_runtime(ROOT, self.private, self.public, env, str(port),
                                        self.source_hash, "b" * 64)
 
     def check_public_report(self):
@@ -130,6 +134,17 @@ class RuntimeFailureIntegrationTests(unittest.TestCase):
         self.assertEqual(result["diagnostic"]["category"], "INFRASTRUCTURE")
         self.assertEqual(result["diagnostic"]["cleanup"], "not_started")
         self.assertNotIn("missing-pg-config", json.dumps(result))
+
+    def test_real_setup_blocked_before_any_server_log_is_retained(self):
+        low, _ = ephemeral_range()
+        with self.assertRaises(profile.QualificationBlocked):
+            self.qualify(profile.local_environment(), port=low)
+        result = json.loads((self.public / "runtime-failure.json").read_text())
+        self.assertEqual(result["result"], "BLOCKED")
+        self.assertEqual(result["runtime_exit_code"], 2)
+        self.assertEqual(result["server_log_scan"], "NOT_AVAILABLE")
+        self.assertEqual(result["diagnostic"]["cleanup"], "not_started")
+        self.assertEqual(result["diagnostic"]["category"], "MISSING_EVIDENCE")
 
     def blocked_child(self, log, command, **options):
         if Path(log).name == "runtime.log":
@@ -163,6 +178,50 @@ class RuntimeFailureIntegrationTests(unittest.TestCase):
         self.assertEqual(result["result"], "FAIL")
         self.assertEqual(result["server_log_scan"], "FAIL")
         self.assertEqual(result["diagnostic"]["result"], "BLOCKED")
+
+    def test_a_missed_active_wait_with_a_safe_timeout_retains_both_errors(self):
+        import verify_candidate_runtime as runtime
+
+        for fault in ("backend", "replay"):
+            with self.subTest(fault=fault):
+                evidence = self.root / fault
+                evidence.mkdir()
+                fixture = Mock()
+                fixture.evidence.path = evidence
+                trial = dict(seed=SEED, fault=fault, phase="waiting",
+                             isolation="read committed", timeout_ms=15000)
+                progress = diagnostics.RuntimeProgress(SEED)
+                progress.source_hash = self.source_hash
+                worker_started = threading.Event()
+                session = SimpleNamespace(_identity=(None, None, 42))
+
+                def missing_wait(*args):
+                    worker_started.set()
+                    raise RuntimeError("BLOCKED: active WAIT witness was missed")
+
+                def timed_out(fixture, node, case, token, wanted, *, handler, **options):
+                    handler(session, "preliminary", {"verdict": "BEHIND"})
+                    self.assertTrue(worker_started.wait(timeout=5))
+                    handler(session, "wait_finished", {"status": "timeout"})
+                    (evidence / "reads.jsonl").write_text(json.dumps(
+                        dict(case=case, request="requested", expected=wanted, outcome="TIMEOUT",
+                             receipt=None, expected_receipt=["requested", "operation", "xid"]
+                             if wanted == "SATISFIED" else None)) + "\n")
+                    raise RuntimeError("planned read result was not observed")
+
+                with (patch.object(runtime, "held_commit", return_value="fixture token"),
+                      patch.object(runtime, "parse_exact_token", return_value=SimpleNamespace(request="requested")),
+                      patch.object(runtime, "read_case", side_effect=timed_out),
+                      patch.object(runtime, "wait_for_query", side_effect=missing_wait)):
+                    with self.assertRaisesRegex(RuntimeError, "^BLOCKED:") as error:
+                        runtime.fault_trial(fixture, object(), object(), object(), trial, progress)
+                self.assertIn("planned read result", str(error.exception.__cause__))
+                record = progress.failure(error.exception, evidence / "reads.jsonl")
+                self.assertEqual((record["result"], record["category"]), ("BLOCKED", "MISSING_EVIDENCE"))
+                self.assertEqual(record["observed"], "TIMEOUT")
+                self.assertEqual(record["witness"], "missing")
+                self.assertFalse(record["fault_observed"])
+                self.assertFalse(record["receipt_released"])
 
 
 if __name__ == "__main__":

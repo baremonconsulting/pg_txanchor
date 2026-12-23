@@ -13,9 +13,12 @@ The Python tests check the repository layout, the CI workflow, the lab scripts a
 
 ### Verify the final publication candidate
 
-Before pushing the candidate, run the common repository verification on its
-clean, committed tree with Python 3.11 or newer, psycopg2 and ShellCheck.
-Use the reviewed base of the change as the comparison revision.
+Before pushing the candidate, run the common repository verification in a
+fresh isolated checkout of its committed tree with Python 3.11 or newer,
+psycopg2 available in the system environment or a virtual environment,
+and ShellCheck. The runner isolates Python imports and refuses ignored
+files and untracked files, including old Python caches. Use the reviewed
+base of the change as the comparison revision.
 
 ```bash
 revision=$(git rev-parse HEAD)

@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -59,6 +60,11 @@ class DirectProfileTests(unittest.TestCase):
         manifest.write_text(profile.source_manifest(self.source, self.revision))
         with self.assertRaises(RuntimeError):
             profile.verify_snapshot(self.source, manifest)
+
+    def test_qualification_requires_its_entry_point_to_match_the_selected_checkout(self):
+        args = SimpleNamespace(source=self.source)
+        with self.assertRaisesRegex(RuntimeError, "selected source checkout"):
+            profile.qualification(args, None, None, {}, {})
 
     def test_failure_audit_is_never_pass(self):
         path = self.root / "audit.json"

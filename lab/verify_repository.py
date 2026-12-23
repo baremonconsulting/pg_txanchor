@@ -1,22 +1,48 @@
 #!/usr/bin/env python3
 """Verify the complete committed publication tree with the repository checks."""
 
+import os
+import sys
+
+if __name__ == "__main__" and not sys.flags.isolated:
+    os.execv(sys.executable, [sys.executable, "-I", "-B", os.path.abspath(__file__), *sys.argv[1:]])
+
 import argparse
 import contextlib
-import os
 import platform
+import stat
 import subprocess
-import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+if __name__ == "__main__":
+    # Isolate imports from the user's PYTHONPATH and user site, including
+    # when invoked as an ordinary Python script.
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from verify_direct_profile import (digest, local_environment, output, pinned_tree,
-                                   source_manifest, verify_snapshot, write_json)
+                                   source_entries, source_manifest, verify_snapshot, write_json)
 
 
 class VerificationBlocked(RuntimeError):
     """The required verification environment or test evidence is incomplete."""
+
+
+def clean_tree(source, revision):
+    # A clean Git status normally permits ignored Python caches and build
+    # outputs. Publication tests need the committed inputs alone.
+    status = subprocess.check_output(["git", "-C", source, "-c", "core.filemode=true",
+                                      "status", "--porcelain", "--untracked-files=all", "--ignored=matching"])
+    if status:
+        raise VerificationBlocked("use a clean isolated checkout without extra files")
+    tree = pinned_tree(source, revision)
+    for path, mode, _ in source_entries(source, revision):
+        actual = (source / path).lstat().st_mode
+        if not stat.S_ISREG(actual) or bool(actual & stat.S_IXUSR) != (mode == b"100755"):
+            raise RuntimeError("working tree file mode differs from the committed source")
+    return tree
 
 
 def comparison_base(source, revision, requested):
@@ -62,7 +88,7 @@ def qualification(args, root, report):
     manifest = root / "source.sha256"
 
     def identify():
-        report["source_tree"] = pinned_tree(source, args.revision)
+        report["source_tree"] = clean_tree(source, args.revision)
         report["runner_sha256"] = digest(Path(__file__))
         report["base_revision"] = comparison_base(source, args.revision, args.base)
         manifest.write_text(source_manifest(source, args.revision), encoding="utf-8")
@@ -108,7 +134,7 @@ def qualification(args, root, report):
     run_check(report, "public-evidence", public_evidence)
 
     def verify_inputs():
-        if pinned_tree(source, args.revision) != report["source_tree"]:
+        if clean_tree(source, args.revision) != report["source_tree"]:
             raise RuntimeError("source tree changed during verification")
         verify_snapshot(source, manifest)
         if digest(manifest) != report["source_manifest_sha256"]:

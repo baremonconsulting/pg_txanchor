@@ -423,7 +423,8 @@ evidence checks.
 
 Use the same entry point as the scheduled direct-profile workflow to run the
 complete qualification against a clean, explicitly identified extension
-revision. It exports both source trees, builds stock PostgreSQL 19.0 without
+revision. Invoke the entry point from that revision's checkout. It exports
+both source trees, builds stock PostgreSQL 19.0 without
 assertions and a separate instrumented replay-barrier build, and installs the
 extension into their isolated prefixes. The stock build retains debug symbols
 for the seeded matrix. Supply the pinned PostgreSQL source checkout at

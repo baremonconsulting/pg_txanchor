@@ -45,10 +45,12 @@ def receipt_rows(node, request):
 def timed_read(fixture, node, token, case, *, handler=None, isolation="read committed", wait_ms=None):
     anchor = parse_exact_token(token)
     before = sample(node, anchor.request)
-    policy_before = fixture.client.authority_file.load().revision
+    policy = fixture.client.authority_file.load()
+    policy_before, declared = policy.revision, policy.authority
     events = []
     with fixture.client.open(node.name) as session:
         pid = session._identity[2]
+        endpoint = session._endpoint.label
 
         def instrument(session, phase, details):
             events.append(dict(phase=phase, stage=details.get("stage"),
@@ -63,7 +65,9 @@ def timed_read(fixture, node, token, case, *, handler=None, isolation="read comm
         trace = session.trace
     final = sample(node, anchor.request, pid=pid)
     row = dict(case=case, token=token, isolation=isolation, wait_ms=wait_ms,
-               started_ns=started, finished_ns=finished, backend=pid,
+               started_ns=started, finished_ns=finished, backend=pid, endpoint=endpoint,
+               authority=dict(system=declared.system, database=declared.database,
+                              history=asdict(declared.history), readers=sorted(declared.endpoints)),
                initial=before, final=final, events=events, trace=trace,
                policy_before=policy_before, policy_after=fixture.client.authority_file.load().revision,
                response=asdict(result))

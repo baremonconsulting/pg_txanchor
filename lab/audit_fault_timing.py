@@ -66,18 +66,15 @@ def covered_read(row, anchor):
     final = row["final"]
     need(initial["observer"] != row["backend"] and final["observer"] != row["backend"],
          "no independent standby observation")
-    check(final["recovery"] and final["replay"] >= anchor.end and
-          final["rows"] == [expected_receipt(anchor)] and row["policy_before"] == row["policy_after"],
-          "positive read lacks covering replay or authority")
-    trace = row["trace"]
-    event = one(phase_events(trace, "snapshot"), "protected snapshot")
-    check(event["receipts"][anchor.request] == snapshot_receipt(anchor), "snapshot receipt disagrees")
-    before = one(phase_events(trace, "pre_snapshot"), "pre-snapshot observation")["observation"]
-    after = one([e for e in trace if e["phase"] == "replay" and e["stage"] == "release"],
-                "release observation")["observation"]
-    check(before["backend"] == after["backend"] == row["backend"] and before["recovery"] and
-          after["recovery"] and before["completed"]["end"] >= anchor.end and
-          after["completed"]["end"] >= anchor.end, "protected read lacked continuous replay coverage")
+    need("authority" in row and "endpoint" in row, "no recorded authority for the protected read")
+    check(final["recovery"] and final["replay"] >= anchor.end and final["rows"] == [expected_receipt(anchor)],
+          "positive read lacks independently observed covering replay")
+    receipt = snapshot_receipt(anchor)
+    check(row["response"]["receipt"] == receipt, "released receipt disagrees")
+    # The full release check: phase order, unchanged authority and route, continuous
+    # standby identity, and replay inside the declared history before and at release.
+    check_release(dict(row, receipt=receipt),
+                  dict(events=row["trace"], endpoint=row["endpoint"], backend=row["backend"]), anchor)
 
 
 class Results:

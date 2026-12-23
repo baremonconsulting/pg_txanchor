@@ -1,15 +1,74 @@
 """Checks that independent fault-audit counters cannot hide mismatches."""
 
+import copy
+import importlib.util
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lab"))
 
-from audit_fault_timing import Results, monotonic
-from audit_lineage import MissingEvidence
+# The audit shares constants with the laboratory driver, which needs psycopg2.
+HAVE_PSYCOPG2 = importlib.util.find_spec("psycopg2") is not None
+if HAVE_PSYCOPG2:
+    from audit_fault_timing import Results, covered_read, monotonic
+    from audit_lineage import MissingEvidence
 
 
+def positive_read():
+    """A protected read released with continuous, authoritative replay coverage."""
+    anchor = SimpleNamespace(request="r1", xid=700, start=0x3000, end=0x3100, timeline=2)
+    history = {"tli": 2, "forks": [[1, 0x2000]]}
+    observation = dict(endpoint="reader", system=7, database=5, history=history,
+                       completed={"tli": 2, "end": 0x4000}, started={"tli": 2, "end": 0x4000},
+                       receiver_tli=2, recovery=True, backend=42, unsupported=False)
+    trace = [dict(phase="pre_snapshot", observation=observation),
+             dict(phase="transaction_open", isolation="read committed"),
+             dict(phase="snapshot", isolation="read committed", snapshot="9:9:",
+                  receipts={"r1": ["r1", "op-r1", 700]}),
+             dict(phase="before_release"),
+             dict(phase="replay", stage="release", observation=copy.deepcopy(observation))]
+    sample = dict(observer=99, recovery=True, replay=0x4000, rows=[["r1", "op-r1", "700"]])
+    row = dict(case="positive", backend=42, endpoint="reader", isolation="read committed",
+               initial=sample, final=copy.deepcopy(sample), trace=trace,
+               policy_before=[3, "a"], policy_after=[3, "a"],
+               authority=dict(system=7, database=5, history=history, readers=["reader"]),
+               response=dict(outcome="SATISFIED", receipt=["r1", "op-r1", 700]))
+    return row, anchor
+
+
+@unittest.skipUnless(HAVE_PSYCOPG2, "psycopg2 is not installed")
+class CoveredReadTests(unittest.TestCase):
+    def test_a_complete_release_is_accepted(self):
+        covered_read(*positive_read())
+
+    def test_reordered_read_phases_fail(self):
+        row, anchor = positive_read()
+        row["trace"][1], row["trace"][2] = row["trace"][2], row["trace"][1]
+        with self.assertRaisesRegex(RuntimeError, "reordered read phases"):
+            covered_read(row, anchor)
+
+    def test_replay_outside_the_authoritative_history_fails(self):
+        row, anchor = positive_read()
+        row["trace"][-1]["observation"]["history"] = {"tli": 2, "forks": [[1, 0x1000]]}
+        with self.assertRaisesRegex(RuntimeError, "authoritative prefix"):
+            covered_read(row, anchor)
+
+    def test_release_from_an_undeclared_reader_fails(self):
+        row, anchor = positive_read()
+        row["authority"]["readers"] = ["other"]
+        with self.assertRaisesRegex(RuntimeError, "authority or route changed"):
+            covered_read(row, anchor)
+
+    def test_a_read_without_recorded_authority_is_missing_evidence(self):
+        row, anchor = positive_read()
+        del row["authority"]
+        with self.assertRaises(MissingEvidence):
+            covered_read(row, anchor)
+
+
+@unittest.skipUnless(HAVE_PSYCOPG2, "psycopg2 is not installed")
 class FaultTimingAuditTests(unittest.TestCase):
     def test_numeric_comparison_counts_distinct_lost_commits(self):
         results = Results()

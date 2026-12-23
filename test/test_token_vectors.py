@@ -5,6 +5,7 @@ import sys
 import unittest
 from dataclasses import asdict
 from pathlib import Path
+from threading import Lock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lab"))
 
@@ -48,6 +49,7 @@ class TokenVectorTests(unittest.TestCase):
         # No connection: all these outcomes must be determined by preflight.
         session = object.__new__(DirectSession)
         session._writer = False
+        session._lease = Lock()
         for vector in self.fixture["tokens"]:
             if vector["parsed"] is not None:
                 continue

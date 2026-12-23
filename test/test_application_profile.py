@@ -3,6 +3,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from threading import Lock
 from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -112,6 +113,7 @@ class ApplicationProfileTests(unittest.TestCase):
         from lineage import COVERED
         session = object.__new__(DirectSession)
         session._writer = False
+        session._lease = Lock()
         session._read_cycle = Mock(return_value=_ReadCycle(COVERED, (self.anchor.request, "receipt", self.anchor.xid + 1)))
         result = session.protected_read(self.anchor.request, self.token)
         self.assertEqual(result.outcome, "HISTORY_UNKNOWN")

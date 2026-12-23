@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import random
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from capture_boundaries import configure
 from capture_oracle import Evidence, FLUSH_SQL, lsn, need_oracle, query, require, settle_catalogs, value
 from direct_fixture import ProtocolFixture
 from direct_stock_cases import held_commit, read_case, wait_for_query
+from fault_observations import expected_receipt, receipt, sample, writer_proof
 from lineage import parse_exact_token
 from lineage_lab import observe
 from record_verification import PRIVILEGE_UNKNOWN, VERIFIED, WAL_UNKNOWN, record_verified
@@ -116,6 +118,7 @@ def workload(fixture, writer, reader, seed, progress):
             if proc.poll() is None:
                 proc.terminate()
                 proc.wait(timeout=10)
+    origin = fixture.authority(writer, [])
     with writer.connection() as conn:
         total = changes(conn)
         ledger = value(conn, "SELECT count(*) FROM txa7_ledger")
@@ -128,7 +131,13 @@ def workload(fixture, writer, reader, seed, progress):
             progress.mark("load-wal", observed=typed(wal.outcome, OUTCOMES))
             need_oracle(wal.outcome not in {WAL_UNKNOWN, PRIVILEGE_UNKNOWN}, "durable WAL evidence is unavailable")
             check_invariant(wal.outcome == VERIFIED and anchor.end <= flush, f"missing durable WAL for {anchor.request}")
-            fixture.evidence.save("runtime-load-wal", dict(request=anchor.request, token=anchor.token, **asdict(wal)))
+            actual_rows = receipt(conn, anchor.request)
+            status = value(conn, "SELECT pg_xact_status(%s::xid8)", str(anchor.xid))
+            proof = dict(token=anchor.token, record=asdict(wal), rows=actual_rows, status=status, flush=flush,
+                         system=origin.system, database=origin.database, history=asdict(origin.history))
+            fixture.evidence.save("runtime-load-wal", dict(request=anchor.request, token=anchor.token, **asdict(wal), proof=proof))
+            check_invariant(actual_rows == [tuple(expected_receipt(anchor))] and status == "committed",
+                            f"writer transaction or receipt differs for {anchor.request}")
             progress.mark("load-wal", verified=True)
     check_invariant(0 < before < after <= total == ledger, "application account and ledger totals disagree")
     need_oracle(vacuum > 0, "autovacuum activity was not observed")
@@ -139,6 +148,8 @@ def workload(fixture, writer, reader, seed, progress):
         progress.mark("load-read", read_index=index)
         runtime_read(progress, "load-read", fixture, reader, "runtime-load", anchor.token,
                      isolation="repeatable read" if index % 2 else "read committed")
+        fixture.evidence.save("runtime-load-observation", dict(request=anchor.request, token=anchor.token,
+                              observation=sample(reader, anchor.request)))
     fixture.evidence.save("runtime-load", dict(sessions=4, application_commits=total,
                           commits_during_capture=after - before, autovacuums=vacuum, exact_reads=len(captures)))
     progress.mark("load-verified", verified=True)
@@ -186,6 +197,18 @@ def fault_trial(fixture, writer, base, reader, trial, progress):
         fixture.await_replay(node, anchor.end, anchor.timeline)
     progress.mark("fault-token", verified=True, deadline_source=None, deadline_ms=None)
 
+    # Keep the independent origin and replay observations even if a later
+    # protocol assertion fails. A successful driver verdict alone is not an
+    # oracle for the real interleaving.
+    request = parse_exact_token(token).request
+    policy_before = fixture.client.authority_file.load().revision
+    observations = {"initial": sample(node, request)}
+    origin = writer_proof(fixture, writer, token)
+    events = []
+
+    def event(name, **details):
+        events.append(dict(name=name, at_ns=time.monotonic_ns(), **details))
+
     fired = []
     wait_started_ns = None
 
@@ -216,6 +239,8 @@ def fault_trial(fixture, writer, base, reader, trial, progress):
 
     def inject(pid):
         progress.mark("fault-inject", deadline_source=None, deadline_ms=None)
+        event("change-begin", backend=pid)
+        observations["before_change"] = sample(node, request, pid=pid)
         if kind == "policy":
             fixture.declare(fixture.authority(writer, []), writer, [])
         elif kind == "backend":
@@ -228,6 +253,8 @@ def fault_trial(fixture, writer, base, reader, trial, progress):
                 fixture.promote(node)
         elif kind == "replay":
             fixture.resume(node)
+        observations["after_change"] = sample(node, request, pid=pid)
+        event("change-end", revision=fixture.client.authority_file.load().revision)
         fired.append(phase)
         progress.mark("fault-inject", verified=True, fault_observed=True)
 
@@ -237,10 +264,14 @@ def fault_trial(fixture, writer, base, reader, trial, progress):
         def handler(session, actual, detail):
             nonlocal wait_started_ns
             pid = session._identity[2]
+            event(actual, backend=pid, status=detail.get("status"), sqlstate=detail.get("sqlstate"))
+            if actual in {"pre_snapshot", "before_release"}:
+                observations[actual] = sample(node, request, pid=pid)
             if actual == "preliminary":
                 fields = dict(preliminary=typed(detail["verdict"], OUTCOMES))
-                if kind == "promotion" and phase == "waiting":
+                if pending:
                     wait_started_ns = time.monotonic_ns()
+                if kind == "promotion" and phase == "waiting":
                     fields["wait_start_elapsed_ms"] = (wait_started_ns - progress.start) // 1_000_000
                 progress.mark(actual, **fields)
             elif actual == "wait_finished":
@@ -268,6 +299,7 @@ def fault_trial(fixture, writer, base, reader, trial, progress):
                         raise
                     progress.mark("wait-witness", verified=True, witness="observed",
                                   deadline_source=None, deadline_ms=None)
+                    event("active-wait", backend=pid)
                     if phase == "waiting":
                         inject(pid)
                     else:
@@ -280,11 +312,13 @@ def fault_trial(fixture, writer, base, reader, trial, progress):
         progress.mark("fault-read", deadline_source=None, deadline_ms=None)
         read_error = worker_error = None
         worker_wait_timed_out = False
+        begun_ns = time.monotonic_ns()
         try:
             trace = runtime_read(progress, "fault-read", fixture, node, case, token, expected,
                                  handler=handler, isolation=trial["isolation"], wait_ms=wait_ms)
         except Exception as error:
             read_error = error
+        finished_ns = time.monotonic_ns()
         for action in actions:
             try:
                 action.result(timeout=30)
@@ -293,6 +327,16 @@ def fault_trial(fixture, writer, base, reader, trial, progress):
                 worker_error = error
             except Exception as error:
                 worker_error = error
+    observation_error = None
+    try:
+        observations["final"] = sample(node, request)
+    except Exception as error:
+        observation_error = error
+    fixture.evidence.save("runtime-observations", dict(
+        case=case, trial=trial, token=token, origin=origin, policy_before=policy_before,
+        policy_after=fixture.client.authority_file.load().revision,
+        observations=observations, events=sorted(events, key=lambda e: e["at_ns"]),
+        begun_ns=begun_ns, finished_ns=finished_ns, wait_started_ns=wait_started_ns))
     if worker_wait_timed_out:
         progress.mark("fault-verify", deadline_source="worker", deadline_ms=30000)
     if read_error is not None:
@@ -316,6 +360,8 @@ def fault_trial(fixture, writer, base, reader, trial, progress):
         raise read_error
     if worker_error is not None:
         raise worker_error
+    if observation_error is not None:
+        raise RuntimeError("BLOCKED: independent final replay observation unavailable") from observation_error
     progress.mark("fault-verify", deadline_source=None, deadline_ms=None)
     wait_status = [event["status"] for event in trace if event["phase"] == "wait_finished"]
     if kind in {"timeout", "replay"} or phase == "wait_finished" or (kind == "promotion" and phase == "waiting"):
@@ -344,6 +390,8 @@ def fault_trial(fixture, writer, base, reader, trial, progress):
         progress.mark("fault-revalidate", deadline_source=None, deadline_ms=None)
         runtime_read(progress, "fault-revalidate", fixture, node, case + "-revalidated", token,
                      isolation=trial["isolation"])
+        fixture.evidence.save("runtime-revalidation", dict(case=case, token=token,
+                              observation=sample(node, request)))
     result = dict(**trial, actual=expected, wait_status=wait_status, revalidated=kind != "promotion")
     if kind == "promotion" and phase == "waiting":
         result.update({key: progress.state[key] for key in (
@@ -382,7 +430,12 @@ def main():
                 "runtime workload requires an assertion-free build without replay hooks")
         with postgres.open("rb") as stream:
             binary = hashlib.file_digest(stream, "sha256").hexdigest()
-        evidence.save("runtime-build", dict(configure=flags, postgres_sha256=binary, source_manifest_sha256=source))
+        config = Path(os.environ["PG_CONFIG"]).resolve(strict=True)
+        pkglibdir = Path(subprocess.check_output([config, "--pkglibdir"], text=True).strip())
+        with (pkglibdir / "pg_txanchor.so").open("rb") as stream:
+            extension = hashlib.file_digest(stream, "sha256").hexdigest()
+        evidence.save("runtime-build", dict(configure=flags, postgres_sha256=binary,
+                      extension_sha256=extension, source_manifest_sha256=source))
         schedule = list(trials(args.seed))
         evidence.save("runtime-schedule", dict(seed=args.seed, trials=schedule))
         writer = fixture.init_writer("runtime-writer")

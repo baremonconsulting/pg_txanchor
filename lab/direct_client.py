@@ -5,6 +5,7 @@ import re
 from contextlib import contextmanager, closing
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 
 import psycopg2
 from psycopg2.extensions import TRANSACTION_STATUS_IDLE
@@ -128,6 +129,9 @@ class DirectSession:
         self._database = declaration.database
         self._writer = writer
         self._report = None
+        # A logical operation owns the physical session through its final
+        # outcome. A second caller cannot consume or release its result.
+        self._lease = Lock()
         connection.autocommit = True
         if not connection.info.ssl_in_use:
             raise Refusal("AUTHORITY_UNKNOWN")
@@ -213,26 +217,32 @@ class DirectSession:
 
     def protected_read(self, request, token, *, isolation="read committed", wait_ms=None):
         """Validate, take a fresh snapshot, and withhold the row until the final check."""
-        if self._writer or isolation not in READ_SNAPSHOT:
-            return ReadResult("UNSUPPORTED")
-        if wait_ms is not None and (type(wait_ms) is not int or not 1 <= wait_ms <= MAX_WAIT_MS):
-            return ReadResult("UNSUPPORTED")
-        if (isinstance(token, str) and len(token) <= TOKEN_LIMIT and token.isascii()
-                and "\0" not in token and token.startswith("TXA1:v1:")):
+        if not self._lease.acquire(blocking=False):
             return ReadResult("UNSUPPORTED")
         try:
-            anchor = parse_exact_token(token)
-        except TokenError:
-            return ReadResult("INVALID_TOKEN")
-        if anchor.request != request:
-            return ReadResult("INVALID_TOKEN")
+            if self._writer or isolation not in READ_SNAPSHOT:
+                return ReadResult("UNSUPPORTED")
+            if wait_ms is not None and (type(wait_ms) is not int or not 1 <= wait_ms <= MAX_WAIT_MS):
+                return ReadResult("UNSUPPORTED")
+            if (isinstance(token, str) and len(token) <= TOKEN_LIMIT and token.isascii()
+                    and "\0" not in token and token.startswith("TXA1:v1:")):
+                return ReadResult("UNSUPPORTED")
+            try:
+                anchor = parse_exact_token(token)
+            except TokenError:
+                return ReadResult("INVALID_TOKEN")
+            if anchor.request != request:
+                return ReadResult("INVALID_TOKEN")
 
-        cycle = self._read_cycle(anchor, lambda: self._snapshot(request, isolation), wait_ms)
-        if cycle.outcome != COVERED:
-            return ReadResult(cycle.outcome)
-        if cycle.held is None or cycle.held[2] != anchor.xid:
-            return ReadResult("HISTORY_UNKNOWN")
-        return ReadResult("SATISFIED", cycle.held)
+            cycle = self._read_cycle(anchor, lambda: self._snapshot(request, isolation),
+                                     wait_ms, confirm_divergence=True)
+            if cycle.outcome != COVERED:
+                return ReadResult(cycle.outcome)
+            if cycle.held is None or cycle.held[2] != anchor.xid:
+                return ReadResult("HISTORY_UNKNOWN")
+            return ReadResult("SATISFIED", cycle.held)
+        finally:
+            self._lease.release()
 
     def _read_cycle(self, anchor, snapshot, wait_ms, *, confirm_divergence=False):
         """Complete the physical proof before returning any held read value.
@@ -304,6 +314,7 @@ class DirectSession:
         except (psycopg2.Error, OSError) as error:
             self._original.close()
             code = getattr(error, "pgcode", None)
+            self._phase("read_error", sqlstate=code)
             if code == "57014":
                 return _ReadCycle("CANCELLED")
             if code is None or code.startswith("08") or code in {"57P01", "57P02", "40001"}:
@@ -338,13 +349,18 @@ class DirectSession:
         pg_txanchor.commit_token with COMMIT's ReadyForQuery, if the server and
         role offer it; the client pairs it with its own arm by sequence number
         and request ID, compared as strings (design 4.8)."""
-        def write_receipt():
-            captured, = _send(self._bound(), "SELECT txanchor.capture_write(%s, %s, %s)",
-                              request, operation, payload)
-            if captured != "CAPTURED":
-                raise Refusal(captured)
+        if not self._lease.acquire(blocking=False):
+            return CaptureResult("UNSUPPORTED")
+        try:
+            def write_receipt():
+                captured, = _send(self._bound(), "SELECT txanchor.capture_write(%s, %s, %s)",
+                                  request, operation, payload)
+                if captured != "CAPTURED":
+                    raise Refusal(captured)
 
-        return self._capture_cycle(request, write_receipt, delivery=delivery)
+            return self._capture_cycle(request, write_receipt, delivery=delivery)
+        finally:
+            self._lease.release()
 
     def _capture_cycle(self, request, write, *, delivery="take"):
         """Keep the original backend through the armed write, COMMIT and take."""
@@ -363,6 +379,7 @@ class DirectSession:
             report = delivery == "report" and self._report_delivery()
             _send(self._bound(), "BEGIN")
             write_started = True
+            self._phase("before_arm", request=request)
             if report:
                 armed, = _send(self._bound(), token_report.ARM_SQL, request)
                 sequence = token_report.armed_sequence(armed)
@@ -372,14 +389,27 @@ class DirectSession:
                 armed, = _send(self._bound(), "SELECT txanchor.arm(%s)", request)
                 if armed != "ARMED":
                     raise Refusal(armed)
+            self._phase("before_write", request=request)
             write()
             xid, = _send(self._bound(), "SELECT pg_catalog.pg_current_xact_id_if_assigned()")
             if xid is None:
                 raise Refusal("WRITE_FAILED")
+            self._phase("before_commit", request=request, xid=int(xid))
             self._same_policy(policy)
+            connection = self._bound()
             commit_sent = True
-            _send(self._bound(), "COMMIT")
+            with connection.cursor() as cursor:
+                cursor.execute("COMMIT")
+                if cursor.statusmessage == "ROLLBACK":
+                    # PostgreSQL may acknowledge COMMIT with a rollback tag
+                    # when the transaction was already aborted.
+                    commit_sent = False
+                    self._phase("commit_rolled_back", request=request)
+                    raise Refusal("WRITE_FAILED")
+                if cursor.statusmessage != "COMMIT":
+                    raise Refusal("COMMIT_UNKNOWN")
             committed = True
+            self._phase("committed", request=request, xid=int(xid))
             self._idle()
             if report:
                 # libpq has read the value with COMMIT's ReadyForQuery.

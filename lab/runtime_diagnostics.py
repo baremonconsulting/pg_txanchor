@@ -27,6 +27,7 @@ STEPS = {
     "fault-verify", "fault-revalidate", "fault-complete", "cleanup",
     "before_history", "replay", "preliminary", "wait_finished", "pre_snapshot",
     "transaction_open", "snapshot", "before_release",
+    "read_error",
 }
 OUTCOMES = READ_OUTCOMES | {
     "EXACT", VERIFIED, WAL_UNKNOWN, PRIVILEGE_UNKNOWN, MISMATCH,

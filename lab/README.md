@@ -450,7 +450,8 @@ free block of 480 loopback ports outside the ephemeral range and adjust
 capture, PGXS and replay checks, candidate installation, stock and
 replay-barrier matrices and their audit, the bounded application-table proof
 and audit, record verification, the 20-seed candidate matrix and audit,
-runtime and both models. It checks the source bytes
+two seeded runtime workloads, the fault timing suite and its independent
+audit, and both models. It checks the source bytes
 and binary identities again before reporting success.
 
 For release evidence, retain `private/` in private evidence storage with a
@@ -481,6 +482,27 @@ accepted promotion request with no proof of completion within WAIT leaves
 the intended fault unproved. An invariant violation is a failure, missing
 required evidence is blocked, and an unexplained error retains its
 unclassified status. A failed server log scan also fails qualification.
+
+The fault timing suite uses seeds `19001` and `19002` alongside the runtime
+seeds `44011` and `44012`. It checks actual replication progress, independent
+transaction outcomes, authority revision changes, exclusive session
+ownership, interruptions at read and capture boundaries, and capture across
+promotion. It covers the receipt and bounded application reference clients.
+Each run uses its own synthetic data on new loopback clusters. Test-only SQL
+at fast phase boundaries gives PostgreSQL cancellation and statement timeout
+an observable operation. The synchronous COMMIT case uses PostgreSQL's native
+replication wait. The ordinary reference client still follows the exact
+capture contract.
+
+The independent audit retains typed verdict comparisons, actual event order,
+committed transaction and row observations, and a numeric-LSN comparison in
+private evidence. A numeric comparison needs an observed commit and target
+position. Read comparisons use the independent sample after each operation,
+before the fixture resumes or retries. The active synchronous COMMIT and
+overlapping-read controls use their recorded boundary sample. Each comparison
+retains its sample time. The aggregate counts distinguish repeated comparisons from distinct
+excluded writes. `fault-timing-audit.json` in `public/` contains the checked
+counts and source and binary identities. Missing witnesses block qualification.
 The raw receipt records, commands, fixture output and error details stay
 in the private run directory. Keep every attempt's report and the reason
 for repeating an exact revision.

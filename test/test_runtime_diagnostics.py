@@ -98,20 +98,36 @@ class RuntimeDiagnosticsTests(unittest.TestCase):
         case = f"runtime-{SEED}-promotion"
         self.progress.begin(case, dict(seed=SEED, fault="promotion", phase="waiting",
                                        isolation="read committed"))
-        self.progress.mark("wait-witness", witness="observed", wait_ms=15000,
+        self.progress.mark("wait-witness", witness="observed", wait_ms=1,
                            promotion_requested=True, wait_start_elapsed_ms=0)
         self.progress.read(case, "requested", "fault-read", "TOPOLOGY_CHANGED")
         self.progress.mark("wait_finished", wait_status="timeout")
         error = diagnostics.RuntimePromotionEvidenceMissing("promotion window was unproved")
+        time.sleep(.003)
         for timely, receipt, wanted in ((False, None, "BLOCKED"), (True, None, "FAIL"),
                                         (False, ["unexpected"], "FAIL")):
             with self.subTest(timely=timely, receipt=receipt):
                 self.progress.mark("promotion-complete", promotion_completion_observed=True,
                                    promotion_completion_before_deadline=timely,
-                                   promotion_completion_elapsed_ms=0)
+                                   promotion_completion_elapsed_ms=0 if timely else 1)
                 self.reads.write_text(json.dumps(dict(case=case, request="requested", expected="TOPOLOGY_CHANGED",
                                                      outcome="TIMEOUT", receipt=receipt, expected_receipt=None)) + "\n")
                 self.assertEqual(self.summary(error)["result"], wanted)
+
+    def test_public_summary_rejects_inconsistent_promotion_observations(self):
+        record = self.progress.failure(RuntimeError("detail"), self.reads)
+        record["promotion_requested"] = True
+        with self.assertRaises(ValueError):
+            diagnostics.public_failure_summary(record, SEED, SOURCE_HASH)
+        case = f"runtime-{SEED}-promotion"
+        self.progress.begin(case, dict(seed=SEED, fault="promotion", phase="waiting",
+                                       isolation="read committed"))
+        self.progress.mark("promotion-complete", wait_ms=15000, witness="observed", promotion_requested=True,
+                           promotion_completion_observed=True, promotion_completion_before_deadline=False,
+                           wait_start_elapsed_ms=0, promotion_completion_elapsed_ms=0)
+        record = self.progress.failure(RuntimeError("detail"), self.reads)
+        with self.assertRaises(ValueError):
+            diagnostics.public_failure_summary(record, SEED, SOURCE_HASH)
 
     def test_older_failure_reports_without_promotion_fields_remain_valid(self):
         record = self.progress.failure(RuntimeError("old failure"), self.reads)
@@ -325,6 +341,45 @@ class RuntimeFailureIntegrationTests(unittest.TestCase):
         self.assertIn("RecoveryRetrieveRetryInterval", value.call_args_list[1].args[1])
         self.assertIn("last_replayed_end_lsn = replay_end_lsn", value.call_args_list[1].args[1])
 
+    def test_promotion_poll_connection_failure_is_distinct_from_unfinished_recovery(self):
+        import direct_fixture
+        import lineage_lab
+        import psycopg2
+
+        fixture = object.__new__(direct_fixture.ProtocolFixture)
+        for connection_error in (None, psycopg2.OperationalError("connection lost")):
+            with self.subTest(connection_error=connection_error):
+                node = MagicMock()
+                node.connection.side_effect = connection_error
+                with (patch.object(lineage_lab.time, "monotonic", side_effect=[0, 0, 21]),
+                      patch.object(lineage_lab.time, "sleep"),
+                      patch.object(direct_fixture, "query", side_effect=[0, [(True, False)]])):
+                    with self.assertRaises(RuntimeError) as error:
+                        fixture.await_promotion(node)
+                self.assertEqual(diagnostics.missing_evidence(error.exception), connection_error is None)
+                if connection_error is not None:
+                    self.assertIs(error.exception.__cause__.__cause__, connection_error)
+
+    def test_native_wait_poll_connection_failure_is_distinct_from_a_missing_witness(self):
+        import direct_stock_cases
+        import lineage_lab
+        import psycopg2
+
+        fixture = object.__new__(lineage_lab.Fixture)
+        for connection_error in (None, psycopg2.OperationalError("connection lost")):
+            with self.subTest(connection_error=connection_error):
+                node = MagicMock()
+                node.connection.side_effect = connection_error
+                with (patch.object(lineage_lab.time, "monotonic", side_effect=[0, 0, 16]),
+                      patch.object(lineage_lab.time, "sleep"),
+                      patch.object(direct_stock_cases, "value", return_value=False)):
+                    with self.assertRaises(RuntimeError) as error:
+                        direct_stock_cases.wait_for_query(fixture, node, 42, "WAIT FOR LSN%",
+                                                          wait_event="WaitForWalReplay")
+                self.assertEqual(diagnostics.missing_evidence(error.exception), connection_error is None)
+                if connection_error is not None:
+                    self.assertIs(error.exception.__cause__.__cause__, connection_error)
+
     def test_promotion_wait_reconciles_late_completion_and_worker_failure(self):
         import verify_candidate_runtime as runtime
 
@@ -349,7 +404,7 @@ class RuntimeFailureIntegrationTests(unittest.TestCase):
                     if mode == "late":
                         self.assertTrue(release.wait(timeout=5))
                     if mode == "missing":
-                        raise RuntimeError("BLOCKED: promotion completion was not observed")
+                        raise RuntimeError("BLOCKED: promotion completion was not observed") from ValueError("role evidence missing")
                     if mode == "worker-error":
                         raise OSError("promotion monitor connection failed")
                     observer(False, None)
@@ -389,6 +444,11 @@ class RuntimeFailureIntegrationTests(unittest.TestCase):
                 if mode == "late":
                     self.assertTrue(report["promotion_completion_observed"])
                     self.assertFalse(report["promotion_completion_before_deadline"])
+                if mode == "missing":
+                    cause = error.exception.__cause__
+                    self.assertIsInstance(cause, ExceptionGroup)
+                    self.assertIn("planned promotion result", str(cause.exceptions[0]))
+                    self.assertIsInstance(cause.exceptions[1].__cause__, ValueError)
                 if mode == "timely":
                     self.assertTrue(report["promotion_completion_before_deadline"])
 

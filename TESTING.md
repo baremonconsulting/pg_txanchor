@@ -163,9 +163,10 @@ promotion request. The fixture sends `pg_promote(false)` and independently
 observes the end of recovery within the bounded polling budget. This avoids
 holding a promotion-command snapshot across replay of VACUUM records.
 The waiting promotion case still requires `not in recovery` and
-`TOPOLOGY_CHANGED` with no receipt. A safe native timeout with incomplete
-evidence of promotion in the waiting interval is `BLOCKED` and prevents
-qualification.
+`TOPOLOGY_CHANGED` with no receipt. A safe native timeout after an accepted
+promotion request with valid observations but insufficient proof of timely
+completion is `BLOCKED`. Failed promotion control or observation connections
+remain qualification failures.
 
 ## CI jobs
 

@@ -203,7 +203,12 @@ class ProtocolFixture(Fixture):
 
         # pg_promote(true) can hold a snapshot that blocks recovery of a
         # pending VACUUM record. Poll with short, independent transactions.
-        self.wait(node, completed, "promotion completion", timeout=20)
+        try:
+            self.wait(node, completed, "promotion completion", timeout=20)
+        except RuntimeError as error:
+            if isinstance(error.__cause__, psycopg2.OperationalError):
+                raise RuntimeError("promotion observation failed") from error
+            raise
 
     def promote(self, node):
         self.request_promotion(node)

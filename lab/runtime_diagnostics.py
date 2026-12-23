@@ -250,13 +250,26 @@ def public_failure_summary(record, seed, source_hash):
             require(record[key] is None or type(record[key]) is bool)
         for key in promotion_times:
             require(record[key] is None or integer(record[key], 0, record["elapsed_ms"]))
-        if record["promotion_trigger_observed"] is True or record["promotion_completion_observed"] is True:
-            require(record["promotion_requested"] is True)
-        if record["promotion_completion_before_deadline"] is True:
-            require(record["promotion_completion_observed"] is True and record["wait_ms"] is not None)
+        if fault != "promotion" or record["fault_phase"] != "waiting":
+            require(all(record[key] is None for key in promotion_fields))
+        else:
+            requested = record["promotion_requested"] is True
+            completed = record["promotion_completion_observed"] is True
+            timely = record["promotion_completion_before_deadline"]
             start = record["wait_start_elapsed_ms"]
             end = record["promotion_completion_elapsed_ms"]
-            require(start is not None and end is not None and start <= end <= start + record["wait_ms"])
+            require(completed == (end is not None) == (timely is not None))
+            if requested:
+                require(start is not None and record["witness"] == "observed")
+            if record["promotion_trigger_observed"] is True or completed:
+                require(requested)
+            if record["fault_observed"]:
+                require(requested and completed)
+            if completed:
+                require(start is not None and record["wait_ms"] is not None and start <= end)
+                deadline = start + record["wait_ms"]
+                # The public elapsed times are rounded down to milliseconds.
+                require(end <= deadline if timely else end >= deadline)
     events = record.get("events")
     require(isinstance(events, list) and len(events) <= EVENT_LIMIT)
     previous = -1

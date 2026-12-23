@@ -303,8 +303,7 @@ def fault_trial(fixture, writer, base, reader, trial, progress):
                 (worker_error is None or missing_evidence(worker_error))):
             cause = read_error
             if worker_error is not None:
-                worker_error.__cause__ = read_error
-                cause = worker_error
+                cause = ExceptionGroup("promotion and read observations", [read_error, worker_error])
             raise RuntimePromotionEvidenceMissing("BLOCKED: promotion completion was not proved during WAIT") from cause
         if worker_error is not None:
             # A safe SQL timeout cannot exercise a fault whose active WAIT

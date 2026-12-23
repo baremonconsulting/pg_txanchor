@@ -45,12 +45,13 @@ def read_case(fixture, node, case, token, wanted="SATISFIED", *, handler=None, i
     return trace
 
 
-def wait_for_query(fixture, node, pid, pattern):
+def wait_for_query(fixture, node, pid, pattern, *, wait_event=None):
     return fixture.wait(node, lambda conn: value(conn, """
         SELECT EXISTS (
             SELECT FROM pg_stat_activity WHERE pid=%s AND state='active' AND query LIKE %s
+                AND (%s::text IS NULL OR wait_event=%s)
         )
-    """, pid, pattern), f"backend executing {pattern}", timeout=15)
+    """, pid, pattern, wait_event, wait_event), f"backend executing {pattern}", timeout=15)
 
 
 def caught(action, states):

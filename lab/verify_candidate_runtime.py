@@ -6,6 +6,7 @@ import json
 import random
 import subprocess
 import sys
+import time
 import traceback
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -20,7 +21,8 @@ from lineage import parse_exact_token
 from lineage_lab import observe
 from record_verification import PRIVILEGE_UNKNOWN, VERIFIED, WAL_UNKNOWN, record_verified
 from runtime_diagnostics import (OUTCOMES, PHASES, WAIT_STATUSES, RuntimeProgress,
-                                 RuntimeInfrastructureError, check_invariant, missed_wait_fault,
+                                 RuntimeInfrastructureError, RuntimePromotionEvidenceMissing,
+                                 check_invariant, missed_promotion_window, missed_wait_fault,
                                  missing_evidence, typed)
 from verify_direct_profile import write_json
 from verify_lineage import check_loopback_ports
@@ -171,11 +173,7 @@ def fault_trial(fixture, writer, base, reader, trial, progress):
     progress.mark("fault-token", wait_ms=wait_ms,
                   witness="pending" if pending and phase != "preliminary" else "not_required")
     if kind == "promotion" and phase == "waiting":
-        fixture.reconfigure_standby(node)
-        progress.mark("fault-token", deadline_source="fixture", deadline_ms=45000)
-        fixture.wait(node, lambda conn: value(conn, "SELECT count(*) FROM pg_stat_wal_receiver") == 0,
-                     "streaming stopped before capture")
-        progress.mark("fault-token", deadline_source=None, deadline_ms=None)
+        fixture.detach_replayed_standby(writer, node, case)
         token = fixture.capture(case)
         with node.connection() as conn:
             check_invariant(observe(node, conn).completed.end < parse_exact_token(token).end, "WAIT target already replayed")
@@ -189,6 +187,32 @@ def fault_trial(fixture, writer, base, reader, trial, progress):
     progress.mark("fault-token", verified=True, deadline_source=None, deadline_ms=None)
 
     fired = []
+    wait_started_ns = None
+
+    def promote_while_waiting():
+        progress.mark("promotion-request", promotion_requested=False)
+        fixture.request_promotion(node)
+        progress.mark("promotion-request", verified=True, promotion_requested=True,
+                      deadline_source="promotion", deadline_ms=20000)
+        trigger_seen = False
+
+        def observe_promotion(recovery, triggered):
+            nonlocal trigger_seen
+            if triggered and not trigger_seen:
+                trigger_seen = True
+                progress.mark("promotion-trigger", verified=True, promotion_trigger_observed=True)
+            if not recovery:
+                completed = time.monotonic_ns()
+                # The preliminary handler runs before the backend enters
+                # WAIT. Its deadline is a conservative lower bound on the
+                # native WAIT deadline; a late poll cannot prove overlap.
+                before_deadline = completed < wait_started_ns + wait_ms * 1_000_000
+                progress.mark("promotion-complete", verified=True, promotion_completion_observed=True,
+                              promotion_completion_before_deadline=before_deadline,
+                              promotion_completion_elapsed_ms=(completed - progress.start) // 1_000_000,
+                              deadline_source=None, deadline_ms=None)
+
+        fixture.await_promotion(node, observer=observe_promotion)
 
     def inject(pid):
         progress.mark("fault-inject", deadline_source=None, deadline_ms=None)
@@ -198,7 +222,10 @@ def fault_trial(fixture, writer, base, reader, trial, progress):
             with node.connection() as conn:
                 check_invariant(value(conn, "SELECT pg_terminate_backend(%s,5000)", pid), "termination was not delivered")
         elif kind == "promotion":
-            fixture.promote(node)
+            if phase == "waiting":
+                promote_while_waiting()
+            else:
+                fixture.promote(node)
         elif kind == "replay":
             fixture.resume(node)
         fired.append(phase)
@@ -208,9 +235,14 @@ def fault_trial(fixture, writer, base, reader, trial, progress):
         actions = []
 
         def handler(session, actual, detail):
+            nonlocal wait_started_ns
             pid = session._identity[2]
             if actual == "preliminary":
-                progress.mark(actual, preliminary=typed(detail["verdict"], OUTCOMES))
+                fields = dict(preliminary=typed(detail["verdict"], OUTCOMES))
+                if kind == "promotion" and phase == "waiting":
+                    wait_started_ns = time.monotonic_ns()
+                    fields["wait_start_elapsed_ms"] = (wait_started_ns - progress.start) // 1_000_000
+                progress.mark(actual, **fields)
             elif actual == "wait_finished":
                 progress.mark(actual, wait_status=typed(detail["status"], WAIT_STATUSES))
                 if kind == "timeout":
@@ -226,7 +258,10 @@ def fault_trial(fixture, writer, base, reader, trial, progress):
                         return
                     progress.mark("wait-witness", deadline_source="active-wait", deadline_ms=15000)
                     try:
-                        wait_for_query(fixture, node, pid, "WAIT FOR LSN%")
+                        if kind == "promotion" and phase == "waiting":
+                            wait_for_query(fixture, node, pid, "WAIT FOR LSN%", wait_event="WaitForWalReplay")
+                        else:
+                            wait_for_query(fixture, node, pid, "WAIT FOR LSN%")
                     except Exception:
                         progress.mark("wait-witness", witness="missing",
                                       deadline_source="active-wait", deadline_ms=15000)
@@ -261,8 +296,17 @@ def fault_trial(fixture, writer, base, reader, trial, progress):
     if worker_wait_timed_out:
         progress.mark("fault-verify", deadline_source="worker", deadline_ms=30000)
     if read_error is not None:
+        progress.read_observation(fixture.evidence.path / "reads.jsonl")
+        # A promotion observed only after the earliest possible WAIT
+        # deadline does not prove that the intended fault interrupted WAIT.
+        if (type(read_error) is RuntimeError and missed_promotion_window(progress.state) and
+                (worker_error is None or missing_evidence(worker_error))):
+            cause = read_error
+            if worker_error is not None:
+                worker_error.__cause__ = read_error
+                cause = worker_error
+            raise RuntimePromotionEvidenceMissing("BLOCKED: promotion completion was not proved during WAIT") from cause
         if worker_error is not None:
-            progress.read_observation(fixture.evidence.path / "reads.jsonl")
             # A safe SQL timeout cannot exercise a fault whose active WAIT
             # witness was missed. Preserve both exceptions, while retaining
             # any actual contradiction of the receipt or safety contract.
@@ -301,8 +345,13 @@ def fault_trial(fixture, writer, base, reader, trial, progress):
         progress.mark("fault-revalidate", deadline_source=None, deadline_ms=None)
         runtime_read(progress, "fault-revalidate", fixture, node, case + "-revalidated", token,
                      isolation=trial["isolation"])
-    fixture.evidence.save("runtime-fault", dict(**trial, actual=expected, wait_status=wait_status,
-                                               revalidated=kind != "promotion"))
+    result = dict(**trial, actual=expected, wait_status=wait_status, revalidated=kind != "promotion")
+    if kind == "promotion" and phase == "waiting":
+        result.update({key: progress.state[key] for key in (
+            "promotion_requested", "promotion_trigger_observed", "promotion_completion_observed",
+            "promotion_completion_before_deadline", "wait_start_elapsed_ms", "promotion_completion_elapsed_ms",
+        )})
+    fixture.evidence.save("runtime-fault", result)
     progress.mark("fault-complete", verified=True)
     progress.completed_faults += 1
 

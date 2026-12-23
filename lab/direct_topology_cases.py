@@ -26,9 +26,7 @@ def promotions(fixture):
         case = f"T22-{group}"
         if barrier in {"waiting", "wait_finished"}:
             if barrier == "waiting":
-                fixture.reconfigure_standby(node)
-                fixture.wait(node, lambda conn: value(conn, "SELECT count(*) FROM pg_stat_wal_receiver") == 0,
-                             "streaming stopped before generating the target commit")
+                fixture.detach_replayed_standby(writer, node, request)
                 token = fixture.capture(request)
                 anchor = parse_exact_token(token)
                 with node.connection() as conn:
@@ -63,7 +61,7 @@ def wait_promotion(fixture, node, token, barrier, case):
                 pid = session._identity[2]
 
                 def on_wait():
-                    wait_for_query(fixture, node, pid, "WAIT FOR LSN%")
+                    wait_for_query(fixture, node, pid, "WAIT FOR LSN%", wait_event="WaitForWalReplay")
                     if barrier == "waiting":
                         fixture.promote(node)
                     else:

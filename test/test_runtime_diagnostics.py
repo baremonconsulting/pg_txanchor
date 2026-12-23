@@ -4,10 +4,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from test_lab_ports import ephemeral_range, free_block
 
@@ -92,6 +93,32 @@ class RuntimeDiagnosticsTests(unittest.TestCase):
         record["events"][0]["step"] = "private fixture detail"
         with self.assertRaises(ValueError):
             diagnostics.public_failure_summary(record, SEED, SOURCE_HASH)
+
+    def test_promotion_window_evidence_does_not_hide_an_unsafe_result(self):
+        case = f"runtime-{SEED}-promotion"
+        self.progress.begin(case, dict(seed=SEED, fault="promotion", phase="waiting",
+                                       isolation="read committed"))
+        self.progress.mark("wait-witness", witness="observed", wait_ms=15000,
+                           promotion_requested=True, wait_start_elapsed_ms=0)
+        self.progress.read(case, "requested", "fault-read", "TOPOLOGY_CHANGED")
+        self.progress.mark("wait_finished", wait_status="timeout")
+        error = diagnostics.RuntimePromotionEvidenceMissing("promotion window was unproved")
+        for timely, receipt, wanted in ((False, None, "BLOCKED"), (True, None, "FAIL"),
+                                        (False, ["unexpected"], "FAIL")):
+            with self.subTest(timely=timely, receipt=receipt):
+                self.progress.mark("promotion-complete", promotion_completion_observed=True,
+                                   promotion_completion_before_deadline=timely,
+                                   promotion_completion_elapsed_ms=0)
+                self.reads.write_text(json.dumps(dict(case=case, request="requested", expected="TOPOLOGY_CHANGED",
+                                                     outcome="TIMEOUT", receipt=receipt, expected_receipt=None)) + "\n")
+                self.assertEqual(self.summary(error)["result"], wanted)
+
+    def test_older_failure_reports_without_promotion_fields_remain_valid(self):
+        record = self.progress.failure(RuntimeError("old failure"), self.reads)
+        for key in tuple(record):
+            if key.startswith("promotion_") or key == "wait_start_elapsed_ms":
+                del record[key]
+        self.assertEqual(diagnostics.public_failure_summary(record, SEED, SOURCE_HASH)["result"], "FAIL")
 
 
 @unittest.skipUnless(importlib.util.find_spec("psycopg2"), "psycopg2 is not installed")
@@ -235,6 +262,135 @@ class RuntimeFailureIntegrationTests(unittest.TestCase):
                 self.assertFalse(record["fault_observed"])
                 self.assertFalse(record["receipt_released"])
                 self.assertEqual((record["deadline_source"], record["deadline_ms"]), ("active-wait", 15000))
+
+    def test_promotion_request_closes_before_independent_completion_poll(self):
+        import direct_fixture
+
+        fixture = object.__new__(direct_fixture.ProtocolFixture)
+        node = Mock()
+        context = MagicMock()
+        node.connection.return_value = context
+        first, second = Mock(), Mock()
+        observations = {first: (True, True), second: (False, None)}
+
+        def wait(target, predicate, description, timeout):
+            self.assertIs(target, node)
+            self.assertEqual(timeout, 20)
+            context.__exit__.assert_called_once()
+            self.assertFalse(predicate(first))
+            self.assertTrue(predicate(second))
+
+        def query(conn, sql):
+            if sql.startswith("SET "):
+                return 0
+            return [observations[conn]]
+
+        with (patch.object(fixture, "wait", side_effect=wait),
+              patch.object(direct_fixture, "value", return_value=True) as request,
+              patch.object(direct_fixture, "query", side_effect=query)):
+            fixture.promote(node)
+        request.assert_called_once_with(context.__enter__.return_value, "SELECT pg_catalog.pg_promote(false, 20)")
+        with (patch.object(direct_fixture, "value", return_value=False),
+              patch.object(fixture, "await_promotion") as poll):
+            with self.assertRaises(RuntimeError):
+                fixture.promote(node)
+        poll.assert_not_called()
+
+    def test_detachment_proves_streaming_and_completed_replay_before_disconnect(self):
+        import direct_fixture
+
+        fixture = object.__new__(direct_fixture.ProtocolFixture)
+        writer, node = SimpleNamespace(port=15491), SimpleNamespace(name="reader")
+        calls = []
+        fixture.evidence = Mock()
+
+        def wait(target, predicate, description):
+            self.assertIs(target, node)
+            self.assertTrue(predicate(Mock()))
+            calls.append(description)
+
+        fixture.wait = wait
+        fixture.capture = Mock(side_effect=lambda request: calls.append(request) or "token")
+        fixture.await_replay = Mock(side_effect=lambda *args: calls.append("completed replay"))
+        fixture.reconfigure_standby = Mock(side_effect=lambda *args: calls.append("detach"))
+        anchor = SimpleNamespace(end=123, timeline=1)
+        with (patch.object(direct_fixture, "parse_exact_token", return_value=anchor),
+              patch.object(direct_fixture, "value", return_value=True) as value):
+            fixture.detach_replayed_standby(writer, node, "promotion")
+        self.assertEqual(calls, ["streaming from the intended writer", "promotion-before-detach",
+                                 "completed replay", "detach",
+                                 "disconnected standby waiting for WAL after completed replay"])
+        fixture.await_replay.assert_called_once_with(node, 123, 1)
+        self.assertIn("status = 'streaming'", value.call_args_list[0].args[1])
+        self.assertIn("RecoveryRetrieveRetryInterval", value.call_args_list[1].args[1])
+        self.assertIn("last_replayed_end_lsn = replay_end_lsn", value.call_args_list[1].args[1])
+
+    def test_promotion_wait_reconciles_late_completion_and_worker_failure(self):
+        import verify_candidate_runtime as runtime
+
+        for mode, timeout, wanted in (("late", 1, "BLOCKED"), ("missing", 1, "BLOCKED"),
+                                      ("worker-error", 1, "FAIL"), ("timely", 15000, "FAIL")):
+            with self.subTest(mode=mode):
+                evidence = self.root / mode
+                evidence.mkdir()
+                fixture = Mock()
+                fixture.evidence.path = evidence
+                fixture.standby.return_value = MagicMock()
+                fixture.capture.return_value = "fixture token"
+                trial = dict(seed=SEED, fault="promotion", phase="waiting",
+                             isolation="read committed", timeout_ms=timeout)
+                progress = diagnostics.RuntimeProgress(SEED)
+                progress.source_hash = self.source_hash
+                observing, release, completed = threading.Event(), threading.Event(), threading.Event()
+                session = SimpleNamespace(_identity=(None, None, 42))
+
+                def await_promotion(node, observer):
+                    observing.set()
+                    if mode == "late":
+                        self.assertTrue(release.wait(timeout=5))
+                    if mode == "missing":
+                        raise RuntimeError("BLOCKED: promotion completion was not observed")
+                    if mode == "worker-error":
+                        raise OSError("promotion monitor connection failed")
+                    observer(False, None)
+                    completed.set()
+
+                fixture.await_promotion.side_effect = await_promotion
+
+                def returned(fixture, node, case, token, want, *, handler, **options):
+                    handler(session, "preliminary", {"verdict": "BEHIND"})
+                    self.assertTrue(observing.wait(timeout=5))
+                    if mode == "timely":
+                        self.assertTrue(completed.wait(timeout=5))
+                    handler(session, "wait_finished", {"status": "timeout"})
+                    if mode == "late":
+                        time.sleep(.005)
+                        release.set()
+                    (evidence / "reads.jsonl").write_text(json.dumps(
+                        dict(case=case, request="requested", expected=want, outcome="TIMEOUT",
+                             receipt=None, expected_receipt=None)) + "\n")
+                    raise RuntimeError("planned promotion result was not observed")
+
+                anchor = SimpleNamespace(request="requested", end=100)
+                with (patch.object(runtime, "parse_exact_token", return_value=anchor),
+                      patch.object(runtime, "observe", return_value=SimpleNamespace(completed=SimpleNamespace(end=0))),
+                      patch.object(runtime, "read_case", side_effect=returned),
+                      patch.object(runtime, "wait_for_query") as witness):
+                    with self.assertRaises(RuntimeError) as error:
+                        runtime.fault_trial(fixture, object(), object(), object(), trial, progress)
+                self.assertEqual(witness.call_args.kwargs["wait_event"], "WaitForWalReplay")
+                fixture.detach_replayed_standby.assert_called_once()
+                record = progress.failure(error.exception, evidence / "reads.jsonl")
+                record["cleanup"] = "complete"
+                report = diagnostics.public_failure_summary(record, SEED, self.source_hash)
+                self.assertEqual(report["result"], wanted)
+                self.assertFalse(report["receipt_released"])
+                self.assertTrue(report["promotion_requested"])
+                if mode == "late":
+                    self.assertTrue(report["promotion_completion_observed"])
+                    self.assertFalse(report["promotion_completion_before_deadline"])
+                if mode == "timely":
+                    self.assertTrue(report["promotion_completion_before_deadline"])
 
 
 if __name__ == "__main__":

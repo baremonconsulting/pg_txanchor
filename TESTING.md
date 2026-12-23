@@ -155,6 +155,18 @@ The lab guide gives the commands, including the scope and limitations of the
 the earlier recorded runs are in the evidence [TXA-4](evidence/TXA-4/result.md)
 and [TXA-7](evidence/TXA-7/result.md).
 
+Promotion during a native replay wait uses a standby that has first replayed
+a new commit from the intended writer. After disconnecting it, the fixture
+checks that the startup process is waiting for unavailable WAL and that no
+WAL receiver remains. The reader must reach `WaitForWalReplay` before the
+promotion request. The fixture sends `pg_promote(false)` and independently
+observes the end of recovery within the bounded polling budget. This avoids
+holding a promotion-command snapshot across replay of VACUUM records.
+The waiting promotion case still requires `not in recovery` and
+`TOPOLOGY_CHANGED` with no receipt. A safe native timeout with incomplete
+evidence of promotion in the waiting interval is `BLOCKED` and prevents
+qualification.
+
 ## CI jobs
 
 The workflow in `.github/workflows/ci.yml` runs on pushes to `main`, on pull requests, every Monday and on manual start. It has two jobs.
@@ -182,8 +194,9 @@ private evidence storage. Replaying a historical archive requires its recorded
 auditor revision.
 
 The [Protect main ruleset](https://github.com/baremonconsulting/pg_txanchor/rules/28092662)
-requires the pinned `build-test-pg19 (REL_19_0)` check from GitHub Actions
-against the current base branch. The maintenance-branch and scheduled
+requires the pinned `build-test-pg19 (REL_19_0)` and
+`direct-profile-decision (REL_19_0)` checks from GitHub Actions against the
+current base branch. The maintenance-branch and scheduled
 qualification results have their own evidence boundaries. A successful
 check alone cannot authorize a release.
 

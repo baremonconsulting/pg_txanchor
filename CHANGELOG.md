@@ -10,6 +10,7 @@ The SQL version numbers below record development steps on `main`. The first expe
 - The direct-profile qualification now runs the application stock and replay-barrier suites, their audit and the application model. [Evidence](evidence/TXA-23/result.md)
 - Added final-tree repository verification, scope-based direct-profile CI decisions and checked runtime failure diagnostics.
 - The application DML laboratory uses a bounded primary WAL flush wait and retains decoded WAL evidence on capture-verification failures.
+- Promotion fixtures request promotion without a long-lived SQL snapshot, then independently verify recovery completion. Waiting cases establish completed replay before disconnecting the standby and retain evidence of the promotion and native WAIT timing.
 
 ## v0.6.0-preview.1 — experimental preview
 

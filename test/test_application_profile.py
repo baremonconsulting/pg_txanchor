@@ -10,6 +10,21 @@ sys.path.insert(0, str(ROOT / "lab"))
 
 
 class ApplicationAuditTests(unittest.TestCase):
+    def test_partial_target_wal_observation_must_agree_with_genuine_record(self):
+        from audit_application_profile import audit_target_record
+        from lineage import parse_exact_token
+        vectors = json.loads((ROOT / "test/data/token_vectors_v2.json").read_text())
+        anchor = parse_exact_token(next(v["token"] for v in vectors["tokens"] if v["parsed"] is not None))
+        header = dict(start=anchor.start, end=anchor.end, xid=anchor.xid & 0xFFFFFFFF,
+                      manager="Transaction", kind="COMMIT")
+        self.assertEqual(audit_target_record(dict(outcome="WAL_UNKNOWN", observed=None), anchor, "missing"),
+                         "target_wal_unknown")
+        self.assertEqual(audit_target_record(dict(outcome="WAL_UNKNOWN", observed=header), anchor, "partial"),
+                         "target_wal_unknown")
+        with self.assertRaises(RuntimeError):
+            audit_target_record(dict(outcome="WAL_UNKNOWN", observed=dict(header, end=anchor.end + 1)),
+                                anchor, "different header")
+
     def test_requires_complete_nonoverlapping_relevant_write_history(self):
         from audit_application_profile import check_known_writes
         from audit_lineage import MissingEvidence

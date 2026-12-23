@@ -50,11 +50,12 @@ def read_case(fixture, writer, reader, case, dependency, key, expected="SATISFIE
     timeline_events = []
 
     def instrument(session, phase, details):
+        entered = time.monotonic_ns()
         if handler is not None:
             handler(session, phase, details)
         if phase in ("pre_snapshot", "application_snapshot", "before_release"):
             observations[phase] = sample(reader)
-            timeline_events.append(dict(phase=phase, monotonic_ns=time.monotonic_ns()))
+            timeline_events.append(dict(phase=phase, entered_ns=entered, observed_ns=time.monotonic_ns()))
         if phase == "pre_snapshot":
             with reader.connection() as conn:
                 for item in known:
@@ -172,18 +173,24 @@ def concurrent_read(fixture, writer, reader, dependency):
             start = time.monotonic_ns()
             active = []
 
-            def at_write(_session, phase, _details):
+            def at_write(session, phase, _details):
                 if phase == "application_write":
-                    active.append(time.monotonic_ns())
+                    status = session._bound().info.transaction_status
+                    require(status == TRANSACTION_STATUS_INTRANS, "writer transaction is not active")
+                    active.append(dict(active_ns=time.monotonic_ns(), backend=session._identity[2],
+                                       status_before=status))
                     ready[index].set()
                     require(snapshot_seen.wait(timeout=20), "no snapshot during active write")
+                    status = session._bound().info.transaction_status
+                    require(status == TRANSACTION_STATUS_INTRANS, "writer did not stay in its transaction")
+                    active[0].update(gate_released_ns=time.monotonic_ns(), status_after=status)
 
             request = f"load-insert-{index}"
             fixture.capture_app(writer, request, "insert", 300 + index, 41 + index,
                                 handler=at_write)
             end = time.monotonic_ns()
             require(len(active) == 1, "missing active writer witness")
-            events.append(dict(request=request, start_ns=start, active_ns=active[0], end_ns=end))
+            events.append(dict(request=request, start_ns=start, end_ns=end, **active[0]))
 
         work = [pool.submit(writer_work, i) for i in range(len(ready))]
 
@@ -205,11 +212,12 @@ def concurrent_read(fixture, writer, reader, dependency):
         for future in work:
             future.result(timeout=30)
     require(len(events) == len(ready) and len(snapshot_time) == 1 and
-            all(row["started_ns"] < event["active_ns"] < snapshot_time[0] < event["end_ns"]
+            all(row["started_ns"] < event["active_ns"] < snapshot_time[0] <= event["gate_released_ns"] < event["end_ns"]
                 for event in events), "concurrent write transactions did not overlap the protected SELECT")
     fixture.evidence.save("app-load", dict(case="concurrent-read", writes=events,
                                            snapshot_ns=snapshot_time[0],
-                                           read_started_ns=row["started_ns"], read_finished_ns=row["finished_ns"]))
+                                           read_started_ns=row["started_ns"], read_finished_ns=row["finished_ns"],
+                                           reader_backend=row["backend"]))
 
 
 def promote_app(fixture, *, lossy):

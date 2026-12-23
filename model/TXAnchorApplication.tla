@@ -99,6 +99,7 @@ EmptyAttempt(s, w) ==
     [phase |-> "idle", token |-> TokenFor(s), isolation |-> None,
      lease |-> Observe(w), before |-> Observe(w), after |-> Observe(w),
      validated |-> <<>>, snapshot |-> <<>>, held |-> Absent, outcome |-> None,
+     released |-> FALSE, returned |-> Absent,
      afterWait |-> FALSE, early |-> FALSE, preflight |-> FALSE]
 
 Init ==
@@ -214,11 +215,12 @@ Snapshot ==
 
 Release ==
     /\ attempt.phase = "snapshot"
-    /\ LET after == Observe(world) IN
+    /\ LET after == Observe(world)
+           allowed == ReleaseDecision(attempt.token, attempt.lease, attempt.before, after, attempt.preflight)
+       IN
           attempt' = [attempt EXCEPT !.phase = "done", !.after = after,
-                        !.outcome = IF ReleaseDecision(attempt.token, attempt.lease, attempt.before,
-                                                       after, attempt.preflight)
-                                    THEN "SATISFIED" ELSE "TOPOLOGY_CHANGED"]
+                        !.outcome = IF allowed THEN "SATISFIED" ELSE "TOPOLOGY_CHANGED",
+                        !.released = allowed, !.returned = IF allowed THEN attempt.held ELSE Absent]
     /\ UNCHANGED <<scenario, world>>
 
 Next == Open \/ EarlySnapshot \/ Preflight \/ WaitReturned \/ Replay \/ Race \/ Snapshot \/ Release
@@ -240,11 +242,16 @@ SnapshotSafety == attempt.outcome = "SATISFIED" =>
     /\ IsPrefix(attempt.validated, attempt.snapshot)
     /\ IsPrefix(attempt.snapshot, world.authority)
     /\ attempt.held = AppValue(attempt.snapshot)
+    /\ attempt.returned = AppValue(attempt.snapshot)
     /\ world.backend = attempt.lease.backend /\ world.epoch = attempt.lease.epoch
     /\ world.recovery /\ world.direct /\ world.historyKnown
 
 ReleaseEligibility == attempt.outcome = "SATISFIED" =>
     IsPrefix(Prefix(world.local, world.started), world.authority)
+
+PublicationSafety ==
+    /\ (attempt.released <=> (attempt.outcome = "SATISFIED"))
+    /\ attempt.returned = (IF attempt.released THEN attempt.held ELSE Absent)
 
 DivergenceSafety == attempt.outcome = "DIVERGED" =>
     /\ attempt.token.trusted /\ AnchorRecord(scenario) \in Elements(world.parent)
@@ -254,11 +261,11 @@ DivergenceSafety == attempt.outcome = "DIVERGED" =>
     /\ world.backend = attempt.lease.backend /\ world.direct /\ world.historyKnown
 
 \* Negated predicates identify reachability witnesses for the checked proof.
-NoInsert == ~(scenario = "insert" /\ attempt.outcome = "SATISFIED" /\ attempt.held = <<1>>)
-NoUpdate == ~(scenario = "update" /\ attempt.outcome = "SATISFIED" /\ attempt.held = <<2>>)
-NoDelete == ~(scenario = "delete" /\ attempt.outcome = "SATISFIED" /\ attempt.held = Absent)
-NoLaterUpdate == ~(scenario = "laterUpdate" /\ attempt.outcome = "SATISFIED" /\ attempt.held = <<2>>)
-NoLaterDelete == ~(scenario = "laterDelete" /\ attempt.outcome = "SATISFIED" /\ attempt.held = Absent)
+NoInsert == ~(scenario = "insert" /\ attempt.released /\ attempt.returned = <<1>>)
+NoUpdate == ~(scenario = "update" /\ attempt.released /\ attempt.returned = <<2>>)
+NoDelete == ~(scenario = "delete" /\ attempt.released /\ attempt.returned = Absent)
+NoLaterUpdate == ~(scenario = "laterUpdate" /\ attempt.released /\ attempt.returned = <<2>>)
+NoLaterDelete == ~(scenario = "laterDelete" /\ attempt.released /\ attempt.returned = Absent)
 NoWait == ~(scenario = "wait" /\ attempt.afterWait /\ attempt.outcome = "SATISFIED")
 NoInherited == ~(scenario = "lossless" /\ attempt.outcome = "SATISFIED")
 NoDiverged == ~(scenario = "lossy" /\ attempt.outcome = "DIVERGED")

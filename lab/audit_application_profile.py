@@ -4,18 +4,41 @@
 import argparse
 import hashlib
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from audit_direct_protocol import branch_interval, check_replay_prefix
 from audit_lineage import MissingEvidence, audit_command, check, keyed, rows
 from lineage import ancestry_digest, parse_exact_token
 
-STOCK = {f"{case}-{isolation}": "SATISFIED" for isolation in ("rc", "rr") for case in (
-    "q01-insert", "q01-update", "q01-delete", "q02-later-update", "q02-later-delete",
-)} | {"q03-held-transaction": "UNSUPPORTED", "wait-read": "SATISFIED", "concurrent-read": "SATISFIED"}
-LOSSLESS = {f"q05-inherited-{label}": "SATISFIED" for label in ("rc", "rr")}
-LOSSY = LOSSLESS | {f"q05-diverged-{label}": "DIVERGED" for label in ("rc", "rr")}
-BARRIER = {"q04-in-flight": "TOPOLOGY_CHANGED"}
+@dataclass(frozen=True)
+class ExpectedRead:
+    outcome: str
+    request: str
+    operation: str
+    isolation: str
+    key: int
+    latest: str | None = None
+
+
+ISOLATIONS = (("rc", "read committed", 100), ("rr", "repeatable read", 110))
+STOCK = {
+    "q03-held-transaction": ExpectedRead("UNSUPPORTED", "held-read-dependency", "insert", "repeatable read", 200),
+    "wait-read": ExpectedRead("SATISFIED", "wait-dependency", "insert", "repeatable read", 201, "wait-dependency"),
+    "concurrent-read": ExpectedRead("SATISFIED", "held-read-dependency", "insert", "repeatable read", 200, "held-read-dependency"),
+}
+for label, isolation, key in ISOLATIONS:
+    for operation in ("insert", "update", "delete"):
+        request = f"{label}-{operation}"
+        STOCK[f"q01-{operation}-{label}"] = ExpectedRead("SATISFIED", request, operation, isolation, key, request)
+    for operation in ("update", "delete"):
+        STOCK[f"q02-later-{operation}-{label}"] = ExpectedRead("SATISFIED", f"{label}-insert", "insert",
+                                                             isolation, key, f"{label}-{operation}")
+LOSSLESS = {f"q05-inherited-{label}": ExpectedRead("SATISFIED", "common", "insert", isolation, 400, "common")
+            for label, isolation, _ in ISOLATIONS}
+LOSSY = LOSSLESS | {f"q05-diverged-{label}": ExpectedRead("DIVERGED", "lost", "update", isolation, 400)
+                    for label, isolation, _ in ISOLATIONS}
+BARRIER = {"q04-in-flight": ExpectedRead("TOPOLOGY_CHANGED", "barrier-common", "insert", "repeatable read", 501)}
 SNAPSHOT = re.compile(r"([0-9]+):([0-9]+):([0-9,]*)\Z")
 TUPLE_ID = re.compile(r"\([0-9]+,[0-9]+\)\Z")
 
@@ -25,13 +48,33 @@ def need(condition, message):
         raise MissingEvidence(message)
 
 
+def assert_record_header(record, a, label):
+    check((record["start"], record["end"], record["xid"], record["manager"], record["kind"]) ==
+          (a.start, a.end, a.xid & 0xFFFFFFFF, "Transaction", "COMMIT"),
+          f"{label}: decoded COMMIT header differs from token")
+    if "commit_time_us" in record:
+        check(record["commit_time_us"] == a.commit_time_us, f"{label}: decoded COMMIT time differs from token")
+
+
 def assert_record(check_record, a, label):
     need(check_record["outcome"] == "VERIFIED" and check_record["observed"] is not None,
          f"{label}: genuine COMMIT observation unavailable")
     record = check_record["observed"]
-    check((record["start"], record["end"], record["xid"], record["manager"], record["kind"],
-           record["commit_time_us"]) == (a.start, a.end, a.xid & 0xFFFFFFFF, "Transaction", "COMMIT",
-                                        a.commit_time_us), f"{label}: decoded COMMIT differs from token")
+    need("commit_time_us" in record, f"{label}: genuine COMMIT time unavailable")
+    assert_record_header(record, a, label)
+
+
+def audit_target_record(target_record, record, label):
+    if target_record["outcome"] == "VERIFIED":
+        assert_record(target_record, record, label)
+        return "target_wal_verified"
+    need(target_record["outcome"] != "WAL_PRIVILEGE_UNKNOWN", f"{label}: independent observer lacks WAL privilege")
+    check(target_record["outcome"] == "WAL_UNKNOWN", f"{label}: contradictory target COMMIT record")
+    # A missing segment or undecodable timestamp is optional diagnostic
+    # evidence. Every available header field still has to agree.
+    if target_record["observed"] is not None:
+        assert_record_header(target_record["observed"], record, label)
+    return "target_wal_unknown"
 
 
 def verify_write(row):
@@ -134,7 +177,7 @@ def check_known_writes(row, writes):
              f"{case}: relevant write {request} overlapped the oracle's observation interval")
 
 
-def audit_satisfied(row, writes, anchors, counts):
+def audit_satisfied(row, writes, anchors, counts, latest):
     case = row["case"]
     a = anchors[row["request"]]
     approved = row["authority"]["history"]
@@ -173,29 +216,21 @@ def audit_satisfied(row, writes, anchors, counts):
         need(record.xid < xmin, f"{case}: XID {request} has no conclusive snapshot horizon")
         need(before["completed"]["end"] >= record.end and snapshot["completed"]["end"] >= record.end,
              f"{case}: independent target replay did not cover {request}")
-        target_record = row["record_checks"][request]
-        if target_record["outcome"] == "VERIFIED":
-            assert_record(target_record, record, f"{case}/{request} target")
-            counts["target_wal_verified"] += 1
-        else:
-            # D7 treats target WAL inspection as an optional diagnostic when
-            # the original segment is no longer retained. The independent
-            # origin COMMIT, actual branch, covering replay and conservative
-            # snapshot horizon above are still required. Contradictory target
-            # records do not become evidence of coverage.
-            need(target_record["outcome"] != "WAL_PRIVILEGE_UNKNOWN",
-                 f"{case}/{request}: independent observer lacks WAL privilege")
-            check(target_record["outcome"] == "WAL_UNKNOWN",
-                  f"{case}/{request}: contradictory target COMMIT record")
-            counts["target_wal_unknown"] += 1
+        diagnostic = audit_target_record(row["record_checks"][request], record, f"{case}/{request} target")
+        counts[diagnostic] += 1
         if write["key"] == row["key"]:
             applicable.append((record.end, write))
     check(applicable, f"{case}: no independently proved application lineage")
     check(len({end for end, _ in applicable}) == len(applicable), f"{case}: ambiguous commit order")
     expected_rows = []
-    for _, write in sorted(applicable, key=lambda x: x[0]):
+    ordered = sorted(applicable, key=lambda x: x[0])
+    for _, write in ordered:
         check(write["before"] == expected_rows, f"{case}: application history has a gap")
         expected_rows = write["after"]
+    last_write = ordered[-1][1]
+    check(last_write["request"] == latest, f"{case}: expected latest write missing")
+    if latest != a.request:
+        check(last_write["before"] != last_write["after"], f"{case}: later application effect missing")
     held = phase(row, "application_snapshot")
     check(held["key"] == row["key"] and held["rows"] == expected_rows == row["rows"],
           f"{case}: application payload differs from the independent commit/snapshot oracle")
@@ -253,7 +288,8 @@ def audit_barrier(row, writes, anchors, witness):
     initial, final = check_read_sequence(row)
     common = parse_exact_token(witness["fork_token"])
     marker = parse_exact_token(witness["marker_token"])
-    check(common.request in anchors and marker.request in anchors and row["token"] == common.token,
+    check(common.request in anchors and marker.request in anchors and row["token"] == common.token and
+          anchors[common.request].token == common.token and anchors[marker.request].token == marker.token,
           f"{case}: exact write witnesses absent")
     check(witness["first_after_fork"] == dict(start=marker.start, end=marker.end,
                                              manager="Transaction", kind="COMMIT", xid=marker.xid & 0xFFFFFFFF) and
@@ -305,14 +341,18 @@ def audit_group(root, expected, source_hash):
     counts = dict(satisfied=0, diverged=0, refused=0, false_satisfied=0, false_diverged=0,
                   target_wal_verified=0, target_wal_unknown=0)
     for case, row in reads.items():
+        expectation = expected[case]
         check(cases[case]["result"] == "PASS" and
-              row["expected"] == expected[case] == row["outcome"] == cases[case]["outcome"],
+              row["expected"] == expectation.outcome == row["outcome"] == cases[case]["outcome"],
               f"{case}: outcome mismatch")
+        check((row["request"], row["isolation"], row["key"], writes[row["request"]]["operation"]) ==
+              (expectation.request, expectation.isolation, expectation.key, expectation.operation),
+              f"{case}: required operation or isolation witness differs")
         check(row["token"] == writes[row["request"]]["token"], f"{case}: dependency was not genuinely captured")
         check_known_writes(row, writes)
         check(row["outcome"] == "SATISFIED" or row["rows"] is None, f"{case}: rows escaped on refusal")
         if row["outcome"] == "SATISFIED":
-            audit_satisfied(row, writes, anchors, counts)
+            audit_satisfied(row, writes, anchors, counts, expectation.latest)
             counts["satisfied"] += 1
         elif row["outcome"] == "DIVERGED":
             audit_diverged(row, writes, anchors, fork)
@@ -328,9 +368,21 @@ def audit_group(root, expected, source_hash):
                       "unsupported pre-existing transaction reached the protected SELECT")
     if root.name == "stock":
         load, = rows(root, "app-load")
-        check(load["case"] == "concurrent-read" and len(load["writes"]) >= 2 and
-              all(w["request"] in writes and load["read_started_ns"] < w["active_ns"] < load["snapshot_ns"] < w["end_ns"]
-                  for w in load["writes"]), "concurrent write transactions did not overlap the SELECT")
+        concurrent = reads["concurrent-read"]
+        snapshot_event, = [event for event in concurrent["timing"] if event["phase"] == "application_snapshot"]
+        check(load["case"] == concurrent["case"] and load["reader_backend"] == concurrent["backend"] and
+              load["read_started_ns"] == concurrent["started_ns"] and load["read_finished_ns"] == concurrent["finished_ns"] and
+              snapshot_event["entered_ns"] <= load["snapshot_ns"] <= snapshot_event["observed_ns"] and
+              {w["request"] for w in load["writes"]} == {"load-insert-0", "load-insert-1"} and
+              len({w["backend"] for w in load["writes"]}) == len(load["writes"]) == 2,
+              "concurrent read or writer identities differ")
+        for w in load["writes"]:
+            write = writes[w["request"]]
+            check(w["backend"] == write["backend"] != concurrent["backend"] and write["key"] != concurrent["key"] and
+                  w["status_before"] == w["status_after"] == 2 and
+                  load["read_started_ns"] < w["active_ns"] < load["snapshot_ns"] <= w["gate_released_ns"] <
+                  write["captured_ns"] <= write["observed_ns"] <= w["end_ns"],
+                  "concurrent write transaction did not stay active through the SELECT")
         wait = reads["wait-read"]
         check(any(e["phase"] == "preliminary" and e["verdict"] == "BEHIND" for e in wait["events"]) and
               any(e["phase"] == "wait_finished" and e["status"] == "success" for e in wait["events"]),

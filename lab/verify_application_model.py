@@ -9,7 +9,7 @@ from pathlib import Path
 
 from verify_model import TLC_SHA256, run_case, sha256
 
-SAFETY = ("Bounds", "TrustedOrigin", "SnapshotSafety", "ReleaseEligibility", "DivergenceSafety")
+SAFETY = ("Bounds", "TrustedOrigin", "SnapshotSafety", "ReleaseEligibility", "PublicationSafety", "DivergenceSafety")
 POSITIVE = (
     ("insert", "NoInsert"), ("update", "NoUpdate"), ("delete", "NoDelete"),
     ("later-update", "NoLaterUpdate"), ("later-delete", "NoLaterDelete"),

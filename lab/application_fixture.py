@@ -105,6 +105,7 @@ class ApplicationFixture(ProtocolFixture):
                 session._session.handler = handler
                 result = session.capture(request, operation, key, amount)
                 events = session._session.trace
+                backend = session._session._identity[2]
             captured_ns = time.monotonic_ns()
             require(result.outcome == "EXACT", f"application capture {request}: {result.outcome}")
             anchor = parse_exact_token(result.dependency.token)
@@ -135,7 +136,7 @@ class ApplicationFixture(ProtocolFixture):
             origin = self.authority(writer, [])
             item = dict(request=request, token=result.dependency.token, key=key, operation=operation,
                         value=amount, before=before, after=after, returned=returned,
-                        relation=relation, writer=writer.name, origin=asdict(origin.history),
+                        relation=relation, writer=writer.name, backend=backend, origin=asdict(origin.history),
                         system=origin.system, database=origin.database,
                         commit=asdict(record), heap=heap, begun_ns=begun_ns, captured_ns=captured_ns)
         with self.writes_lock:

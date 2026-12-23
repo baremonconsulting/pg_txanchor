@@ -23,6 +23,8 @@ RUNS = 20
 COUNT = 100
 CYCLES = 1000
 RUNTIME_SEED = 44011
+ADDITIONAL_RUNTIME_SEED = 44012
+FAULT_SEEDS = (19001, 19002)
 
 
 class QualificationBlocked(RuntimeError):
@@ -216,8 +218,9 @@ def single_record(path):
     return record
 
 
-def qualify_runtime(source, private, public, env, port, source_hash, postgres_hash):
-    directory = private / "tests/runtime"
+def qualify_runtime(source, private, public, env, port, source_hash, postgres_hash, *,
+                    seed=RUNTIME_SEED, name="runtime"):
+    directory = private / "tests" / name
     manifest_path = public / "source.sha256"
     diagnostic = None
     runtime_exit_code = None
@@ -225,9 +228,9 @@ def qualify_runtime(source, private, public, env, port, source_hash, postgres_ha
     scan_result = "NOT_AVAILABLE"
     try:
         try:
-            run(private / "runtime.log",
+            run(private / f"{name}.log",
                 [sys.executable, "-B", "lab/verify_candidate_runtime.py", "--root", directory,
-                 "--port", port, "--seed", str(RUNTIME_SEED), "--source-manifest", manifest_path],
+                 "--port", port, "--seed", str(seed), "--source-manifest", manifest_path],
                 cwd=source, env=env)
         except Exception as error:
             if isinstance(error, subprocess.CalledProcessError):
@@ -236,7 +239,7 @@ def qualify_runtime(source, private, public, env, port, source_hash, postgres_ha
                 path = directory / "runtime-failure.json"
                 if path.stat().st_size <= 65536:
                     diagnostic = public_failure_summary(json.loads(path.read_text(encoding="utf-8")),
-                                                        RUNTIME_SEED, source_hash)
+                                                        seed, source_hash)
             except (OSError, ValueError, KeyError, TypeError):
                 # The child may have stopped before it could retain its
                 # diagnostic. Keep the failed qualification in that case too.
@@ -248,7 +251,7 @@ def qualify_runtime(source, private, public, env, port, source_hash, postgres_ha
                     # A validated failure before fixture construction can
                     # legitimately have no server log to inspect.
                     if diagnostic is None or diagnostic["cleanup"] != "not_started" or any(log_files(directory)):
-                        scan_logs(source, private / "runtime-scan.log", directory, env)
+                        scan_logs(source, private / f"{name}-scan.log", directory, env)
                         scan_result = "PASS"
                 except Exception:
                     stage, scan_result = "server-log-scan", "FAIL"
@@ -261,19 +264,19 @@ def qualify_runtime(source, private, public, env, port, source_hash, postgres_ha
         if (result["load_exact"] != 64 or result["faults"] != TRIAL_COUNT or
                 result["counts"] != {kind: len(phases) for kind, phases in PHASES.items()}):
             raise RuntimeError("runtime did not prove the configured workload")
-        write_json(public / "runtime.json", result)
+        write_json(public / f"{name}.json", result)
     except Exception as error:
         blocked = (stage == "runtime" and scan_result != "FAIL" and
                    isinstance(error, subprocess.CalledProcessError) and error.returncode == 2 and
                    diagnostic is not None and diagnostic["result"] == "BLOCKED" and
                    diagnostic["cleanup"] in {"complete", "not_started"})
-        failure = dict(result="BLOCKED" if blocked else "FAIL", seed=RUNTIME_SEED,
+        failure = dict(result="BLOCKED" if blocked else "FAIL", seed=seed,
                        stage=stage, server_log_scan=scan_result, diagnostic=diagnostic)
         if runtime_exit_code is not None:
             failure["runtime_exit_code"] = runtime_exit_code
         if isinstance(error, subprocess.CalledProcessError):
             failure["exit_code"] = error.returncode
-        write_json(public / "runtime-failure.json", failure)
+        write_json(public / f"{name}-failure.json", failure)
         if blocked:
             raise QualificationBlocked("runtime reports incomplete evidence") from error
         raise
@@ -313,6 +316,8 @@ def qualification(args, private, public, manifest, report):
                     pgbouncer_sha256=digest(args.pgbouncer), tlc_sha256=TLC_SHA256,
                     inputs={"first_seed": SEED, "seeds": RUNS, "anchors_per_seed": COUNT,
                             "transport_cycles": CYCLES, "runtime_seed": RUNTIME_SEED,
+                            "additional_runtime_seed": ADDITIONAL_RUNTIME_SEED,
+                            "fault_seeds": FAULT_SEEDS,
                             "matrix_jobs": args.jobs, "build_jobs": args.build_jobs,
                             "first_port": args.port, "capture_clients": 32,
                             "transactions_per_client": 313},
@@ -507,6 +512,41 @@ def qualification(args, private, public, manifest, report):
             stock, private, public, stock_env, port, source_hash, stock_hashes["postgres"])
 
     phase("production-runtime", production_runtime)
+
+    def fault_timing():
+        report["audit_sha256"]["runtime-additional"] = qualify_runtime(
+            stock, private, public, stock_env, port, source_hash, stock_hashes["postgres"],
+            seed=ADDITIONAL_RUNTIME_SEED, name="runtime-additional")
+        try:
+            suite("fault-timing", "verify_fault_timing", [
+                *[option for seed in FAULT_SEEDS for option in ("--seed", str(seed))], *source_option])
+        except subprocess.CalledProcessError as error:
+            path = tests / "fault-timing/result.json"
+            if error.returncode == 2 and path.is_file() and json.loads(path.read_text())["result"] == "BLOCKED":
+                raise QualificationBlocked("fault timing has incomplete observations") from error
+            raise
+
+    phase("seeded-fault-timing", fault_timing)
+
+    def fault_audit():
+        path = private / "fault-timing-audit.json"
+        result = run_audit(private / "fault-timing-audit.log", [sys.executable, "-B", "lab/audit_fault_timing.py",
+                           "--root", tests / "fault-timing", "--runtime", tests / "runtime",
+                           "--runtime", tests / "runtime-additional", *source_option],
+                           cwd=stock, env=stock_env, stdout=path)
+        hashes = manifest["builds"]["stock"]["sha256"]
+        if (result["source_manifest_sha256"] != source_hash or result["postgres_sha256"] != hashes["postgres"] or
+                result["extension_sha256"] != hashes["pg_txanchor.so"] or result["seeds"] != list(FAULT_SEEDS) or
+                result["runtime_seeds"] != [RUNTIME_SEED, ADDITIONAL_RUNTIME_SEED] or
+                result["false_satisfied"] or result["false_diverged"] or result["outcome_mismatches"] or
+                not result["distinct_lost_writes"] or not result["outcomes"].get("SATISFIED")):
+            raise RuntimeError("fault timing did not prove the configured inputs and outcomes")
+        # Per-request observations remain with the private qualification.
+        del result["comparisons"]
+        write_json(public / "fault-timing-audit.json", result)
+        report["audit_sha256"]["fault-timing"] = digest(path)
+
+    phase("fault-timing-audit", fault_audit)
 
     def model(name, script, filename):
         run(private / f"{name}.log", [sys.executable, "-B", f"lab/{script}.py",

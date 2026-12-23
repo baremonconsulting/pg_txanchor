@@ -1,0 +1,131 @@
+"""Checks that independent fault-audit counters cannot hide mismatches."""
+
+import copy
+import importlib.util
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lab"))
+
+from fault_schedule import plan
+
+# The audit shares constants with the laboratory driver, which needs psycopg2.
+HAVE_PSYCOPG2 = importlib.util.find_spec("psycopg2") is not None
+if HAVE_PSYCOPG2:
+    from audit_fault_timing import (Results, check_schedule, covered_read, equal_fork_oracle, monotonic,
+                                    observed_coverage)
+    from audit_lineage import MissingEvidence
+
+
+def positive_read():
+    """A protected read released with continuous, authoritative replay coverage."""
+    anchor = SimpleNamespace(request="r1", xid=700, start=0x3000, end=0x3100, timeline=2)
+    history = {"tli": 2, "forks": [[1, 0x2000]]}
+    observation = dict(endpoint="reader", system=7, database=5, history=history,
+                       completed={"tli": 2, "end": 0x4000}, started={"tli": 2, "end": 0x4000},
+                       receiver_tli=2, recovery=True, backend=42, unsupported=False)
+    trace = [dict(phase="pre_snapshot", observation=observation),
+             dict(phase="transaction_open", isolation="read committed"),
+             dict(phase="snapshot", isolation="read committed", snapshot="9:9:",
+                  receipts={"r1": ["r1", "op-r1", 700]}),
+             dict(phase="before_release"),
+             dict(phase="replay", stage="release", observation=copy.deepcopy(observation))]
+    sample = dict(observer=99, recovery=True, replay=0x4000, rows=[["r1", "op-r1", "700"]])
+    row = dict(case="positive", backend=42, endpoint="reader", isolation="read committed",
+               initial=sample, final=copy.deepcopy(sample), trace=trace,
+               policy_before=[3, "a"], policy_after=[3, "a"],
+               authority=dict(system=7, database=5, history=history, readers=["reader"]),
+               response=dict(outcome="SATISFIED", receipt=["r1", "op-r1", 700]))
+    return row, anchor
+
+
+@unittest.skipUnless(HAVE_PSYCOPG2, "psycopg2 is not installed")
+class CoveredReadTests(unittest.TestCase):
+    def test_a_complete_release_is_accepted(self):
+        covered_read(*positive_read())
+
+    def test_reordered_read_phases_fail(self):
+        row, anchor = positive_read()
+        row["trace"][1], row["trace"][2] = row["trace"][2], row["trace"][1]
+        with self.assertRaisesRegex(RuntimeError, "reordered read phases"):
+            covered_read(row, anchor)
+
+    def test_replay_outside_the_authoritative_history_fails(self):
+        row, anchor = positive_read()
+        row["trace"][-1]["observation"]["history"] = {"tli": 2, "forks": [[1, 0x1000]]}
+        with self.assertRaisesRegex(RuntimeError, "authoritative prefix"):
+            covered_read(row, anchor)
+
+    def test_release_from_an_undeclared_reader_fails(self):
+        row, anchor = positive_read()
+        row["authority"]["readers"] = ["other"]
+        with self.assertRaisesRegex(RuntimeError, "authority or route changed"):
+            covered_read(row, anchor)
+
+    def test_a_read_without_recorded_authority_is_missing_evidence(self):
+        row, anchor = positive_read()
+        del row["authority"]
+        with self.assertRaises(MissingEvidence):
+            covered_read(row, anchor)
+
+
+@unittest.skipUnless(HAVE_PSYCOPG2, "psycopg2 is not installed")
+class IndependentWitnessTests(unittest.TestCase):
+    def test_a_positive_result_without_covering_replay_fails(self):
+        with self.assertRaisesRegex(RuntimeError, "uncovered"):
+            observed_coverage("SATISFIED", False, "uncovered")
+
+    def test_an_incomplete_witness_for_another_outcome_is_blocked(self):
+        with self.assertRaises(MissingEvidence):
+            observed_coverage("TIMEOUT", False, "uncovered")
+
+    def test_a_positive_read_of_the_excluded_sibling_is_a_false_satisfied(self):
+        results = Results()
+        for outcome in ("HISTORY_UNKNOWN", "AUTHORITY_UNKNOWN", "SATISFIED"):
+            results.compare(outcome, outcome, equal_fork_oracle(outcome), "SATISFIED", lost="sibling")
+        summary = results.summary()
+        self.assertEqual(summary["false_satisfied"], 1)
+        self.assertEqual(summary["outcome_mismatches"], 1)
+
+    def test_a_schedule_that_differs_from_its_seed_fails(self):
+        check_schedule(dict(group="fork", seed=19001, plan=plan("fork", 19001)), "fork", 19001)
+        with self.assertRaisesRegex(RuntimeError, "seed"):
+            check_schedule(dict(group="fork", seed=19001, plan=plan("fork", 19002)), "fork", 19001)
+
+
+@unittest.skipUnless(HAVE_PSYCOPG2, "psycopg2 is not installed")
+class FaultTimingAuditTests(unittest.TestCase):
+    def test_numeric_comparison_counts_distinct_lost_commits(self):
+        results = Results()
+        for case in ("stable", "changed-authority"):
+            results.compare(case, "DIVERGED", "DIVERGED", "SATISFIED", lost="same-commit")
+        results.compare("independent-branch", "AUTHORITY_UNKNOWN", "AUTHORITY_UNKNOWN",
+                        "SATISFIED", lost="other-commit")
+        summary = results.summary()
+        self.assertEqual(summary["lost_numeric"], 3)
+        self.assertEqual(summary["distinct_lost_writes"], 2)
+        self.assertEqual(summary["result"], "PASS")
+
+    def test_wrong_positive_and_wrong_divergence_fail_the_audit(self):
+        results = Results()
+        results.compare("stale", "SATISFIED", "TOPOLOGY_CHANGED", "SATISFIED")
+        results.compare("unstable", "DIVERGED", "TOPOLOGY_CHANGED", "SATISFIED")
+        results.compare("wrong-result", "SATISFIED", "SATISFIED", "SATISFIED", receipt_matches=False)
+        summary = results.summary()
+        self.assertEqual(summary["false_satisfied"], 2)
+        self.assertEqual(summary["false_diverged"], 1)
+        self.assertEqual(summary["outcome_mismatches"], 3)
+        self.assertEqual(summary["result"], "FAIL")
+
+    def test_missing_and_contradictory_event_order_are_distinct(self):
+        with self.assertRaises(MissingEvidence):
+            monotonic([], 1, 4)
+        with self.assertRaisesRegex(RuntimeError, "event sequence"):
+            monotonic([{"at_ns": 3}, {"at_ns": 2}], 1, 4)
+        monotonic([{"at_ns": 2}, {"at_ns": 3}], 1, 4)
+
+
+if __name__ == "__main__":
+    unittest.main()

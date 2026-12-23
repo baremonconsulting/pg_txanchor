@@ -262,6 +262,8 @@ class RuntimeFailureIntegrationTests(unittest.TestCase):
                 wanted_error = OSError if read_error_type is OSError else RuntimeError
                 with (patch.object(runtime, "held_commit", return_value="fixture token"),
                       patch.object(runtime, "parse_exact_token", return_value=SimpleNamespace(request="requested")),
+                      patch.object(runtime, "sample", return_value={}),
+                      patch.object(runtime, "writer_proof", return_value={}),
                       patch.object(runtime, "read_case", side_effect=returned),
                       patch.object(runtime, "wait_for_query", side_effect=missing_wait)):
                     with self.assertRaises(wanted_error) as error:
@@ -429,6 +431,8 @@ class RuntimeFailureIntegrationTests(unittest.TestCase):
                 anchor = SimpleNamespace(request="requested", end=100)
                 with (patch.object(runtime, "parse_exact_token", return_value=anchor),
                       patch.object(runtime, "observe", return_value=SimpleNamespace(completed=SimpleNamespace(end=0))),
+                      patch.object(runtime, "sample", return_value={}),
+                      patch.object(runtime, "writer_proof", return_value={}),
                       patch.object(runtime, "read_case", side_effect=returned),
                       patch.object(runtime, "wait_for_query") as witness):
                     with self.assertRaises(RuntimeError) as error:

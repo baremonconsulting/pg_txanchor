@@ -110,8 +110,9 @@ oracle waits up to 45 seconds for primary flush through the fixed interval
 boundary and resamples the flush LSN. This avoids forcing a checkpoint
 between capture cases. The original pre-take flush observation remains
 the basis of the durability check. A failed capture verification retains
-the typed outcome, decoded WAL interval and relation mapping alongside
-the existing attempt and commit evidence.
+the typed outcome and flush boundary alongside the existing attempt
+evidence. When the complete interval is independently flushed, it also
+retains the decoded WAL records and relation mapping.
 
 ## 4. Full direct-profile qualification
 

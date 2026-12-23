@@ -63,11 +63,12 @@ class CaptureDmlDiagnosticsTests(unittest.TestCase):
     def test_failed_capture_retains_actual_refusal_and_complete_wal_interval(self):
         observer, lab = object(), Mock()
         attempt = SimpleNamespace(case="B4-TOAST", request="fixture-toast",
-                                  want=self.module.EXACT, token=self.module.UNSUPPORTED, top=42)
+                                  want=self.module.EXACT, token=self.module.UNSUPPORTED, top=42,
+                                  flush="0/30")
         wal = ("0/10", "0/20", "0", "XLOG", "FPI_FOR_HINT", 2328, 2200,
                "blkref #0: rel 1663/5/2610 fork main blk 4 (FPW)")
         with patch.object(self.module, "query", side_effect=[[wal], [("pg_catalog", "pg_index", "2610")]]):
-            self.module.retain_failed_capture(lab, observer, attempt, "0/10", "0/30")
+            self.module.retain_failed_capture(lab, observer, attempt, "0/10", "0/30", "0/30")
         summary, interval, relations = lab.evidence.save.call_args_list
         self.assertEqual(summary.args[0], "capture-failure")
         self.assertEqual(summary.args[1]["expected"], "EXACT")
@@ -77,6 +78,36 @@ class CaptureDmlDiagnosticsTests(unittest.TestCase):
         self.assertEqual(interval.args[1]["records"][0]["end_lsn"], "0/20")
         self.assertEqual(relations.args[0], "capture-failure-relations")
         self.assertEqual(relations.args[1]["relations"][0]["relation"], "pg_index")
+
+    def test_incomplete_flush_preserves_typed_refusal_and_stops_before_wal_validation(self):
+        writer, observer, lab = object(), object(), Mock()
+        attempt = SimpleNamespace(case="B4-TOAST", request="fixture-toast",
+                                  want=self.module.EXACT, token=self.module.UNSUPPORTED, flush="0/20")
+        lab.attempt.return_value = attempt
+        with (patch.object(self.module, "value", side_effect=["0/10", "0/30", "0/20", "timeout"]),
+              patch.object(self.module, "xid", return_value=42),
+              patch.object(self.module, "query") as query):
+            with self.assertRaisesRegex(RuntimeError, "^BLOCKED:"):
+                self.module.capture(lab, writer, observer, "case", "fixture", Mock())
+        lab.verify.assert_not_called()
+        query.assert_called_once_with(writer, "COMMIT")
+        summary, = lab.evidence.save.call_args_list
+        self.assertEqual(summary.args[0], "capture-failure")
+        self.assertEqual(summary.args[1]["observed"], "UNAVAILABLE:UNSUPPORTED_EFFECT")
+        self.assertEqual(summary.args[1]["flush_target"], "0/30")
+        self.assertIsNone(summary.args[1]["scan_end"])
+
+    def test_typed_failure_summary_survives_unavailable_wal_decoder(self):
+        observer, lab = object(), Mock()
+        attempt = SimpleNamespace(case="B4-TOAST", request="fixture-toast",
+                                  want=self.module.EXACT, token=self.module.UNSUPPORTED,
+                                  top=42, flush="0/30")
+        with patch.object(self.module, "query", side_effect=OSError("decoder unavailable")):
+            with self.assertRaises(OSError):
+                self.module.retain_failed_capture(lab, observer, attempt, "0/10", "0/30", "0/30")
+        summary, = lab.evidence.save.call_args_list
+        self.assertEqual(summary.args[0], "capture-failure")
+        self.assertEqual(summary.args[1]["observed"], "UNAVAILABLE:UNSUPPORTED_EFFECT")
 
     def test_failed_diagnostic_retention_does_not_replace_original_failure(self):
         writer, observer, lab = object(), object(), Mock()

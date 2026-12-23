@@ -193,9 +193,9 @@ def flushed_through(observer, target):
     if lsn(end) < lsn(target):
         status = value(observer, "WAIT FOR LSN %s WITH (MODE 'primary_flush', TIMEOUT '45000ms', NO_THROW)",
                        target)
-        need_oracle(status == "success", "application WAL flush wait did not complete")
+        need_oracle(status == "success", f"application WAL flush wait returned {status}")
         end = value(observer, FLUSH_SQL)
-    need_oracle(lsn(end) >= lsn(target), "application WAL was not flushed through the requested boundary")
+    need_oracle(lsn(end) >= lsn(target), f"application WAL flush {end} did not reach {target}")
     return end
 
 
@@ -209,12 +209,16 @@ def retained_outcome(token):
     return EXACT
 
 
-def retain_failed_capture(lab, observer, attempt, start, end):
+def retain_failed_capture(lab, observer, attempt, start, target, end):
     """Keep the complete independently decoded interval for a failed check."""
     failure = dict(case=attempt.case, request=attempt.request, expected=attempt.want,
                    observed=retained_outcome(attempt.token), xid8=attempt.top,
-                   scan_start=start, scan_end=end)
+                   scan_start=start, flush_target=target, scan_end=end,
+                   flush_before_take=attempt.flush)
     lab.evidence.save("capture-failure", failure)
+    if end is None:
+        # The complete requested interval was not independently flushed.
+        return
     columns = ("start_lsn", "end_lsn", "xid", "resource_manager", "record_type",
                "record_length", "fpi_length", "block_ref")
     records = query(observer, """
@@ -255,13 +259,14 @@ def capture(lab, writer, observer, case, suffix, perform, want=EXACT, allowed_er
         query(writer, "ROLLBACK")
         attempt.want = NO_TOKEN
     lab.take(writer, observer, attempt)
-    insert_end = value(observer, INSERT_SQL)
-    end = flushed_through(observer, insert_end)
+    insert_end = end = None
     try:
+        insert_end = value(observer, INSERT_SQL)
+        end = flushed_through(observer, insert_end)
         lab.verify(observer, [attempt], start, end)
     except Exception:
         try:
-            retain_failed_capture(lab, observer, attempt, start, end)
+            retain_failed_capture(lab, observer, attempt, start, insert_end, end)
         except Exception as error:
             # Diagnostic retention must preserve the original failure.
             print(f"Capture failure WAL unavailable ({type(error).__name__})", file=sys.stderr)

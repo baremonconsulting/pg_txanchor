@@ -16,7 +16,7 @@ from psycopg2 import sql
 
 from capture_matrix import DURABILITY, NO_WRITE, UNSUPPORTED
 from capture_oracle import (
-    EXACT, FLUSH_SQL, INSERT_SQL, LOW_XID, NO_TOKEN, Evidence, connect, lsn, main_lab,
+    EXACT, FLUSH_SQL, INSERT_SQL, LOW_XID, NO_TOKEN, Evidence, connect, insert_record_end, lsn, main_lab,
     need_oracle, query, require, settle_catalogs, value, xid,
 )
 from lineage import TokenError, parse_exact_token
@@ -188,7 +188,7 @@ def bulk(lab, clients, iterations):
 
 
 def flushed_through(observer, target):
-    """Make the fixed WAL interval readable without forcing a checkpoint."""
+    """Flush through the fixed record-end boundary without a checkpoint."""
     end = value(observer, FLUSH_SQL)
     if lsn(end) < lsn(target):
         status = value(observer, "WAIT FOR LSN %s WITH (MODE 'primary_flush', TIMEOUT '45000ms', NO_THROW)",
@@ -209,24 +209,27 @@ def retained_outcome(token):
     return EXACT
 
 
-def retain_failed_capture(lab, observer, attempt, start, target, end):
+def retain_failed_capture(lab, observer, attempt, start, bounds, end):
     """Keep the complete independently decoded interval for a failed check."""
     failure = dict(case=attempt.case, request=attempt.request, expected=attempt.want,
                    observed=retained_outcome(attempt.token), xid8=attempt.top,
-                   scan_start=start, flush_target=target, scan_end=end,
+                   scan_start=start, flush_target=bounds["flush_target"], scan_end=end,
+                   insert_bounds=bounds,
                    flush_before_take=attempt.flush)
     lab.evidence.save("capture-failure", failure)
-    if end is None:
+    if end is None or lsn(end) < lsn(start):
         # The complete requested interval was not independently flushed.
         return
     columns = ("start_lsn", "end_lsn", "xid", "resource_manager", "record_type",
                "record_length", "fpi_length", "block_ref")
-    records = query(observer, """
-        SELECT start_lsn::text, end_lsn::text, xid::text, resource_manager,
-               record_type, record_length, fpi_length, block_ref
-        FROM public.pg_get_wal_records_info(%s, %s)
-        ORDER BY start_lsn
-    """, start, end)
+    records = []
+    if lsn(end) > lsn(start):
+        records = query(observer, """
+            SELECT start_lsn::text, end_lsn::text, xid::text, resource_manager,
+                   record_type, record_length, fpi_length, block_ref
+            FROM public.pg_get_wal_records_info(%s, %s)
+            ORDER BY start_lsn
+        """, start, end)
     lab.evidence.save("capture-failure-wal", dict(
         **failure, records=[dict(zip(columns, row, strict=True)) for row in records]))
     relations = query(observer, """
@@ -241,7 +244,8 @@ def retain_failed_capture(lab, observer, attempt, start, target, end):
 
 def capture(lab, writer, observer, case, suffix, perform, want=EXACT, allowed_error=None):
     """Run a case with independent WAL bounds and consume its outcome twice."""
-    start = value(observer, INSERT_SQL)
+    insert_start = value(observer, INSERT_SQL)
+    start = insert_record_end(insert_start, lab.page_size, lab.segment_size)
     attempt = lab.attempt(writer, case, suffix, want, receipt=False, record=None)
     lab.begin(writer, attempt)
     try:
@@ -259,14 +263,18 @@ def capture(lab, writer, observer, case, suffix, perform, want=EXACT, allowed_er
         query(writer, "ROLLBACK")
         attempt.want = NO_TOKEN
     lab.take(writer, observer, attempt)
-    insert_end = end = None
+    bounds = dict(insert_start=insert_start, insert_target=None, flush_target=None)
+    end = None
     try:
         insert_end = value(observer, INSERT_SQL)
-        end = flushed_through(observer, insert_end)
-        lab.verify(observer, [attempt], start, end)
+        bounds["insert_target"] = insert_end
+        target = insert_record_end(insert_end, lab.page_size, lab.segment_size)
+        bounds["flush_target"] = target
+        end = flushed_through(observer, target)
+        lab.verify(observer, [attempt], start, end, insert_bounds=bounds)
     except Exception:
         try:
-            retain_failed_capture(lab, observer, attempt, start, insert_end, end)
+            retain_failed_capture(lab, observer, attempt, start, bounds, end)
         except Exception as error:
             # Diagnostic retention must preserve the original failure.
             print(f"Capture failure WAL unavailable ({type(error).__name__})", file=sys.stderr)

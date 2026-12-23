@@ -20,7 +20,7 @@ from lineage import parse_exact_token
 from lineage_lab import observe
 from record_verification import PRIVILEGE_UNKNOWN, VERIFIED, WAL_UNKNOWN, record_verified
 from runtime_diagnostics import (OUTCOMES, PHASES, WAIT_STATUSES, RuntimeProgress,
-                                 RuntimeInfrastructureError, RuntimeInvariantError, check_invariant, missed_wait_fault,
+                                 RuntimeInfrastructureError, check_invariant, missed_wait_fault,
                                  missing_evidence, typed)
 from verify_direct_profile import write_json
 from verify_lineage import check_loopback_ports
@@ -244,25 +244,29 @@ def fault_trial(fixture, writer, base, reader, trial, progress):
 
         progress.mark("fault-read", deadline_source=None, deadline_ms=None)
         read_error = worker_error = None
+        worker_wait_timed_out = False
         try:
             trace = runtime_read(progress, "fault-read", fixture, node, case, token, expected,
                                  handler=handler, isolation=trial["isolation"], wait_ms=wait_ms)
         except Exception as error:
             read_error = error
         for action in actions:
-            if read_error is None:
-                progress.mark("fault-verify", deadline_source="worker", deadline_ms=30000)
             try:
                 action.result(timeout=30)
+            except TimeoutError as error:
+                worker_wait_timed_out = not action.done()
+                worker_error = error
             except Exception as error:
                 worker_error = error
+    if worker_wait_timed_out:
+        progress.mark("fault-verify", deadline_source="worker", deadline_ms=30000)
     if read_error is not None:
         if worker_error is not None:
             progress.read_observation(fixture.evidence.path / "reads.jsonl")
             # A safe SQL timeout cannot exercise a fault whose active WAIT
             # witness was missed. Preserve both exceptions, while retaining
             # any actual contradiction of the receipt or safety contract.
-            if (not isinstance(read_error, RuntimeInvariantError) and
+            if (type(read_error) is RuntimeError and
                     missing_evidence(worker_error) and missed_wait_fault(progress.state)):
                 raise worker_error from read_error
             raise read_error from worker_error

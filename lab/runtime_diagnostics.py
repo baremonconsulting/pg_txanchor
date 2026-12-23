@@ -76,11 +76,10 @@ def missed_wait_fault(state):
 def classification(error, state):
     expected, observed = state["expected"], state["observed"]
     missing_wal = expected == VERIFIED and observed in {WAL_UNKNOWN, PRIVILEGE_UNKNOWN}
-    if missing_evidence(error) and missed_wait_fault(state):
-        return "MISSING_EVIDENCE", "BLOCKED"
-    if (isinstance(error, RuntimeInvariantError) or
-            (expected is not None and observed is not None and expected != observed and not missing_wal) or
-            state["receipt_matches"] is False):
+    safe_missed_fault = missed_wait_fault(state)
+    wrong_outcome = expected is not None and observed is not None and expected != observed and not missing_wal
+    wrong_receipt = state["receipt_matches"] is False
+    if isinstance(error, RuntimeInvariantError) or (not safe_missed_fault and (wrong_outcome or wrong_receipt)):
         return "INVARIANT", "FAIL"
     if missing_evidence(error):
         return "MISSING_EVIDENCE", "BLOCKED"

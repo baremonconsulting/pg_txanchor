@@ -179,12 +179,16 @@ class RuntimeFailureIntegrationTests(unittest.TestCase):
         self.assertEqual(result["server_log_scan"], "FAIL")
         self.assertEqual(result["diagnostic"]["result"], "BLOCKED")
 
-    def test_a_missed_active_wait_with_a_safe_timeout_retains_both_errors(self):
+    def test_wait_worker_failure_is_reconciled_with_the_actual_read(self):
         import verify_candidate_runtime as runtime
 
-        for fault in ("backend", "replay"):
-            with self.subTest(fault=fault):
-                evidence = self.root / fault
+        for fault, observed, read_error_type in (
+                ("backend", "TIMEOUT", RuntimeError),
+                ("replay", "TIMEOUT", RuntimeError),
+                ("backend", "TOPOLOGY_CHANGED", None),
+                ("backend", "TIMEOUT", OSError)):
+            with self.subTest(fault=fault, observed=observed, read_error_type=read_error_type):
+                evidence = self.root / f"{fault}-{observed}-{getattr(read_error_type, '__name__', 'success')}"
                 evidence.mkdir()
                 fixture = Mock()
                 fixture.evidence.path = evidence
@@ -199,29 +203,38 @@ class RuntimeFailureIntegrationTests(unittest.TestCase):
                     worker_started.set()
                     raise RuntimeError("BLOCKED: active WAIT witness was missed")
 
-                def timed_out(fixture, node, case, token, wanted, *, handler, **options):
+                def returned(fixture, node, case, token, wanted, *, handler, **options):
                     handler(session, "preliminary", {"verdict": "BEHIND"})
                     self.assertTrue(worker_started.wait(timeout=5))
-                    handler(session, "wait_finished", {"status": "timeout"})
+                    if observed == "TIMEOUT":
+                        handler(session, "wait_finished", {"status": "timeout"})
                     (evidence / "reads.jsonl").write_text(json.dumps(
-                        dict(case=case, request="requested", expected=wanted, outcome="TIMEOUT",
+                        dict(case=case, request="requested", expected=wanted, outcome=observed,
                              receipt=None, expected_receipt=["requested", "operation", "xid"]
                              if wanted == "SATISFIED" else None)) + "\n")
-                    raise RuntimeError("planned read result was not observed")
+                    if read_error_type is not None:
+                        raise read_error_type("planned read result was not observed")
+                    return []
 
+                wanted_error = OSError if read_error_type is OSError else RuntimeError
                 with (patch.object(runtime, "held_commit", return_value="fixture token"),
                       patch.object(runtime, "parse_exact_token", return_value=SimpleNamespace(request="requested")),
-                      patch.object(runtime, "read_case", side_effect=timed_out),
+                      patch.object(runtime, "read_case", side_effect=returned),
                       patch.object(runtime, "wait_for_query", side_effect=missing_wait)):
-                    with self.assertRaisesRegex(RuntimeError, "^BLOCKED:") as error:
+                    with self.assertRaises(wanted_error) as error:
                         runtime.fault_trial(fixture, object(), object(), object(), trial, progress)
-                self.assertIn("planned read result", str(error.exception.__cause__))
+                if read_error_type is RuntimeError:
+                    self.assertIn("planned read result", str(error.exception.__cause__))
                 record = progress.failure(error.exception, evidence / "reads.jsonl")
-                self.assertEqual((record["result"], record["category"]), ("BLOCKED", "MISSING_EVIDENCE"))
-                self.assertEqual(record["observed"], "TIMEOUT")
+                if read_error_type is OSError:
+                    self.assertEqual(record["result"], "FAIL")
+                else:
+                    self.assertEqual((record["result"], record["category"]), ("BLOCKED", "MISSING_EVIDENCE"))
+                self.assertEqual(record["observed"], observed)
                 self.assertEqual(record["witness"], "missing")
                 self.assertFalse(record["fault_observed"])
                 self.assertFalse(record["receipt_released"])
+                self.assertEqual((record["deadline_source"], record["deadline_ms"]), ("active-wait", 15000))
 
 
 if __name__ == "__main__":

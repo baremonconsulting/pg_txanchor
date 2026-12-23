@@ -51,8 +51,9 @@ class Txa52RememberedChecksTests(unittest.TestCase):
 
     def test_changelog_does_not_overstate_the_saved_parse(self):
         changelog = read("CHANGELOG.md")
-        self.assertIn("## Unreleased (library only, SQL version 0.6.0)", changelog)
-        entry = squeeze(section(changelog, "## Unreleased", "\n## "))
+        heading = "## Unreleased (library only, SQL version 0.6.0)"
+        self.assertIn(heading, changelog)
+        entry = squeeze(section(changelog, heading, "\n## "))
         self.assertNotIn("only the first time", entry)
         for words in ("shorter than 1024 bytes", "membership"):
             self.assertIn(words, entry)

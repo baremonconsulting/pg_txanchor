@@ -31,3 +31,15 @@ source includes the full qualification entry point, which runs the new
 application phases together with the other direct-profile suites. Its full
 scheduled qualification is a separate run. See the [reproduction guide](../../lab/README.md#validate-txa-23)
 and [model bounds](../../model/README.md#bounded-application-table-proof-txa-23).
+
+## CI contract-test correction
+
+The first [PR CI run](https://github.com/baremonconsulting/pg_txanchor/actions/runs/51245216971)
+stopped at the TXA-52 changelog test. The additional development section
+exposed its ambiguous selection of the first `Unreleased` heading. Revision
+`027bcaa728324834b6da461ad16234be8733c902` selects the exact historical TXA-52
+section and preserves its content assertions. All 196 repository tests passed
+on that revision, with all tracked source files verified against manifest
+SHA-256 `2e14417fe50ec97f72d5e06a1e751a70e22be5a8271c9064686849822684ee25`.
+The shell checks also passed. The application and receipt evidence above
+identifies the earlier, fully qualified functional source revision.

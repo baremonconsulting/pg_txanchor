@@ -1,0 +1,29 @@
+{
+  "full_scheduled_qualification": "separate CI run",
+  "independent_audit_reproductions": {
+    "application_sha256": "c449a3f4ab1adfb487e044fb01bae9d4c3644da73aeba9f634fdd9c2f302fcac",
+    "byte_identical": true,
+    "receipt_sha256": "1c138fd9504b7af610eae7b8d222b4c9cff4e140d15e73b7f3da1c54fad4d639"
+  },
+  "repository_unit_tests": {
+    "failed": 0,
+    "passed": 196,
+    "skipped": 0
+  },
+  "result": "PASS",
+  "retained_private_evidence": {
+    "files": 194,
+    "manifest_sha256": "b850541fcc168e1390f8aeb8a0ad6935f031add182f305db16d1a55951aa82d3",
+    "two_verified_copies": true
+  },
+  "review": {
+    "blocking_static_findings": 0,
+    "candidate_revision": "4aba53ea66b738278bc2c0199ffe236fc8245819",
+    "evidence_findings_resolved": true
+  },
+  "server_logs": {
+    "known_crash_diagnostics": 0,
+    "scanned": 44,
+    "unknown_crash_diagnostics": 0
+  }
+}

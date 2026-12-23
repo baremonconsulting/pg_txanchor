@@ -1,0 +1,221 @@
+{
+  "cases": [
+    {
+      "case": "application-proof",
+      "exit_code": 0,
+      "generated": 2418,
+      "invariants": [
+        "Bounds",
+        "TrustedOrigin",
+        "SnapshotSafety",
+        "ReleaseEligibility",
+        "PublicationSafety",
+        "DivergenceSafety"
+      ],
+      "mode": "proof",
+      "queued": 0,
+      "sha256": "e6575360817cb2ebdb48be5cb7e153b9ffcb7d4be45b621024fd01cc91258687",
+      "state_count": 2184,
+      "witness": null
+    },
+    {
+      "case": "insert",
+      "exit_code": 12,
+      "generated": 236,
+      "invariants": [
+        "NoInsert"
+      ],
+      "mode": "proof",
+      "queued": 91,
+      "sha256": "0e0a8438dd956f4a4fbab87310cadfb9c6a5385d61e5fa44ea1ca16bf7471c01",
+      "state_count": 224,
+      "witness": "NoInsert"
+    },
+    {
+      "case": "update",
+      "exit_code": 12,
+      "generated": 236,
+      "invariants": [
+        "NoUpdate"
+      ],
+      "mode": "proof",
+      "queued": 91,
+      "sha256": "71a2d55dc65d8b3f04f079552a048925f0eb6d4c539ce985bd6db68798c9382e",
+      "state_count": 224,
+      "witness": "NoUpdate"
+    },
+    {
+      "case": "delete",
+      "exit_code": 12,
+      "generated": 253,
+      "invariants": [
+        "NoDelete"
+      ],
+      "mode": "proof",
+      "queued": 95,
+      "sha256": "7fdd379848ce0857fe4ae27ff703f9cdf324330759d28d7ce071f53c78b715d8",
+      "state_count": 238,
+      "witness": "NoDelete"
+    },
+    {
+      "case": "later-update",
+      "exit_code": 12,
+      "generated": 549,
+      "invariants": [
+        "NoLaterUpdate"
+      ],
+      "mode": "proof",
+      "queued": 155,
+      "sha256": "2ac963c21084a5e0c1bbbfdf8583b497a355995defbcb546a53051f855d982df",
+      "state_count": 507,
+      "witness": "NoLaterUpdate"
+    },
+    {
+      "case": "later-delete",
+      "exit_code": 12,
+      "generated": 1211,
+      "invariants": [
+        "NoLaterDelete"
+      ],
+      "mode": "proof",
+      "queued": 220,
+      "sha256": "a2d58c93a176cb66eb9b99930e3526aaaec8ac10efcbffc7697167a4d3c6d426",
+      "state_count": 1101,
+      "witness": "NoLaterDelete"
+    },
+    {
+      "case": "wait",
+      "exit_code": 12,
+      "generated": 1357,
+      "invariants": [
+        "NoWait"
+      ],
+      "mode": "proof",
+      "queued": 225,
+      "sha256": "ab39069053976496e0eac48428d80ce88501804c0d6ed9a82e2dcefca4b492ae",
+      "state_count": 1225,
+      "witness": "NoWait"
+    },
+    {
+      "case": "inherited",
+      "exit_code": 12,
+      "generated": 335,
+      "invariants": [
+        "NoInherited"
+      ],
+      "mode": "proof",
+      "queued": 115,
+      "sha256": "fa9ba29925c46d121247ec91dd30ae1489e68ff848b84f08f4db0aefa7b6f67c",
+      "state_count": 301,
+      "witness": "NoInherited"
+    },
+    {
+      "case": "diverged",
+      "exit_code": 12,
+      "generated": 97,
+      "invariants": [
+        "NoDiverged"
+      ],
+      "mode": "proof",
+      "queued": 55,
+      "sha256": "855a233f886b5689cd27f56bc90889d277aa4dedef3a54ee0ec6deea42bf86d6",
+      "state_count": 97,
+      "witness": "NoDiverged"
+    },
+    {
+      "case": "abstract-straddling",
+      "exit_code": 12,
+      "generated": 99,
+      "invariants": [
+        "NoStraddling"
+      ],
+      "mode": "proof",
+      "queued": 55,
+      "sha256": "9de6a56bda69213507a58bc35ee8e4ecdedfd03bc9f79c5102caa42c12a7fe32",
+      "state_count": 99,
+      "witness": "NoStraddling"
+    },
+    {
+      "case": "in-flight-refusal",
+      "exit_code": 12,
+      "generated": 729,
+      "invariants": [
+        "NoInFlightRefusal"
+      ],
+      "mode": "proof",
+      "queued": 195,
+      "sha256": "4931f257fd86e91b3c79f0928dfda8175b292a3ae5c3d934c3911c0b2cf35663",
+      "state_count": 665,
+      "witness": "NoInFlightRefusal"
+    },
+    {
+      "case": "read-committed",
+      "exit_code": 12,
+      "generated": 236,
+      "invariants": [
+        "NoRC"
+      ],
+      "mode": "proof",
+      "queued": 91,
+      "sha256": "786188e186c7fdf04c6b4184302b4122419912bbadaecc5fe8ef84fab67d4bb4",
+      "state_count": 224,
+      "witness": "NoRC"
+    },
+    {
+      "case": "repeatable-read",
+      "exit_code": 12,
+      "generated": 237,
+      "invariants": [
+        "NoRR"
+      ],
+      "mode": "proof",
+      "queued": 91,
+      "sha256": "86f4d3017eaf43f482c34987911274b1f5cf90c423439a8bdc2e3fc19213807f",
+      "state_count": 225,
+      "witness": "NoRR"
+    },
+    {
+      "case": "early-snapshot-comparison",
+      "exit_code": 12,
+      "generated": 2479,
+      "invariants": [
+        "NoEarlyCounterexample"
+      ],
+      "mode": "earlySnapshot",
+      "queued": 522,
+      "sha256": "9da450e91eac2e4c6e36b1bdf20437842457fc6d52737b7c52b62a24340b870a",
+      "state_count": 2143,
+      "witness": "NoEarlyCounterexample"
+    },
+    {
+      "case": "completed-replay-comparison",
+      "exit_code": 12,
+      "generated": 729,
+      "invariants": [
+        "NoCompletedCounterexample"
+      ],
+      "mode": "completedOnly",
+      "queued": 195,
+      "sha256": "8c563a548d8f799f50f3f407b5e9452be7fc0fa3d473c19f80e069dfdfd50e25",
+      "state_count": 665,
+      "witness": "NoCompletedCounterexample"
+    },
+    {
+      "case": "numeric-comparison",
+      "exit_code": 12,
+      "generated": 344,
+      "invariants": [
+        "NoNumericCounterexample"
+      ],
+      "mode": "numeric",
+      "queued": 121,
+      "sha256": "13ab9a2c94009429186864e34bb2f1cf1b171dfda9ce08d2e7566f7c999def25",
+      "state_count": 310,
+      "witness": "NoNumericCounterexample"
+    }
+  ],
+  "java": "openjdk version \"17.0.21.1\" 2026-11-17\nOpenJDK Runtime Environment (build 17.0.21.1+2-1-24.04.1-Ubuntu)\nOpenJDK 64-Bit Server VM (build 17.0.21.1+2-1-24.04.1-Ubuntu, mixed mode, sharing)\n",
+  "model_sha256": "cede48975585ffc6b8d7d11c1f955302ca4e46a4adbb600cb224a5bd14a5da1f",
+  "result": "PASS",
+  "tlc_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+}

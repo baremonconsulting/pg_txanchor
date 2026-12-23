@@ -4,6 +4,11 @@ All notable changes to `pg_txanchor` are documented in this file.
 
 The SQL version numbers below record development steps on `main`. The first experimental preview uses GitHub tag `v0.6.0-preview.1` and SQL extension version `0.6.0`. Published tags and release notes are listed on [GitHub Releases](https://github.com/baremonconsulting/pg_txanchor/releases).
 
+## Unreleased — laboratory qualification (SQL version 0.6.0)
+
+- Added the bounded TXA-23 application-table proof with genuine D5 writes, a fixed protected SELECT, an independent WAL and snapshot audit, and a separate finite TLA+ model. The laboratory receipt client retains its existing receipt/XID check.
+- The direct-profile qualification now runs the application stock and replay-barrier suites, their audit and the application model. [Evidence](evidence/TXA-23/result.md)
+
 ## v0.6.0-preview.1 — experimental preview
 
 The preview includes both the library changes and the 0.6.0 SQL interface recorded below. The historical headings use “unreleased” to describe the status of each development step at the time it was recorded. The preview is limited to the tested direct physical PostgreSQL 19.0 laboratory profile. [Scope and limitations](README.md#scope-and-limitations)

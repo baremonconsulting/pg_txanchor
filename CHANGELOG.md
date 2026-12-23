@@ -11,6 +11,7 @@ The SQL version numbers below record development steps on `main`. The first expe
 - Added final-tree repository verification, scope-based direct-profile CI decisions and checked runtime failure diagnostics.
 - The application DML laboratory uses a bounded primary WAL flush wait and retains decoded WAL evidence on capture-verification failures.
 - The application DML laboratory uses record-end WAL bounds at page and segment boundaries and retains the original insert positions for the independent audit.
+- The pipeline regression verifies the transaction boundary at a fastpath call using the server's `ReadyForQuery` status and an independent virtual-XID lock observation. It covers the implicit-block behavior of the pinned PostgreSQL release and the maintenance branch, same-transaction refusals, and capture of a fresh committed write.
 - Promotion fixtures request promotion without a long-lived SQL snapshot, then independently verify recovery completion. Waiting cases establish completed replay before disconnecting the standby and retain evidence of the promotion and native WAIT timing.
 
 ## v0.6.0-preview.1 — experimental preview

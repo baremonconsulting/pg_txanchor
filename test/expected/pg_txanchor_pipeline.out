@@ -708,12 +708,13 @@ SELECT :'pl_result' AS fastpath_own_transaction;
  arm=ARMED take=EXACT
 (1 row)
 
--- 18d. A call between a simple-protocol BEGIN and arm, and one before an
---      extended BEGIN in the same transaction, are effects before arm.  The
---      second needs messages that libpq cannot send: an Execute of a WITH HOLD
---      cursor portal from an earlier transaction reaches no hook and, without
---      a Sync, leaves its transaction open, so the FunctionCall and the BEGIN
---      join it.
+-- 18d. A call in a simple or extended explicit transaction before arm is an
+--      effect before arm.  A held portal executed without Sync also leaves an
+--      implicit transaction open for the following FunctionCall.  PostgreSQL
+--      can end that block at FunctionCall before the next extended BEGIN.
+--      The client verifies ReadyForQuery and the backend's virtual-XID lock,
+--      then checks the corresponding refusal or activation and rollback.
+--      A separate positive control verifies capture of a fresh committed write.
 \set pl_result `:pl_client fastpath-before-arm`
 SELECT :'pl_result' AS fastpath_before_arm;
                         fastpath_before_arm                         
@@ -721,11 +722,25 @@ SELECT :'pl_result' AS fastpath_before_arm;
  arm=UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS take=UNAVAILABLE:NO_TOKEN
 (1 row)
 
-\set pl_result `:pl_client fastpath-before-extended-begin`
-SELECT :'pl_result' AS fastpath_before_extended_begin;
-                   fastpath_before_extended_begin                   
+\set pl_result `:pl_client fastpath-before-arm-extended`
+SELECT :'pl_result' AS fastpath_before_arm_extended;
+                    fastpath_before_arm_extended                    
 --------------------------------------------------------------------
  arm=UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS take=UNAVAILABLE:NO_TOKEN
+(1 row)
+
+\set pl_result `:pl_client fastpath-before-extended-begin`
+SELECT :'pl_result' AS fastpath_before_extended_begin;
+   fastpath_before_extended_begin    
+-------------------------------------
+ boundary=VERIFIED rollback=VERIFIED
+(1 row)
+
+\set pl_result `:pl_client fastpath-before-extended-begin-commit`
+SELECT :'pl_result' AS fastpath_before_extended_begin_commit;
+ fastpath_before_extended_begin_commit 
+---------------------------------------
+ boundary=VERIFIED commit=EXACT
 (1 row)
 
 -- 18e. The API and the XID probe through PQfn are not controlled calls.  arm
@@ -836,9 +851,10 @@ SELECT id, op FROM txa_pl_libpq WHERE id >= 30 ORDER BY id;
  36 | pl-libpq-fastpath-36
  37 | pl-libpq-fastpath-37
  38 | pl-libpq-deferred-sync-38
+ 39 | fastpath fresh commit
  41 | FOLDED SIMPLE
  42 | FOLDED EXTENDED
-(9 rows)
+(10 rows)
 
 SELECT pg_catalog.lo_unlink(31031) AS pl_large_object_removed;
  pl_large_object_removed 

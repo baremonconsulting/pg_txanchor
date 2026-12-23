@@ -378,16 +378,21 @@ SELECT :'pl_result' AS fastpath_pending_result;
 \set pl_result `:pl_client fastpath-own-transaction`
 SELECT :'pl_result' AS fastpath_own_transaction;
 
--- 18d. A call between a simple-protocol BEGIN and arm, and one before an
---      extended BEGIN in the same transaction, are effects before arm.  The
---      second needs messages that libpq cannot send: an Execute of a WITH HOLD
---      cursor portal from an earlier transaction reaches no hook and, without
---      a Sync, leaves its transaction open, so the FunctionCall and the BEGIN
---      join it.
+-- 18d. A call in a simple or extended explicit transaction before arm is an
+--      effect before arm.  A held portal executed without Sync also leaves an
+--      implicit transaction open for the following FunctionCall.  PostgreSQL
+--      can end that block at FunctionCall before the next extended BEGIN.
+--      The client verifies ReadyForQuery and the backend's virtual-XID lock,
+--      then checks the corresponding refusal or activation and rollback.
+--      A separate positive control verifies capture of a fresh committed write.
 \set pl_result `:pl_client fastpath-before-arm`
 SELECT :'pl_result' AS fastpath_before_arm;
+\set pl_result `:pl_client fastpath-before-arm-extended`
+SELECT :'pl_result' AS fastpath_before_arm_extended;
 \set pl_result `:pl_client fastpath-before-extended-begin`
 SELECT :'pl_result' AS fastpath_before_extended_begin;
+\set pl_result `:pl_client fastpath-before-extended-begin-commit`
+SELECT :'pl_result' AS fastpath_before_extended_begin_commit;
 
 -- 18e. The API and the XID probe through PQfn are not controlled calls.  arm
 --      refuses and counts as an effect before the next arm, the XID probe

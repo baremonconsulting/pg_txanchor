@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -50,6 +51,20 @@ class DirectProfileTests(unittest.TestCase):
         (self.source / "fixture.txt").write_text("dirty")
         with self.assertRaises(RuntimeError):
             profile.pinned_tree(self.source, self.revision)
+
+    def test_source_manifest_detects_a_change_hidden_from_git_status(self):
+        self.git("update-index", "--assume-unchanged", "fixture.txt")
+        (self.source / "fixture.txt").write_text("different bytes\n")
+        profile.pinned_tree(self.source, self.revision)
+        manifest = self.root / "source.sha256"
+        manifest.write_text(profile.source_manifest(self.source, self.revision))
+        with self.assertRaises(RuntimeError):
+            profile.verify_snapshot(self.source, manifest)
+
+    def test_qualification_requires_its_entry_point_to_match_the_selected_checkout(self):
+        args = SimpleNamespace(source=self.source)
+        with self.assertRaisesRegex(RuntimeError, "selected source checkout"):
+            profile.qualification(args, None, None, {}, {})
 
     def test_failure_audit_is_never_pass(self):
         path = self.root / "audit.json"

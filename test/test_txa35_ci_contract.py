@@ -89,7 +89,7 @@ class ServerLogScanWorkflowTests(unittest.TestCase):
 
     def test_artifact_uploads_use_the_node24_release(self):
         uses = re.findall(r"(?m)^[ \t]+uses: actions/upload-artifact@([0-9a-f]{40})[ \t]+# (v\d+)$", self.ci)
-        self.assertEqual([(UPLOAD_ARTIFACT_V7, "v7")] * 3, uses)
+        self.assertEqual([(UPLOAD_ARTIFACT_V7, "v7")] * 4, uses)
         self.assertNotIn("upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02", self.ci)
 
     def test_rel_19_stable_runs_as_a_separate_non_blocking_job(self):

@@ -5,31 +5,36 @@ on:
     - cron: "43 6 * * 1"
   workflow_dispatch:
   pull_request:
-    paths:
-      - ".github/workflows/direct-profile.yml"
-      - "lab/verify_direct_profile.py"
-      - "lab/direct_client.py"
-      - "lab/*application*.py"
-      - "model/TXAnchorApplication.tla"
-      - "test/test_application_profile.py"
-      - "test/test_direct_profile.py"
   push:
     branches: [main]
-    paths:
-      - ".github/workflows/direct-profile.yml"
-      - "lab/verify_direct_profile.py"
-      - "lab/direct_client.py"
-      - "lab/*application*.py"
-      - "model/TXAnchorApplication.tla"
-      - "test/test_application_profile.py"
-      - "test/test_direct_profile.py"
 
 permissions:
   contents: read
 
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      full_required: ${{ steps.scope.outputs.full_required }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Determine the qualification scope
+        id: scope
+        env:
+          TXA_COMPARISON_BASE: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+        run: |
+          python3 -B lab/qualification_scope.py \
+            --revision "$(git rev-parse HEAD)" --base "$TXA_COMPARISON_BASE" \
+            --event "$GITHUB_EVENT_NAME" --github-output "$GITHUB_OUTPUT"
+
   qualify-direct-profile:
     name: qualify-direct-profile (REL_19_0)
+    needs: plan
+    if: ${{ needs.plan.outputs.full_required == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
@@ -84,3 +89,22 @@ jobs:
           name: pg-txanchor-direct-profile-evidence
           path: ${{ runner.temp }}/direct-profile/public/
           if-no-files-found: error
+
+  qualification-decision:
+    name: direct-profile-decision (REL_19_0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: [plan, qualify-direct-profile]
+    if: ${{ always() }}
+    steps:
+      - name: Determine the direct-profile result
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          FULL_REQUIRED: ${{ needs.plan.outputs.full_required }}
+          QUALIFICATION_RESULT: ${{ needs['qualify-direct-profile'].result }}
+        shell: bash
+        run: |
+          case "$PLAN_RESULT:$FULL_REQUIRED:$QUALIFICATION_RESULT" in
+            success:true:success|success:false:skipped) exit 0 ;;
+            *) echo "Required direct-profile qualification did not pass." >&2; exit 1 ;;
+          esac

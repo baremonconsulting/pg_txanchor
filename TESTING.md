@@ -11,6 +11,33 @@ shellcheck lab/*.sh
 
 The Python tests check the repository layout, the CI workflow, the lab scripts and the server log scan, among others. They need Python 3.11 or newer, Bash and Git. Tests that need `psycopg2` are skipped without it.
 
+### Verify the final publication candidate
+
+Before pushing the candidate, run the common repository verification in a
+fresh isolated checkout of its committed tree with Python 3.11 or newer,
+psycopg2 available in the system environment or a virtual environment,
+and ShellCheck. The runner isolates Python imports and refuses ignored
+files and untracked files, including old Python caches. Use the reviewed
+base of the change as the comparison revision.
+
+```bash
+revision=$(git rev-parse HEAD)
+base=$(git rev-parse origin/main)
+verification_parent=$(mktemp -d)
+python3 -B lab/verify_repository.py \
+    --revision "$revision" --base "$base" \
+    --root "$verification_parent/repository"
+(cd "$verification_parent/repository" && sha256sum --strict --check SHA256SUMS)
+```
+
+The command verifies source blob hashes, the comparison diff, repository
+tests, ShellCheck and public documentation and evidence. It requires a
+successful test run without skipped tests. The checksummed report records
+the exact commit, tree, base, source manifest and tool versions. CI runs
+the same command. Repeat it after every change to the committed candidate,
+including documentation and evidence changes. Review all affected callers
+and the complete final diff before publication.
+
 ### Shared TXA v2 token vectors
 
 [`test/data/token_vectors_v2.json`](test/data/token_vectors_v2.json) is the
@@ -79,15 +106,22 @@ CI runs both capture checks with `CLIENTS=32 TRANSACTIONS_PER_CLIENT=313`. The l
 
 ## 4. Full direct-profile qualification
 
-The [direct-profile workflow](.github/workflows/direct-profile.yml) runs the full
-laboratory qualification on a GitHub-hosted runner every Monday and on manual
-dispatch. A change to the entry point or its workflow also runs it on pull
-requests and pushes to `main`. The [same entry point](lab/verify_direct_profile.py)
+The [direct-profile workflow](.github/workflows/direct-profile.yml) starts
+on every pull request, push to `main`, Monday schedule and manual dispatch.
+Scheduled and manual runs always perform the complete qualification. On a
+pull request or push, the scope plan checks the exact tree against its base.
+Technical changes, unknown paths and unavailable comparison bases require
+the full suite. Ordinary documentation and retained data evidence changes
+can skip the full suite, and still run the pinned repository CI. The
+`direct-profile-decision (REL_19_0)` job succeeds only for a successful plan
+with a passing required qualification or a planned documentation-only skip.
+The [same entry point](lab/verify_direct_profile.py)
 runs the qualification locally, including an assertion-free production build,
 the separate replay-barrier build, the direct-protocol and candidate suites,
 the bounded application-table proof, the audited 20-seed matrix, the runtime
 suite and both TLC models. It records the exact
 source and binary identities and produces a checksummed evidence report.
+Run the complete qualification on technical publication candidates.
 See the [qualification command](lab/README.md#qualify-the-direct-profile).
 
 The individual suites used by the entry point remain available:

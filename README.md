@@ -54,7 +54,7 @@ The earlier results below apply to the revisions shown. To reproduce a run, use 
 | 0.6.0 full direct-profile qualification | All 15 phases passed, including 46 direct cases and the 20-seed candidate matrix with 33,037 outcomes. Zero false `SATISFIED`, zero false `DIVERGED` and zero eligible anchors refused. [Evidence](evidence/TXA-15/result.md) | Commit `97aa2dbd` |
 | Bounded application-table proof | 26 genuine writes, 20 protected reads, zero false `SATISFIED` or `DIVERGED`. Six invariants held over 2,184 distinct model states. The original 46-case receipt protocol also passed. [Evidence](evidence/TXA-23/result.md) | Commit `4aba53ea` |
 
-[CI](.github/workflows/ci.yml) runs on pushes to `main`, pull requests, Mondays and manual dispatch. It covers the repository tests, capture, token report, PGXS regression, replay, reference client and lineage. The [full direct-profile qualification](.github/workflows/direct-profile.yml) runs on Mondays and manual dispatch. It also runs on pull requests and pushes to `main` that change the workflow, `lab/verify_direct_profile.py` or `test/test_direct_profile.py`. [Testing](TESTING.md)
+[CI](.github/workflows/ci.yml) runs on pushes to `main`, pull requests, Mondays and manual dispatch. It covers the repository tests, capture, token report, PGXS regression, replay, reference client and lineage. The [direct-profile workflow](.github/workflows/direct-profile.yml) determines the qualification scope on every pull request and push to `main`. Technical changes require the full qualification, and ordinary documentation and data evidence changes can qualify with the pinned repository CI. Scheduled and manual runs always perform the full qualification. [Testing](TESTING.md)
 
 ## Scope and limitations
 

@@ -423,7 +423,8 @@ evidence checks.
 
 Use the same entry point as the scheduled direct-profile workflow to run the
 complete qualification against a clean, explicitly identified extension
-revision. It exports both source trees, builds stock PostgreSQL 19.0 without
+revision. Invoke the entry point from that revision's checkout. It exports
+both source trees, builds stock PostgreSQL 19.0 without
 assertions and a separate instrumented replay-barrier build, and installs the
 extension into their isolated prefixes. The stock build retains debug symbols
 for the seeded matrix. Supply the pinned PostgreSQL source checkout at
@@ -460,6 +461,24 @@ The workflow checks these exact files for confidentiality before uploading
 them. Hosted jobs retain these checked public summaries as artifacts, while
 their raw fixture output is discarded with the runner. A failed stage leaves
 a failure report and does not qualify the revision.
+
+Before publishing a technical change, run the complete qualification and
+the [final repository verification](../TESTING.md#verify-the-final-publication-candidate).
+The direct-profile workflow starts on every pull request and main push.
+Its scope plan uses the exact Git tree to require the complete suite for
+technical changes. A terminal decision job records whether the required
+qualification passed. Scheduled and manual runs always perform the full suite.
+
+An interrupted runtime case retains a structured diagnostic in
+`runtime-failure.json`. Its checked public summary includes the case, seed,
+last verified step, typed outcome, receipt comparison, observed fault and
+WAIT witness, elapsed times, deadline source and cleanup status when those
+observations are available. An invariant violation is a failure, missing
+required evidence is blocked, and an unexplained error retains its
+unclassified status. A failed server log scan also fails qualification.
+The raw receipt records, commands, fixture output and error details stay
+in the private run directory. Keep every attempt's report and the reason
+for repeating an exact revision.
 
 ## Validate TXA-23
 

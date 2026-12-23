@@ -46,7 +46,7 @@ class Txa1RepositoryContractTests(unittest.TestCase):
         self.assertNotIn("${{ runner.temp }}", ci)
         self.assertIn("$RUNNER_TEMP", ci)
         self.assertIn("libipc-run-perl", ci)
-        self.assertIn("python3 -m unittest discover", ci)
+        self.assertIn("python3 -B lab/verify_repository.py", ci)
         self.assertRegex(ci, r"(?m)^[ \t]+- uses: actions/checkout@[0-9a-f]{40}[ \t]+# v5$")
         self.assertNotIn("actions/checkout@v4", ci)
         self.assertIn("./lab/start_lab.sh", ci)

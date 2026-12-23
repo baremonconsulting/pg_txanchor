@@ -37,8 +37,12 @@ jobs:
       PG_SOURCE_COMMIT: ${{ matrix.pg_commit }}
       PRIMARY_PORT: "15491"
       STANDBY_PORT: "15492"
+      TXA_COMPARISON_BASE: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Configure isolated paths
         run: |
@@ -51,6 +55,7 @@ jobs:
           echo "TXA3_PUBLIC=$RUNNER_TEMP/txa3-lineage-public" >> "$GITHUB_ENV"
           echo "TXA44_CLIENT_ROOT=$RUNNER_TEMP/txa44-report-client" >> "$GITHUB_ENV"
           echo "TXA52_ROOT=$RUNNER_TEMP/txa52-checks" >> "$GITHUB_ENV"
+          echo "TXA_REPOSITORY_ROOT=$RUNNER_TEMP/txa-repository-verification" >> "$GITHUB_ENV"
           echo "UNQUALIFIED_SRC=$RUNNER_TEMP/postgresql-19-1" >> "$GITHUB_ENV"
           echo "UNQUALIFIED_BUILD=$RUNNER_TEMP/postgresql-19-1-build" >> "$GITHUB_ENV"
           echo "UNQUALIFIED_PREFIX=$RUNNER_TEMP/postgresql-19-1-prefix" >> "$GITHUB_ENV"
@@ -61,12 +66,31 @@ jobs:
           sudo apt-get install -y bison flex gdb libicu-dev libipc-run-perl libreadline-dev libssl-dev zlib1g-dev python3-psycopg2 shellcheck
 
       - name: Run repository contract tests
+        id: repository_verification
         run: |
-          python3 -m unittest discover -v -s test -p 'test_*.py'
-          shellcheck lab/*.sh
+          python3 -B lab/verify_repository.py \
+            --revision "$(git rev-parse HEAD)" --base "$TXA_COMPARISON_BASE" \
+            --root "$TXA_REPOSITORY_ROOT"
 
       - name: Check published evidence
-        run: python3 test/check_public_evidence.py
+        id: repository_public_evidence
+        if: always() && steps.repository_verification.outcome != 'skipped'
+        shell: bash
+        run: |
+          cd "$TXA_REPOSITORY_ROOT"
+          sha256sum --strict --check SHA256SUMS
+          files=()
+          for file in *; do files+=(--file "$PWD/$file"); done
+          cd "$GITHUB_WORKSPACE"
+          python3 test/check_public_evidence.py "${files[@]}"
+
+      - name: Upload checked repository verification
+        if: always() && steps.repository_public_evidence.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pg-txanchor-repository-verification${{ matrix.artifact_suffix }}
+          path: ${{ env.TXA_REPOSITORY_ROOT }}/
+          if-no-files-found: error
 
       - name: Build PostgreSQL 19
         run: |

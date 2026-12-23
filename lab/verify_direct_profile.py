@@ -9,7 +9,10 @@ import platform
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
+
+from runtime_diagnostics import PHASES, TRIAL_COUNT, public_failure_summary
 
 PG_COMMIT = "5c839a2a08b9b87a349be97371fac6c5a2873b10"
 PG_TAG = "REL_19_0"
@@ -61,10 +64,22 @@ def pinned_tree(source, revision):
     return output("git", "-C", source, "rev-parse", "HEAD^{tree}")
 
 
-def source_manifest(source):
-    paths = subprocess.check_output(["git", "-C", source, "ls-files", "-z"]).split(b"\0")
-    return "".join(f"{digest(source / os.fsdecode(path))}  {os.fsdecode(path)}\n"
-                   for path in paths if path)
+def source_manifest(source, revision=None):
+    """Hash the committed blobs, independently of the working tree and index."""
+    revision = revision if revision is not None else output("git", "-C", source, "rev-parse", "HEAD")
+    entries = subprocess.check_output(["git", "-C", source, "ls-tree", "-r", "-z", revision])
+    lines = []
+    for entry in entries.split(b"\0"):
+        if not entry:
+            continue
+        metadata, raw_path = entry.split(b"\t", 1)
+        mode, kind, identity = metadata.split()
+        path = os.fsdecode(raw_path)
+        if mode not in {b"100644", b"100755"} or kind != b"blob" or "\n" in path or "\r" in path:
+            raise RuntimeError("unsupported source manifest entry")
+        committed = subprocess.check_output(["git", "-C", source, "cat-file", "blob", identity])
+        lines.append(f"{hashlib.sha256(committed).hexdigest()}  {path}\n")
+    return "".join(lines)
 
 
 def snapshot(source, revision, target, env=None):
@@ -194,6 +209,67 @@ def single_record(path):
     return record
 
 
+def qualify_runtime(source, private, public, env, port, source_hash, postgres_hash):
+    directory = private / "tests/runtime"
+    manifest_path = public / "source.sha256"
+    diagnostic = None
+    runtime_exit_code = None
+    stage = "runtime"
+    scan_result = "NOT_AVAILABLE"
+    try:
+        try:
+            run(private / "runtime.log",
+                [sys.executable, "-B", "lab/verify_candidate_runtime.py", "--root", directory,
+                 "--port", port, "--seed", str(RUNTIME_SEED), "--source-manifest", manifest_path],
+                cwd=source, env=env)
+        except Exception as error:
+            if isinstance(error, subprocess.CalledProcessError):
+                runtime_exit_code = error.returncode
+            try:
+                path = directory / "runtime-failure.json"
+                if path.stat().st_size <= 65536:
+                    diagnostic = public_failure_summary(json.loads(path.read_text(encoding="utf-8")),
+                                                        RUNTIME_SEED, source_hash)
+            except (OSError, ValueError, KeyError, TypeError):
+                # The child may have stopped before it could retain its
+                # diagnostic. Keep the failed qualification in that case too.
+                pass
+            raise
+        finally:
+            if directory.exists():
+                try:
+                    scan_logs(source, private / "runtime-scan.log", directory, env)
+                except Exception:
+                    stage, scan_result = "server-log-scan", "FAIL"
+                    raise
+                scan_result = "PASS"
+        stage = "result-audit"
+        result = single_record(directory / "runtime-result.jsonl")
+        build = only_record(directory / "runtime-build.jsonl")
+        if (build["source_manifest_sha256"] != source_hash or build["postgres_sha256"] != postgres_hash):
+            raise RuntimeError("runtime used unexpected inputs")
+        if (result["load_exact"] != 64 or result["faults"] != TRIAL_COUNT or
+                result["counts"] != {kind: len(phases) for kind, phases in PHASES.items()}):
+            raise RuntimeError("runtime did not prove the configured workload")
+        write_json(public / "runtime.json", result)
+    except Exception as error:
+        blocked = (stage == "runtime" and scan_result != "FAIL" and
+                   isinstance(error, subprocess.CalledProcessError) and error.returncode == 2 and
+                   diagnostic is not None and diagnostic["result"] == "BLOCKED" and
+                   diagnostic["cleanup"] in {"complete", "not_started"})
+        failure = dict(result="BLOCKED" if blocked else "FAIL", seed=RUNTIME_SEED,
+                       stage=stage, server_log_scan=scan_result, diagnostic=diagnostic)
+        if runtime_exit_code is not None:
+            failure["runtime_exit_code"] = runtime_exit_code
+        if isinstance(error, subprocess.CalledProcessError):
+            failure["exit_code"] = error.returncode
+        write_json(public / "runtime-failure.json", failure)
+        if blocked:
+            raise QualificationBlocked("runtime reports incomplete evidence") from error
+        raise
+    return digest(directory / "runtime-result.jsonl")
+
+
 def qualification(args, private, public, manifest, report):
     env = local_environment()
     source_tree = pinned_tree(args.source, args.revision)
@@ -201,7 +277,8 @@ def qualification(args, private, public, manifest, report):
     if digest(args.tlc) != TLC_SHA256:
         raise RuntimeError("expected the pinned TLA+ tools JAR")
     manifest_path = public / "source.sha256"
-    manifest_path.write_text(source_manifest(args.source), encoding="utf-8")
+    manifest_path.write_text(source_manifest(args.source, args.revision), encoding="utf-8")
+    verify_snapshot(args.source, manifest_path)
     source_hash = digest(manifest_path)
     os_release = platform.freedesktop_os_release()
     import psycopg2
@@ -233,17 +310,18 @@ def qualification(args, private, public, manifest, report):
     tests.mkdir()
 
     def phase(name, action):
+        started = time.monotonic_ns()
+        last_verified = next(reversed(report["phases"]), None)
         report["phases"][name] = "RUNNING"
         print(f"{name}: START", flush=True)
         try:
             action()
-        except QualificationBlocked:
-            report["phases"][name] = "BLOCKED"
-            print(f"{name}: BLOCKED", flush=True)
-            raise
-        except BaseException:
-            report["phases"][name] = "FAIL"
-            print(f"{name}: FAIL", flush=True)
+        except BaseException as error:
+            result = "BLOCKED" if isinstance(error, QualificationBlocked) else "FAIL"
+            report["phases"][name] = result
+            report["failure"] = dict(phase=name, last_verified_phase=last_verified,
+                                     elapsed_ms=(time.monotonic_ns() - started) // 1_000_000)
+            print(f"{name}: {result}", flush=True)
             raise
         report["phases"][name] = "PASS"
         print(f"{name}: PASS", flush=True)
@@ -412,15 +490,11 @@ def qualification(args, private, public, manifest, report):
         report["audit_sha256"]["matrix"] = digest(path)
 
     phase("candidate-audit", matrix_audit)
-    phase("production-runtime", lambda: suite("runtime", "verify_candidate_runtime",
-          ["--seed", str(RUNTIME_SEED), *source_option]))
-    runtime = single_record(tests / "runtime/runtime-result.jsonl")
-    runtime_build = only_record(tests / "runtime/runtime-build.jsonl")
-    if (runtime_build["source_manifest_sha256"] != source_hash or
-            runtime_build["postgres_sha256"] != stock_hashes["postgres"]):
-        raise RuntimeError("runtime used unexpected inputs")
-    write_json(public / "runtime.json", runtime)
-    report["audit_sha256"]["runtime"] = digest(tests / "runtime/runtime-result.jsonl")
+    def production_runtime():
+        report["audit_sha256"]["runtime"] = qualify_runtime(
+            stock, private, public, stock_env, port, source_hash, stock_hashes["postgres"])
+
+    phase("production-runtime", production_runtime)
 
     def model(name, script, filename):
         run(private / f"{name}.log", [sys.executable, "-B", f"lab/{script}.py",

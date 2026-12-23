@@ -51,6 +51,15 @@ class DirectProfileTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             profile.pinned_tree(self.source, self.revision)
 
+    def test_source_manifest_detects_a_change_hidden_from_git_status(self):
+        self.git("update-index", "--assume-unchanged", "fixture.txt")
+        (self.source / "fixture.txt").write_text("different bytes\n")
+        profile.pinned_tree(self.source, self.revision)
+        manifest = self.root / "source.sha256"
+        manifest.write_text(profile.source_manifest(self.source, self.revision))
+        with self.assertRaises(RuntimeError):
+            profile.verify_snapshot(self.source, manifest)
+
     def test_failure_audit_is_never_pass(self):
         path = self.root / "audit.json"
         path.write_text('{"result": "FAIL"}')

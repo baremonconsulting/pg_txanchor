@@ -16,8 +16,11 @@ its scheduled time.  A monitor samples both servers every MONITOR_S seconds with
 privileged connections, and a bystander without privileges opens a fresh connection to
 the standby every BYSTANDER_S seconds, as another application would.
 
-Two arms are controls that must fail particular checks of the audit: "no-gate" reads
-without the gate, and "writer-held" keeps the writer connection until its read ends.
+Three arms are controls that must fail particular checks of the audit.  "unbounded" is
+the comparison arm: it receives the arrivals of "paused" under the same stall and budget,
+without the limits on active waits and the queue.  "no-gate" also reads without the gate,
+with a longer budget, until the standby runs out of connections.  "writer-held" keeps the
+writer connection until its read ends.
 """
 
 import hashlib
@@ -82,8 +85,9 @@ def plan():
     paused = dict(stall="pause", rate=10.0, duration_s=60.0, stall_from_s=10.0, stall_to_s=40.0,
                   delay_ms=0, limit=8, queue_limit=16, budget_s=5.0, reserve_s=1.0, hold_writer=False)
     slowed = dict(paused, stall="delay", duration_s=40.0, stall_from_s=0.0, stall_to_s=40.0, delay_ms=2000)
+    bounded = dict(paused, name="paused", seed=27001, role="bounded")
     return [
-        dict(paused, name="paused", seed=27001, role="bounded"),
+        bounded,
         # The standby applies each COMMIT about D after it whatever the gate does, so time in the
         # queue overlaps the delay and a request stays about D in the gate.  The gate holds
         # rate * D requests and turns requests away above (limit + queue_limit) / D per second.
@@ -94,6 +98,9 @@ def plan():
         # so that the waiting reads can reach the standby's connection limit.
         dict(paused, name="no-gate", seed=27004, role="control", limit=None, queue_limit=0, budget_s=30.0),
         dict(paused, name="writer-held", seed=27005, role="control", hold_writer=True),
+        # The comparison of O2 in the validation plan: the paused arm's arrivals (same seed), stall
+        # and budget, without the limits on active waits and the queue.
+        dict(bounded, name="unbounded", role="control", limit=None, queue_limit=0),
     ]
 
 

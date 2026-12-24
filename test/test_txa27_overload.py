@@ -234,14 +234,23 @@ class ScheduleTests(unittest.TestCase):
 class PlanTests(unittest.TestCase):
     def test_every_arm_names_its_stall_rate_gate_and_budget(self):
         arms = driver.plan()
-        self.assertEqual(["paused", "slow-under", "slow-over", "no-gate", "writer-held"],
+        self.assertEqual(["paused", "slow-under", "slow-over", "no-gate", "writer-held", "unbounded"],
                          [arm["name"] for arm in arms])
         for arm in arms:
             with self.subTest(arm=arm["name"]):
                 self.assertIn(arm["stall"], ("pause", "delay"))
                 self.assertGreater(arm["rate"], 0)
                 self.assertGreater(arm["budget_s"], arm["reserve_s"])
-                self.assertEqual(len({a["seed"] for a in arms}), len(arms))
+        # Only the comparison arm repeats a seed: the paused arm's, for the same arrivals.
+        self.assertEqual(len({a["seed"] for a in arms}), len(arms) - 1)
+
+    def test_the_comparison_differs_from_the_paused_arm_only_in_its_limits(self):
+        arms = {arm["name"]: arm for arm in driver.plan()}
+        paused, unbounded = arms["paused"], arms["unbounded"]
+        self.assertEqual((None, 0), (unbounded["limit"], unbounded["queue_limit"]))
+        self.assertEqual("control", unbounded["role"])
+        same = {key: value for key, value in paused.items() if key not in ("name", "role", "limit", "queue_limit")}
+        self.assertEqual(same, {key: unbounded[key] for key in same})
 
     def test_the_controls_differ_from_the_paused_arm_in_one_respect(self):
         arms = {arm["name"]: arm for arm in driver.plan()}
@@ -904,6 +913,39 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual([], audit.judge(arm, findings))
         self.assertEqual(["control did not fail writer-backend-beyond-capture"], audit.judge(arm, findings[:1]))
         self.assertEqual(["false-satisfied: c"], audit.judge(arm, findings + [("false-satisfied", "c")]))
+
+    def test_the_comparison_without_limits_expects_the_waits_to_grow(self):
+        self.assertEqual({"gate-over-limit", "server-waits-over-limit", "server-backends-over-limit"},
+                         audit.CONTROL_FAILURES["unbounded"])
+
+    def test_the_comparison_needs_the_same_arrivals_as_the_paused_arm(self):
+        metas = [dict(tag="r1-paused", repetition=1, arm=dict(name="paused"), schedule_sha="a"),
+                 dict(tag="r1-unbounded", repetition=1, arm=dict(name="unbounded"), schedule_sha="a"),
+                 dict(tag="r2-paused", repetition=2, arm=dict(name="paused"), schedule_sha="b"),
+                 dict(tag="r2-unbounded", repetition=2, arm=dict(name="unbounded"), schedule_sha="c")]
+        self.assertEqual(["r2-unbounded arrivals differ from r2-paused"], audit.paired_arrivals(metas))
+        self.assertEqual([], audit.paired_arrivals(metas[:2]))
+
+    def test_the_comparison_may_differ_only_in_the_limits(self):
+        paused = dict(name="paused", role="bounded", limit=8, queue_limit=16, budget_s=5.0)
+        metas = [dict(tag="r1-paused", repetition=1, arm=paused, schedule_sha="a"),
+                 dict(tag="r1-unbounded", repetition=1, schedule_sha="a",
+                      arm=dict(paused, name="unbounded", role="control", limit=None, queue_limit=0, budget_s=30.0))]
+        self.assertEqual(["r1-unbounded differs from r1-paused in more than the limits"],
+                         audit.paired_arrivals(metas))
+        metas[1]["arm"]["budget_s"] = 5.0
+        self.assertEqual([], audit.paired_arrivals(metas))
+
+    def test_the_comparison_needs_its_paused_arm(self):
+        metas = [dict(tag="r1-unbounded", repetition=1, arm=dict(name="unbounded"), schedule_sha="a")]
+        self.assertEqual(["r1-unbounded has no paused arm to compare with"], audit.paired_arrivals(metas))
+
+    def test_the_comparison_reports_both_arms_side_by_side(self):
+        arms = {"r1-paused": dict(server_max_waits=8, outcomes=dict(SATISFIED=3)),
+                "r1-unbounded": dict(server_max_waits=40, outcomes=dict(SATISFIED=5))}
+        pairs = audit.comparison(arms)
+        self.assertEqual(8, pairs["r1"]["paused"]["server_max_waits"])
+        self.assertEqual(40, pairs["r1"]["unbounded"]["server_max_waits"])
 
     def test_the_no_gate_control_expects_the_exhaustion_of_the_standby(self):
         self.assertEqual({"gate-over-limit", "server-waits-over-limit", "server-backends-over-limit",

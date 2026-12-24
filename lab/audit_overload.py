@@ -8,7 +8,9 @@ found by pg_walinspect on the writer and with the server logs.
 
 Every arm is checked by every check.  A bounded arm passes only without findings.  A
 control arm must produce findings of exactly the codes listed in CONTROL_FAILURES, at
-least one of each, and nothing else: that shows that those checks can fail.
+least one of each, and nothing else: that shows that those checks can fail.  The control
+"unbounded" is also the comparison of O2: it must have the arrivals, stall and budget of
+the paused arm of its repetition, and the summary puts the two side by side.
 
 Exit status: 0 for PASS, 1 for FAIL, 2 when the evidence cannot be read.
 """
@@ -34,10 +36,17 @@ CONTROL_FAILURES = {
     "no-gate": {"gate-over-limit", "server-waits-over-limit", "server-backends-over-limit",
                 "refused-connections", "bystander", "server-log"},
     "writer-held": {"writer-held", "writer-backend-beyond-capture"},
+    "unbounded": {"gate-over-limit", "server-waits-over-limit", "server-backends-over-limit"},
 }
-# Every arm of the driver's plan.  Only a run of all of them, both controls included, can PASS;
+# Every arm of the driver's plan.  Only a run of all of them, the controls included, can PASS;
 # a clean run of a subset is PARTIAL.
-REQUIRED_ARMS = ("paused", "slow-under", "slow-over", "no-gate", "writer-held")
+REQUIRED_ARMS = ("paused", "slow-under", "slow-over", "no-gate", "writer-held", "unbounded")
+# The comparison of O2: "unbounded" repeats the arrivals, stall and budget of "paused" and may
+# differ from it only in these keys.
+PAIR_MAY_DIFFER = ("name", "role", "limit", "queue_limit")
+COMPARED = ("arrivals", "outcomes", "gate_max_active", "gate_max_queued", "server_max_waits",
+            "server_max_reader_backends", "server_max_writer_backends", "server_max_reader_clients",
+            "arrival_to_answer_s", "queue_wait_s", "bystander")
 SLOT_REFUSAL = re.compile(r"remaining connection slots are reserved|sorry, too many clients already")
 SEVERE = re.compile(r"(?:^|\s)(WARNING|ERROR|FATAL|PANIC):  ")
 EXPECTED_SETTINGS = {
@@ -500,6 +509,37 @@ def judge(arm, findings):
     return problems
 
 
+def paired_arrivals(metas):
+    """Problems of the comparison: each "unbounded" arm must get the arrivals of the "paused"
+    arm of its repetition and differ from it only in the limits."""
+    by_tag = {meta["tag"]: meta for meta in metas}
+    problems = []
+    for meta in metas:
+        if meta["arm"]["name"] != "unbounded":
+            continue
+        partner = by_tag.get(f"r{meta['repetition']}-paused")
+        if partner is None:
+            problems.append(f"{meta['tag']} has no paused arm to compare with")
+            continue
+        if (meta["schedule_sha"], meta.get("arrivals")) != (partner["schedule_sha"], partner.get("arrivals")):
+            problems.append(f"{meta['tag']} arrivals differ from {partner['tag']}")
+        kept = [{key: value for key, value in arm.items() if key not in PAIR_MAY_DIFFER}
+                for arm in (meta["arm"], partner["arm"])]
+        if kept[0] != kept[1]:
+            problems.append(f"{meta['tag']} differs from {partner['tag']} in more than the limits")
+    return problems
+
+
+def comparison(arms):
+    """The paused arm and the arm without limits side by side, per repetition."""
+    pairs = {}
+    for tag, summary in arms.items():
+        repetition, _, name = tag.partition("-")
+        if name in ("paused", "unbounded"):
+            pairs.setdefault(repetition, {})[name] = {key: summary[key] for key in COMPARED if key in summary}
+    return pairs
+
+
 def audit(path):
     root = Path(path)
     plan = json.loads((root / "o2-plan.json").read_text())
@@ -535,6 +575,8 @@ def audit(path):
         summary["arms"][tag] = dict(arm.summary(), role=meta["arm"]["role"],
                                     findings=sorted({code for code, _ in findings}),
                                     problems=len(arm_problems))
+    problems += paired_arrivals(metas)
+    summary["comparison"] = comparison(summary["arms"])
     complete = {arm["name"] for arm in plan["plan"]} >= set(REQUIRED_ARMS)
     summary["result"] = "FAIL" if problems or not metas else "PASS" if complete else "PARTIAL"
     summary["problems"] = len(problems)

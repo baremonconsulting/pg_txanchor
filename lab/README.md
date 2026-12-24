@@ -571,12 +571,16 @@ the `WAIT` limit. The writer connection closes once the token is taken. An
 admitted read keeps its own direct connection until the result is released.
 There is no pooling.
 
-One repetition runs five arms. `paused` pauses replay for 30 seconds of a
+One repetition runs six arms. `paused` pauses replay for 30 seconds of a
 60-second window. `slow-under` and `slow-over` delay replay with
 `recovery_min_apply_delay` at a rate below and well above the gate's
-capacity of `(limit + queue_limit) / delay` reads per second. The controls
-`no-gate` and `writer-held` remove the gate or keep the writer connection
-until the read ends; each must fail exactly its listed checks. A sampler
+capacity of `(limit + queue_limit) / delay` reads per second. `unbounded`
+is the comparison arm: it receives the same arrivals as `paused`, with the
+same pause and budget, but without the limits on active waits and the
+queue. The controls `no-gate` and `writer-held` remove the gate with a
+longer budget, until the standby runs out of connections, or keep the
+writer connection until the read ends. `unbounded`, `no-gate` and
+`writer-held` must each fail exactly their listed checks. A sampler
 records the waits, backends and replay position of both servers, and a
 bystander probes the standby.
 
@@ -584,8 +588,10 @@ The audit reads only the evidence files. It recomputes the seeded schedules
 and replays the gate's event log. It checks the bounds on the gate and on
 the standby, the budget, the release of writer resources, one connection
 per read, every `SATISFIED` read against the receipt in its snapshot, the
-genuine COMMIT and later replay, and the server logs. Only a run of all
-five arms can pass; a clean run of fewer arms is reported as `PARTIAL`.
+genuine COMMIT and later replay, and the server logs. It checks that
+`unbounded` differs from `paused` only in those limits and reports the two
+side by side. Only a run of all six arms can pass; a clean run of fewer
+arms is reported as `PARTIAL`.
 The budget does not cover capture: the summary reports the time from the
 gate and from the arrival to the answer.
 

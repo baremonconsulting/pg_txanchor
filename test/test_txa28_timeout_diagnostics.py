@@ -66,9 +66,8 @@ T0 = datetime(2026, 12, 24, 23, 0, 0, tzinfo=timezone.utc)
 
 
 def sql_error(code):
-    error = Error("stand-in")
-    error.pgcode = code
-    return error
+    # psycopg2.Error.pgcode is read-only; a subclass supplies the code.
+    return type("StandInError", (Error,), {"pgcode": code})("stand-in")
 
 
 class FakeCursor:
@@ -477,6 +476,13 @@ class ClientHookTests(unittest.TestCase):
         self.assertEqual("TIMEOUT", self.read(instance).outcome)
         self.assertIsNone(instance._waited)
         self.assertEqual([client.WAIT_SQL], instance.connection_stub.statements)
+
+    def test_a_session_built_without_init_still_reads(self):
+        # Laboratory tests build sessions with __new__; the hook must not need __init__.
+        instance = session(None)
+        del instance._waited
+        del instance._diagnostics
+        self.assertEqual("TIMEOUT", self.read(instance).outcome)
 
     def test_clients_pass_their_diagnostics_to_new_sessions(self):
         recorder = Recorder()

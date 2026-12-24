@@ -127,10 +127,13 @@ class DirectClient:
 
 
 class DirectSession:
+    # Off unless the client passes diagnostics; see _report_timeout.
+    _diagnostics = None
+    _waited = None
+
     def __init__(self, authority_file, connection, endpoint, declaration, writer, *, diagnostics=None):
         self._authority_file = authority_file
         self._diagnostics = diagnostics
-        self._waited = None
         self._connection = self._original = connection
         self._endpoint = endpoint
         self._database = declaration.database

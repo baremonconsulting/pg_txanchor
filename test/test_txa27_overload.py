@@ -257,11 +257,17 @@ class PlanTests(unittest.TestCase):
                          (held["limit"], held["queue_limit"], held["budget_s"]))
 
     def test_the_slowed_arms_sit_on_both_sides_of_the_capacity(self):
+        # The standby applies each COMMIT about D after it, whatever happens in the gate, so a
+        # request stays about D in the gate: queue time overlaps the delay.  The gate then holds
+        # rate * D requests, and rejects only when that exceeds limit + queue_limit.
         arms = {arm["name"]: arm for arm in driver.plan()}
-        for name, factor in (("slow-under", 0.5), ("slow-over", 2.0)):
-            arm = arms[name]
-            capacity = arm["limit"] / (arm["delay_ms"] / 1000)
-            self.assertAlmostEqual(factor, arm["rate"] / capacity)
+        under, over = arms["slow-under"], arms["slow-over"]
+        self.assertEqual(under["delay_ms"], over["delay_ms"])
+        self.assertAlmostEqual(0.5 * under["limit"], under["rate"] * under["delay_ms"] / 1000)
+        self.assertAlmostEqual(2.0 * (over["limit"] + over["queue_limit"]), over["rate"] * over["delay_ms"] / 1000)
+        for arm in (under, over):
+            # An admitted read can always wait out the delay within its budget.
+            self.assertLessEqual(arm["delay_ms"] / 1000, arm["budget_s"] - arm["reserve_s"])
 
 
 class FakeSession:
@@ -415,6 +421,9 @@ audit = load("audit_overload")
 TINY = dict(name="paused", role="bounded", stall="pause", rate=6.0, duration_s=8.0, stall_from_s=3.0,
             stall_to_s=5.0, delay_ms=0, limit=2, queue_limit=2, budget_s=1.0, reserve_s=0.2,
             hold_writer=False, seed=5)
+SLOW_UNDER = dict(TINY, name="slow-under", stall="delay", rate=2.0, duration_s=8.0, stall_from_s=0.0,
+                  stall_to_s=8.0, delay_ms=500, seed=6)
+SLOW_OVER = dict(SLOW_UNDER, name="slow-over", rate=16.0, seed=7)
 READER_SETTINGS = [["hot_standby_feedback", "off", None], ["max_connections", "100", None],
                    ["max_standby_archive_delay", "30000", "ms"], ["max_standby_streaming_delay", "120000", "ms"],
                    ["recovery_min_apply_delay", "0", "ms"], ["reserved_connections", "0", None],
@@ -431,7 +440,11 @@ def simulate(arm, repetition=1):
     import heapq
     from collections import deque
     schedule = audit.poisson_schedule(arm["rate"], arm["duration_s"], arm["seed"] + 1000 * repetition)
-    paused, resumed = arm["stall_from_s"] + 0.01, arm["stall_to_s"] + 0.01
+    delay = arm["delay_ms"] / 1000 if arm["stall"] == "delay" else None
+    if delay is None:
+        paused, resumed = arm["stall_from_s"] + 0.01, arm["stall_to_s"] + 0.01
+    else:
+        paused = resumed = float("inf")
     tag = f"r{repetition}-{arm['name']}"
     records, heap, events = [], [], []
     for index, offset in enumerate(schedule, 1):
@@ -444,7 +457,11 @@ def simulate(arm, repetition=1):
                                  dict(phase="captured", t=offset + 0.011, request=name, token=record["token"],
                                       xid=record["xid"])]
         visible = record["captured"] + 0.002
-        record["covered"] = resumed + 0.001 if paused <= visible < resumed else visible
+        if delay is not None:
+            # The standby applies the COMMIT the delay after the commit, just before the token.
+            record["covered"] = record["captured"] - 0.001 + delay
+        else:
+            record["covered"] = resumed + 0.001 if paused <= visible < resumed else visible
         records.append(record)
         heapq.heappush(heap, (record["submitted"], 1, "arrive", index))
     active, queue = 0, deque()
@@ -518,9 +535,7 @@ def simulate(arm, repetition=1):
     ended = max(r.get("left", r["finished"]) for r in records) + 0.01
 
     def replay(t):
-        if paused <= t < resumed:
-            t = paused
-        return max([r["end"] for r in records if r["captured"] + 0.002 <= t] + [0x100000])
+        return max([r["end"] for r in records if r["covered"] <= t] + [0x100000])
 
     samples = []
     for step in range(int(ended * 10) + 5):
@@ -537,12 +552,14 @@ def simulate(arm, repetition=1):
     for record in records:
         for key in ("covered", "end", "wait_started", "wait_finished"):
             record.pop(key, None)
+    marks = [dict(event="pause", requested=arm["stall_from_s"], confirmed=paused),
+             dict(event="resume", requested=arm["stall_to_s"], confirmed=resumed)] if delay is None else []
+    delayed = [[name, str(arm["delay_ms"]), unit] if name == "recovery_min_apply_delay" else [name, setting, unit]
+               for name, setting, unit in READER_SETTINGS]
     meta = dict(tag=tag, repetition=repetition, arm=arm, reader="reader", t0_wall=0.0,
                 schedule_sha=audit.schedule_sha(schedule), arrivals=len(schedule), dispatched=list(schedule),
-                marks=[dict(event="pause", requested=arm["stall_from_s"], confirmed=paused),
-                       dict(event="resume", requested=arm["stall_to_s"], confirmed=resumed)],
-                failures=[], sampler_failure=None, ended=ended,
-                settings_before=dict(reader=READER_SETTINGS, writer=WRITER_SETTINGS),
+                marks=marks, failures=[], sampler_failure=None, ended=ended,
+                settings_before=dict(reader=delayed, writer=WRITER_SETTINGS),
                 settings_after=dict(reader=READER_SETTINGS, writer=WRITER_SETTINGS),
                 start_lsn="0/100000", logs_before=dict(writer=0, reader=0), logs_after=dict(writer=0, reader=0))
     commits = [[str(1000 + r["index"]), text_lsn(0x100000 + r["index"] * 0x100 - 0x20),
@@ -606,6 +623,41 @@ class AuditTests(unittest.TestCase):
         for outcome in ("SATISFIED", "TIMEOUT", "REJECTED"):
             self.assertGreater(outcomes.get(outcome, 0), 0, outcomes)
         self.assertEqual(2, summary["arms"]["r1-paused"]["server_max_waits"])
+
+    def test_a_simulated_slow_arm_under_capacity_is_clean(self):
+        evidence = simulate(SLOW_UNDER)
+        summary, problems = self.audit_of(evidence)
+        self.assertEqual([], problems)
+        arm = summary["arms"]["r1-slow-under"]
+        self.assertEqual({"SATISFIED"}, set(arm["outcomes"]))
+        self.assertEqual(round((SLOW_UNDER["limit"] + SLOW_UNDER["queue_limit"]) / 0.5, 3), arm["capacity_per_s"])
+
+    def test_a_simulated_slow_arm_over_capacity_is_clean(self):
+        evidence = simulate(SLOW_OVER)
+        summary, problems = self.audit_of(evidence)
+        self.assertEqual([], problems)
+        outcomes = summary["arms"]["r1-slow-over"]["outcomes"]
+        self.assertGreater(outcomes.get("REJECTED", 0), 0, outcomes)
+        self.assertGreater(outcomes.get("SATISFIED", 0), 0, outcomes)
+        # Queued reads wait in the gate while the standby delays their commit, so many of them
+        # wait less than the delay in WAIT itself, and none ends sooner than the delay.
+        satisfied = self.records(evidence, "SATISFIED")
+        self.assertTrue(any(r["queued_s"] > 0.25 for r in satisfied))
+        self.assertTrue(all(r["finished"] - r["captured"] >= 0.5 for r in satisfied))
+
+    def test_a_read_satisfied_before_the_delay_ran_out(self):
+        evidence = simulate(SLOW_UNDER)
+        record = self.records(evidence, "SATISFIED")[3]
+        early = record["captured"] + 0.1
+        record.update(finished=early, released=early)
+        self.assert_finds(evidence, "stall-not-effective", "check_stall")
+
+    def test_a_slow_arm_over_capacity_whose_waits_never_reach_the_limit(self):
+        evidence = simulate(SLOW_OVER)
+        for sample in evidence["samples"]["samples"]:
+            if sample["node"] == "reader":
+                sample["waiting"] = sample["waiting"][:SLOW_OVER["limit"] - 1]
+        self.assert_finds(evidence, "server-waits-unseen", "check_server_bound")
 
     def test_the_gate_replay_follows_a_real_gate_through_expiry(self):
         gate = AdmissionGate(limit=1, queue_limit=2)

@@ -222,6 +222,8 @@ class Arm:
             self.find("server-waits-unseen", f"at most {seen} waits seen during the pause, limit {self.limit}")
         if self.arm["stall"] == "delay" and not any(s["waiting"] for s in self.reader):
             self.find("server-waits-unseen", "no wait seen while replay was delayed")
+        if self.arm["name"] == "slow-over" and seen < self.limit:
+            self.find("server-waits-unseen", f"at most {seen} waits seen above capacity, limit {self.limit}")
 
     # --- C4: the budget --------------------------------------------------------------------
     def check_budget(self):
@@ -351,11 +353,16 @@ class Arm:
                 if paused + 0.2 <= sample["t"] <= resumed - 0.2 and sample["pause"] != "paused":
                     self.find("stall-not-effective", f"replay {sample['pause']} at {sample['t']}")
         else:
-            waits = [phase(r, "wait_finished")["t"] - phase(r, "wait_started")["t"] for r in self.requests
-                     if r["outcome"] == "SATISFIED" and phase(r, "wait_started") and phase(r, "wait_finished")]
-            median = quantile(waits, 0.5)
-            if median is None or median < 0.5 * arm["delay_ms"] / 1000:
-                self.find("stall-not-effective", f"median wait of satisfied reads {median} s")
+            # The standby applies a COMMIT no sooner than D after it, so no read of that commit can
+            # be satisfied sooner.  Time in the queue overlaps the delay, so WAIT alone may be short.
+            delay = arm["delay_ms"] / 1000
+            satisfied = [r for r in self.requests if r["outcome"] == "SATISFIED"]
+            if not satisfied:
+                self.find("stall-not-effective", "no read was satisfied while replay was delayed")
+            for record in satisfied:
+                if record["finished"] - record["captured"] < 0.5 * delay:
+                    self.find("stall-not-effective", f"{record['request']} satisfied "
+                                                     f"{record['finished'] - record['captured']:.3f} s after its commit")
             if arm["name"] == "slow-under":
                 for record in self.requests:
                     if record["outcome"] != "SATISFIED":
@@ -429,7 +436,7 @@ class Arm:
             gate_to_answer_s=dict(p50=quantile(spent, 0.5), p95=quantile(spent, 0.95), max=max(spent, default=None)),
             capture_s=dict(p50=quantile(captures, 0.5), p99=quantile(captures, 0.99)),
             satisfied_per_s=round(satisfied / self.arm["duration_s"], 3),
-            capacity_per_s=(round(self.arm["limit"] / (self.arm["delay_ms"] / 1000), 3)
+            capacity_per_s=(round((self.arm["limit"] + self.arm["queue_limit"]) / (self.arm["delay_ms"] / 1000), 3)
                             if self.arm["stall"] == "delay" and self.arm["limit"] else None),
             bystander=dict(ok=sum(1 for p in self.bystander if p.get("ok")), total=len(self.bystander)),
             series=self.series())

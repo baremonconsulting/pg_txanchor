@@ -81,12 +81,15 @@ def plan():
     """The arms of one repetition.  Rates are arrivals per second, times are seconds."""
     paused = dict(stall="pause", rate=10.0, duration_s=60.0, stall_from_s=10.0, stall_to_s=40.0,
                   delay_ms=0, limit=8, queue_limit=16, budget_s=5.0, reserve_s=1.0, hold_writer=False)
-    slowed = dict(paused, stall="delay", duration_s=40.0, stall_from_s=0.0, stall_to_s=40.0, delay_ms=1000)
+    slowed = dict(paused, stall="delay", duration_s=40.0, stall_from_s=0.0, stall_to_s=40.0, delay_ms=2000)
     return [
         dict(paused, name="paused", seed=27001, role="bounded"),
-        # Capacity of the gate at a replay delay D is limit / D reads per second.
-        dict(slowed, name="slow-under", seed=27002, role="bounded", rate=4.0),
-        dict(slowed, name="slow-over", seed=27003, role="bounded", rate=16.0),
+        # The standby applies each COMMIT about D after it whatever the gate does, so time in the
+        # queue overlaps the delay and a request stays about D in the gate.  The gate holds
+        # rate * D requests and turns requests away above (limit + queue_limit) / D per second.
+        # slow-under keeps rate * D at half the limit, slow-over at twice limit + queue_limit.
+        dict(slowed, name="slow-under", seed=27002, role="bounded", rate=2.0),
+        dict(slowed, name="slow-over", seed=27003, role="bounded", rate=24.0),
         # The control without a gate keeps the 30 s WAIT limit of the TXA-8 waiting-read pair,
         # so that the waiting reads can reach the standby's connection limit.
         dict(paused, name="no-gate", seed=27004, role="control", limit=None, queue_limit=0, budget_s=30.0),

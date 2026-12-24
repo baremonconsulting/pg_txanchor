@@ -411,23 +411,32 @@ class O2:
         if arm["stall"] == "pause":
             controller = threading.Thread(target=self.control_stall, args=(arm, t0, marks, failures), daemon=True)
             controller.start()
-        submitted = []
-        with ThreadPoolExecutor(max_workers=MAX_INFLIGHT) as pool:
-            futures = []
-            for index, offset in enumerate(schedule, 1):
-                time.sleep(max(0.0, t0 + offset - time.monotonic()))
-                submitted.append(round(time.monotonic() - t0, 6))
-                futures.append(pool.submit(runner.run, index, request_id(repetition, arm["name"], index), offset))
-            records = [future.result() for future in futures]
-        if controller is not None:
-            controller.join(SETTLE_LIMIT_S)
-            require(not controller.is_alive(), "the stall controller did not finish")
-        ended = round(time.monotonic() - t0, 6)
-        if arm["stall"] == "delay":
-            self.set_delay(0)
-        self.settle()
-        sampler.stop.set()
-        sampler.join(10)
+        submitted, records = [], []
+        try:
+            with ThreadPoolExecutor(max_workers=MAX_INFLIGHT) as pool:
+                futures = []
+                for index, offset in enumerate(schedule, 1):
+                    time.sleep(max(0.0, t0 + offset - time.monotonic()))
+                    submitted.append(round(time.monotonic() - t0, 6))
+                    futures.append(pool.submit(runner.run, index, request_id(repetition, arm["name"], index), offset))
+                records = [future.result() for future in futures]
+            if controller is not None:
+                controller.join(SETTLE_LIMIT_S)
+                require(not controller.is_alive(), "the stall controller did not finish")
+            ended = round(time.monotonic() - t0, 6)
+            if arm["stall"] == "delay":
+                self.set_delay(0)
+            self.settle()
+        finally:
+            # Keep what the arm produced even when it fails: a failed run is evidence too.
+            sampler.stop.set()
+            sampler.join(10)
+            # The gate keeps monotonic seconds; the evidence keeps them relative to the arm's start.
+            self.evidence.save("o2-gate", dict(tag=tag, events=[dict(event, t=round(event["t"] - t0, 6))
+                                                                for event in gate.events]))
+            self.evidence.save("o2-samples", dict(tag=tag, samples=sampler.samples, bystander=sampler.bystander))
+            for record in records:
+                self.evidence.save("o2-requests", dict(record, tag=tag))
         after = self.settings()
         commits = [list(row) for row in query(self.watch, COMMITS_SQL, start_lsn)]
         self.evidence.save("o2-arms", dict(
@@ -436,13 +445,7 @@ class O2:
             sampler_failure=sampler.failure, ended=ended, settings_before=before, settings_after=after,
             start_lsn=start_lsn, logs_before=logs_before, logs_after=self.log_sizes(),
             libpq=psycopg2.extensions.libpq_version(), psycopg2=psycopg2.__version__))
-        # The gate keeps monotonic seconds; the evidence keeps them relative to the arm's start.
-        self.evidence.save("o2-gate", dict(tag=tag, events=[dict(event, t=round(event["t"] - t0, 6))
-                                                            for event in gate.events]))
-        self.evidence.save("o2-samples", dict(tag=tag, samples=sampler.samples, bystander=sampler.bystander))
         self.evidence.save("o2-commits", dict(tag=tag, commits=commits))
-        for record in records:
-            self.evidence.save("o2-requests", dict(record, tag=tag))
         # Progress only; the audit decides the result.
         self.evidence.save("o2-progress", dict(tag=tag, arrivals=len(schedule), outcomes={
             name: sum(str(r["outcome"]) == name for r in records) for name in sorted({str(r["outcome"]) for r in records})}))

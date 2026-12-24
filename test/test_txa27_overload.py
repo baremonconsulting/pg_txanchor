@@ -616,7 +616,8 @@ class AuditTests(unittest.TestCase):
         evidence = simulate(TINY)
         summary, problems = self.audit_of(evidence)
         self.assertEqual([], problems)
-        self.assertEqual("PASS", summary["result"])
+        # One arm is not the whole plan: a clean subset is PARTIAL, never PASS.
+        self.assertEqual("PARTIAL", summary["result"])
         outcomes = summary["arms"]["r1-paused"]["outcomes"]
         # With FIFO order and equal budgets a waiter mostly gets a slot before its deadline, but
         # only with the rest of its budget: it ends as TIMEOUT rather than QUEUE_TIMEOUT.
@@ -687,6 +688,34 @@ class AuditTests(unittest.TestCase):
         evidence = simulate(TINY)
         evidence["records"][5]["started"] += 0.3
         self.assert_finds(evidence, "arrival-lag", "check_schedule")
+
+    def test_only_the_full_plan_with_both_controls_can_pass(self):
+        self.assertEqual([arm["name"] for arm in driver.plan()], list(audit.REQUIRED_ARMS))
+        self.assertTrue(set(audit.CONTROL_FAILURES) <= set(audit.REQUIRED_ARMS))
+
+    def test_a_rejection_while_the_gate_still_had_room(self):
+        evidence = simulate(TINY)
+        event = next(e for e in evidence["events"] if e["event"] == "admit")
+        event["event"] = "reject"
+        self.assert_finds(evidence, "gate-early-reject", "check_gate")
+
+    def test_a_newcomer_admitted_past_the_queue(self):
+        evidence = simulate(TINY)
+        event = next(e for e in evidence["events"] if e["event"] == "handoff")
+        event["event"] = "admit"
+        self.assert_finds(evidence, "gate-overtake", "check_gate")
+
+    def test_a_paused_arm_that_never_filled_the_queue(self):
+        evidence = simulate(TINY)
+        evidence["events"] = [e for e in evidence["events"] if e["event"] != "reject"]
+        self.assert_finds(evidence, "gate-bound-unreached", "check_gate")
+
+    def test_the_summary_reports_the_time_from_arrival_to_answer(self):
+        evidence = simulate(TINY)
+        summary, _ = self.audit_of(evidence)
+        arm = summary["arms"]["r1-paused"]
+        spent = [r["finished"] - r["scheduled"] for r in evidence["records"]]
+        self.assertAlmostEqual(max(spent), arm["arrival_to_answer_s"]["max"], places=6)
 
     def test_more_active_reads_than_the_limit(self):
         evidence = simulate(TINY)

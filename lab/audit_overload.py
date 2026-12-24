@@ -35,6 +35,9 @@ CONTROL_FAILURES = {
                 "refused-connections", "bystander", "server-log"},
     "writer-held": {"writer-held", "writer-backend-beyond-capture"},
 }
+# Every arm of the driver's plan.  Only a run of all of them, both controls included, can PASS;
+# a clean run of a subset is PARTIAL.
+REQUIRED_ARMS = ("paused", "slow-under", "slow-over", "no-gate", "writer-held")
 SLOT_REFUSAL = re.compile(r"remaining connection slots are reserved|sorry, too many clients already")
 SEVERE = re.compile(r"(?:^|\s)(WARNING|ERROR|FATAL|PANIC):  ")
 EXPECTED_SETTINGS = {
@@ -154,8 +157,16 @@ class Arm:
     def check_gate(self):
         active = queued = 0
         holders, waiting = set(), []
+        bounded = self.arm["limit"] is not None
+        rejected = full = False
         for event in self.events:
             kind, name = event["event"], event["request"]
+            if bounded and kind == "reject":
+                rejected = True
+                if (active, queued) != (self.arm["limit"], self.arm["queue_limit"]):
+                    self.find("gate-early-reject", f"{name} rejected at {active}/{queued} at {event['t']}")
+            if bounded and kind == "admit" and queued > 0:
+                self.find("gate-overtake", f"{name} admitted while {queued} waited at {event['t']}")
             if kind == "admit":
                 active += 1
                 holders.add(name)
@@ -187,6 +198,10 @@ class Arm:
                 self.find("gate-over-limit", f"{active} active > {self.limit} at {event['t']}")
             if self.arm["limit"] is not None and queued > self.arm["queue_limit"]:
                 self.find("gate-over-queue", f"{queued} queued > {self.arm['queue_limit']}")
+            if bounded and (active, queued) == (self.arm["limit"], self.arm["queue_limit"]):
+                full = True
+        if bounded and self.arm.get("name") in ("paused", "slow-over") and not (rejected and full):
+            self.find("gate-bound-unreached", f"queue full {full}, rejection {rejected}")
         if active or queued:
             self.find("gate-log", f"{active} active and {queued} queued at the end")
         if [e["t"] for e in self.events] != sorted(e["t"] for e in self.events):
@@ -422,6 +437,8 @@ class Arm:
             counts[record["outcome"]] = counts.get(record["outcome"], 0) + 1
         queued = [r["queued_s"] for r in self.requests if "queued_s" in r]
         spent = [r["finished"] - r["submitted"] for r in self.requests if "submitted" in r]
+        # The budget starts at the gate; this is the whole time from the arrival to the answer.
+        total = [r["finished"] - r["scheduled"] for r in self.requests if "finished" in r]
         captures = [r["captured"] - r["writer_opened"] for r in self.requests if "captured" in r]
         satisfied = counts.get("SATISFIED", 0)
         return dict(
@@ -433,6 +450,7 @@ class Arm:
             server_max_writer_backends=max((len(s["pids"]) for s in self.writer), default=0),
             server_max_reader_clients=max((s["clients"] for s in self.reader), default=0),
             queue_wait_s=dict(p50=quantile(queued, 0.5), p95=quantile(queued, 0.95), max=max(queued, default=None)),
+            arrival_to_answer_s=dict(p50=quantile(total, 0.5), p99=quantile(total, 0.99), max=max(total, default=None)),
             gate_to_answer_s=dict(p50=quantile(spent, 0.5), p95=quantile(spent, 0.95), max=max(spent, default=None)),
             capture_s=dict(p50=quantile(captures, 0.5), p99=quantile(captures, 0.99)),
             satisfied_per_s=round(satisfied / self.arm["duration_s"], 3),
@@ -515,7 +533,8 @@ def audit(path):
         summary["arms"][tag] = dict(arm.summary(), role=meta["arm"]["role"],
                                     findings=sorted({code for code, _ in findings}),
                                     problems=len(arm_problems))
-    summary["result"] = "PASS" if not problems and metas else "FAIL"
+    complete = {arm["name"] for arm in plan["plan"]} >= set(REQUIRED_ARMS)
+    summary["result"] = "FAIL" if problems or not metas else "PASS" if complete else "PARTIAL"
     summary["problems"] = len(problems)
     return summary, problems
 

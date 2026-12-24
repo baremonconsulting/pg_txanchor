@@ -558,6 +558,51 @@ The finite model has explicit bounds. Stable client API, arbitrary SQL,
 external token transport, other topologies and end-to-end wait capacity have
 separate qualification requirements.
 
+## Waiting protected reads under overload (O2)
+
+Scenario O2 checks that a stalled or slowed standby does not move the
+outage into unbounded queues and connections. A laboratory application in
+front of the unchanged reference client sends protected reads with
+open-loop arrivals: each read is dispatched at its scheduled time, whether
+or not earlier reads have finished. An admission gate admits at most a fixed
+number of reads, queues a bounded number in arrival order and rejects the
+rest. Each read's budget starts at the gate, so time in the queue comes off
+the `WAIT` limit. The writer connection closes once the token is taken. An
+admitted read keeps its own direct connection until the result is released.
+There is no pooling.
+
+One repetition runs five arms. `paused` pauses replay for 30 seconds of a
+60-second window. `slow-under` and `slow-over` delay replay with
+`recovery_min_apply_delay` at a rate below and well above the gate's
+capacity of `(limit + queue_limit) / delay` reads per second. The controls
+`no-gate` and `writer-held` remove the gate or keep the writer connection
+until the read ends; each must fail exactly its listed checks. A sampler
+records the waits, backends and replay position of both servers, and a
+bystander probes the standby.
+
+The audit reads only the evidence files. It recomputes the seeded schedules
+and replays the gate's event log. It checks the bounds on the gate and on
+the standby, the budget, the release of writer resources, one connection
+per read, every `SATISFIED` read against the receipt in its snapshot, the
+genuine COMMIT and later replay, and the server logs. Only a run of all
+five arms can pass; a clean run of fewer arms is reported as `PARTIAL`.
+The budget does not cover capture: the summary reports the time from the
+gate and from the arrival to the answer.
+
+```bash
+run=$(mktemp -d)
+git ls-files -z | xargs -0 sha256sum > "$run/source.sha256"
+PG_CONFIG="$PG_CONFIG" python3 -B lab/verify_overload.py --root "$run/o2" \
+    --port 25000 --repeat 3 --source-manifest "$run/source.sha256"
+python3 -B lab/audit_overload.py "$run/o2"
+python3 -B lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json \
+    --pg-ref REL_19_0 "$run/o2"
+```
+
+The result qualifies availability under the laboratory load, not the
+consistency verdict. The gate is laboratory code; a bounded queue and
+concurrency limit in the client is a separate Stage 2 requirement.
+
 ## Validate TXA-7
 
 Build PostgreSQL at the pinned `REL_19_0` revision and install the candidate,

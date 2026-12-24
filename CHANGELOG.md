@@ -12,6 +12,7 @@ The SQL version numbers below record development steps on `main`. The first expe
 - The application DML laboratory uses a bounded primary WAL flush wait and retains decoded WAL evidence on capture-verification failures.
 - The application DML laboratory uses record-end WAL bounds at page and segment boundaries and retains the original insert positions for the independent audit.
 - The pipeline regression verifies the transaction boundary at a fastpath call using the server's `ReadyForQuery` status and an independent virtual-XID lock observation. It covers the implicit-block behavior of the pinned PostgreSQL release and the maintenance branch, same-transaction refusals, and capture of a fresh committed write.
+- Added laboratory scenario O2: open-loop protected reads while replay is paused or slowed, behind a laboratory admission gate with a bounded number of waits and a bounded queue, with two failing controls and an independent audit. [Lab guide](lab/README.md#waiting-protected-reads-under-overload-o2)
 - Promotion fixtures request promotion without a long-lived SQL snapshot, then independently verify recovery completion. Waiting cases establish completed replay before disconnecting the standby and retain evidence of the promotion and native WAIT timing.
 
 ## v0.6.0-preview.1 — experimental preview

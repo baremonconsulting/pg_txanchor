@@ -337,6 +337,24 @@ def runner(client, gate, **options):
     return driver.Runner(client, gate, **settings)
 
 
+import datetime as _dt
+STAMP = _dt.datetime(2026, 12, 24, tzinfo=_dt.timezone.utc)
+
+
+class SamplerTests(unittest.TestCase):
+    def test_the_sampler_takes_a_last_sample_after_it_is_stopped(self):
+        from unittest import mock
+        lab = types.SimpleNamespace(monitor_reader=object(), monitor_writer=object())
+        sampler = driver.Sampler(lab, time.monotonic())
+        sampler.stop.set()
+        rows = {id(lab.monitor_reader): [(STAMP, "0/1", "0/1", "not paused", [], [], 1)],
+                id(lab.monitor_writer): [(STAMP, "0/1", [], 1)]}
+        with mock.patch.object(driver, "query", lambda conn, *args: rows[id(conn)]):
+            sampler.run()
+        self.assertIsNone(sampler.failure)
+        self.assertEqual(["reader", "writer"], [s["node"] for s in sampler.samples])
+
+
 class RunnerTests(unittest.TestCase):
     def test_the_writer_connection_closes_before_the_read_enters_the_gate(self):
         client = FakeClient()
@@ -800,6 +818,18 @@ class AuditTests(unittest.TestCase):
         snapshot = next(p for p in record["read_trace"] if p["phase"] == "snapshot")
         snapshot["t"] = record["captured"] + 0.05
         self.assert_finds(evidence, "false-satisfied", "check_satisfied")
+
+    def test_a_satisfied_read_with_no_replay_sample_after_its_snapshot(self):
+        evidence = simulate(TINY)
+        record = max(self.records(evidence, "SATISFIED"), key=lambda r: r["finished"])
+        snapshot = next(p for p in record["read_trace"] if p["phase"] == "snapshot")
+        evidence["samples"]["samples"] = [s for s in evidence["samples"]["samples"]
+                                          if s["node"] != "reader" or s["t"] < snapshot["t"]]
+        summary, _ = self.audit_of(evidence)
+        findings = summary["arms"]["r1-paused"]["findings"]
+        # Missing evidence is a gap in the evidence, not a false SATISFIED.
+        self.assertNotIn("false-satisfied", findings)
+        self.assert_finds(evidence, "replay-unsampled", "check_satisfied")
 
     def test_a_connection_refused_for_lack_of_slots(self):
         evidence = simulate(TINY)

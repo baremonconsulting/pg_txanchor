@@ -272,6 +272,8 @@ class Sampler(threading.Thread):
                     last_bystander = started - self.t0
                     self.probe()
                 self.stop.wait(max(0.0, MONITOR_S - (time.monotonic() - started)))
+            # One last sample after the arm has settled, so that every read has one after it.
+            self.sample()
         except BaseException as error:
             self.failure = f"{type(error).__name__}: {error}"
 

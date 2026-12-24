@@ -307,7 +307,9 @@ class Arm:
                 self.find("false-satisfied", f"{name}: no COMMIT record for XID {record.get('xid')}")
                 continue
             replay = self.replay_after(snapshot["t"])
-            if replay is None or replay < end:
+            if replay is None:
+                self.find("replay-unsampled", f"{name}: no standby sample after the snapshot")
+            elif replay < end:
                 self.find("false-satisfied", f"{name}: replay after the snapshot did not cover the COMMIT")
             # The client's last observation before it releases the result.
             release = phase(record, "replay", stage="release")

@@ -4,6 +4,7 @@ import os
 import re
 from contextlib import contextmanager, closing
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
 
@@ -16,6 +17,7 @@ from lineage import (
     coverage, eligibility, parse_exact_token, parse_history, parse_lsn, release,
 )
 import token_report
+from timeout_record import fingerprint
 
 REQUEST = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 READ_SNAPSHOT = {
@@ -85,10 +87,12 @@ def _point(end, tli):
 class DirectClient:
     """Open only explicitly provisioned routes under the operator declaration."""
 
-    def __init__(self, authority_file, *, user, passfile):
+    def __init__(self, authority_file, *, user, passfile, diagnostics=None):
         self.authority_file = authority_file
         self.user = user
         self.passfile = Path(passfile).absolute()
+        # Off by default; see DirectSession._report_timeout.
+        self.diagnostics = diagnostics
 
     def _connect(self, endpoint, declaration):
         return psycopg2.connect(
@@ -100,7 +104,8 @@ class DirectClient:
         )
 
     def _new_session(self, connection, endpoint, declaration, writer):
-        return DirectSession(self.authority_file, connection, endpoint, declaration, writer)
+        return DirectSession(self.authority_file, connection, endpoint, declaration, writer,
+                             diagnostics=self.diagnostics)
 
     @contextmanager
     def open(self, label=None, *, writer=False):
@@ -122,8 +127,10 @@ class DirectClient:
 
 
 class DirectSession:
-    def __init__(self, authority_file, connection, endpoint, declaration, writer):
+    def __init__(self, authority_file, connection, endpoint, declaration, writer, *, diagnostics=None):
         self._authority_file = authority_file
+        self._diagnostics = diagnostics
+        self._waited = None
         self._connection = self._original = connection
         self._endpoint = endpoint
         self._database = declaration.database
@@ -195,7 +202,10 @@ class DirectSession:
     def _wait(self, end, timeout):
         self._idle()
         begin = f"{end >> 32:X}/{end & 0xFFFFFFFF:X}"
+        started = datetime.now(timezone.utc) if self._waited is not None else None
         status, = _send(self._bound(), WAIT_SQL, begin, f"{timeout}ms")
+        if started is not None:
+            self._waited.update(started=started, ended=datetime.now(timezone.utc))
         self._phase("wait_finished", status=status)
         if status != "success":
             raise Refusal({"timeout": "TIMEOUT", "not in recovery": "TOPOLOGY_CHANGED"}
@@ -236,6 +246,8 @@ class DirectSession:
 
             cycle = self._read_cycle(anchor, lambda: self._snapshot(request, isolation),
                                      wait_ms, confirm_divergence=True)
+            if self._waited is not None:
+                self._report_timeout(cycle.outcome, request, anchor)
             if cycle.outcome != COVERED:
                 return ReadResult(cycle.outcome)
             if cycle.held is None or cycle.held[2] != anchor.xid:
@@ -243,6 +255,31 @@ class DirectSession:
             return ReadResult("SATISFIED", cycle.held)
         finally:
             self._lease.release()
+
+    def _report_timeout(self, outcome, request, anchor):
+        """Hand a TIMEOUT to the diagnostics after the outcome is fixed.
+
+        The diagnostics sample on their own connections in their own thread and
+        never change the outcome.  Only the fingerprint of the token leaves the
+        session."""
+        waited, self._waited = self._waited, None
+        if outcome != "TIMEOUT" or "ended" not in waited:
+            return
+        try:
+            observation = waited["observation"]
+            system, database, pid, started, recovery = self._identity
+            self._diagnostics.submit(dict(
+                request=request, side="read", phase="wait", outcome=outcome, phase_result="timeout",
+                started_at=waited["started"], ended_at=waited["ended"],
+                node=dict(endpoint=self._endpoint.label, system=system, database=database, backend_pid=pid,
+                          backend_start=started, in_recovery=recovery),
+                authority_generation=waited["revision"][-1][:16],
+                target=dict(kind="exact", lsn=anchor.end, timeline=anchor.timeline,
+                            token_sha256=fingerprint(anchor.token)),
+                replay=dict(completed=dict(lsn=observation.completed.end, timeline=observation.completed.tli),
+                            started=dict(lsn=observation.started.end, timeline=observation.started.tli))))
+        except Exception:
+            pass  # A diagnostic failure never reaches the caller; the lab audit counts the records.
 
     def _read_cycle(self, anchor, snapshot, wait_ms, *, confirm_divergence=False):
         """Complete the physical proof before returning any held read value.
@@ -271,6 +308,8 @@ class DirectSession:
                 if compatibility != COVERED:
                     return _ReadCycle(compatibility)
                 self._same_policy(initial_policy)
+                if self._diagnostics is not None:
+                    self._waited = dict(observation=before, revision=initial_policy.revision)
                 self._wait(anchor.end, wait_ms)
                 self._same_policy(initial_policy)
                 before, local_outcome = self._observe("after_wait", token)

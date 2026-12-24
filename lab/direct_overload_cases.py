@@ -98,8 +98,8 @@ def plan():
         # so that the waiting reads can reach the standby's connection limit.
         dict(paused, name="no-gate", seed=27004, role="control", limit=None, queue_limit=0, budget_s=30.0),
         dict(paused, name="writer-held", seed=27005, role="control", hold_writer=True),
-        # The comparison of O2 in the validation plan: the paused arm's arrivals (same seed), stall
-        # and budget, without the limits on active waits and the queue.
+        # The comparison of O2: the paused arm's arrivals (same seed), stall and budget, without
+        # the limits on active waits and the queue.
         dict(bounded, name="unbounded", role="control", limit=None, queue_limit=0),
     ]
 

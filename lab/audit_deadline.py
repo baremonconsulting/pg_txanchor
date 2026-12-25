@@ -18,7 +18,8 @@ checked against PLAN, which the driver imports from here:
 - the condition of each case held: the wait the server showed before the deadline, the
   relay's mode changes, the paused replay;
 - a WAIT that the server ended with its own timeout left exactly one TXA-28 record, and
-  a read that the deadline ended left none.
+  a read that the deadline ended left none; a read statement that waits past the
+  deadline is cancelled by the client and is TIMEOUT.
 
 Exit status: 0 for PASS, 1 for FAIL, 2 when the evidence cannot be read.
 """
@@ -59,6 +60,11 @@ PLAN = {
     "f-closely-spaced": dict(
         family="O3-D", budget_s=3.0, reserve_s=0.0, wait_ms=60000,
         condition="replay paused on the standby; no reserve before the deadline",
+        capture="EXACT", expired=False, read="TIMEOUT", control=None),
+    "g-read-blocked": dict(
+        family="O3-D", budget_s=3.0, reserve_s=1.0, wait_ms=60000,
+        condition="after the capture the writer holds an ACCESS EXCLUSIVE lock on "
+                  "txanchor.capture_receipts; the standby replays it, so the read's snapshot waits",
         capture="EXACT", expired=False, read="TIMEOUT", control=None),
 }
 WRITTEN = ("a-commit-cancelled", "c-connection-lost", "d-network-held")
@@ -213,24 +219,30 @@ class Run:
 
     def check_wait(self):
         run, read = self.run, self.run.get("read") or {}
-        if run["condition"].get("pause_state") != "paused":
+        if self.case == "g-read-blocked":
+            if run["condition"].get("standby_lock") is not True:
+                self.find("condition", "the standby never held the replayed lock")
+            if read.get("finished", run["deadline_at"]) < run["deadline_at"]:
+                self.find("early-return", f"the read ended at {read['finished']}, before the deadline")
+        elif run["condition"].get("pause_state") != "paused":
             self.find("condition", f"replay {run['condition'].get('pause_state')}")
         started = (phases(read, "wait_started") or [None])[0]
         finished = (phases(read, "wait_finished") or [{}])[0]
         errors = phases(read, "read_error")
         if finished.get("status") == "timeout":
             self.ended_by = "server"
-        elif errors and errors[0].get("sqlstate") == "57014" and not finished:
+        elif errors and errors[-1].get("sqlstate") == "57014":
             self.ended_by = "watchdog"
         else:
             self.ended_by = "other"
         if started is None:
-            self.find("condition", "no WAIT was sent")
+            if self.case != "g-read-blocked":  # that read may wait on the lock before its WAIT
+                self.find("condition", "no WAIT was sent")
         else:
             left = (run["deadline_at"] - self.plan["reserve_s"] - started["t"]) * 1000
             if started["timeout_ms"] > self.plan["wait_ms"] or abs(started["timeout_ms"] - left) > CHARGE_SLACK_MS:
                 self.find("budget-not-charged", f"WAIT asked for {started['timeout_ms']} ms, {left:.0f} ms were left")
-        allowed = ("server",) if self.case == "e-wait-timeout" else ("server", "watchdog")
+        allowed = {"e-wait-timeout": ("server",), "g-read-blocked": ("watchdog",)}.get(self.case, ("server", "watchdog"))
         if self.ended_by not in allowed:
             self.find("condition", f"the WAIT ended by {self.ended_by}: {finished or errors}")
         expected = 1 if self.ended_by == "server" else 0

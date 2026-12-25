@@ -77,6 +77,15 @@ def clean_run(case, rep=1):
     elif case == "d-network-held":
         run["relay"] = [dict(t=0.049, mode="hold"), dict(t=budget + 1.2, mode="pass")]
         capture.update(token=None, finished=budget + GRACE + 0.004)
+    elif case == "g-read-blocked":
+        run["condition"] = dict(standby_lock=True)
+        capture.update(finished=0.03, trace=capture["trace"] + [dict(phase="captured", t=0.029, xid=xid)])
+        timeout_ms = int((budget - plan["reserve_s"] - 0.21) * 1000)
+        trace = [dict(phase="wait_started", t=0.21, timeout_ms=timeout_ms),
+                 dict(phase="wait_finished", t=0.212, status="success"),
+                 dict(phase="read_error", t=budget + 0.07, sqlstate="57014")]
+        run["read"] = dict(outcome="TIMEOUT", started=0.2, finished=budget + 0.071, pid=6300,
+                           deadline_at=budget, receipt=None, trace=trace)
     else:
         run["condition"] = dict(pause_state="paused")
         capture.update(finished=0.03, trace=capture["trace"] + [dict(phase="captured", t=0.029, xid=xid)])
@@ -139,7 +148,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(sorted(case for case, family in families.items() if family == "O1-D"),
                          ["a-commit-cancelled", "b-write-blocked", "c-connection-lost", "d-network-held"])
         self.assertEqual(sorted(case for case, family in families.items() if family == "O3-D"),
-                         ["e-wait-timeout", "f-closely-spaced"])
+                         ["e-wait-timeout", "f-closely-spaced", "g-read-blocked"])
 
     def test_a_capture_is_timeout_only_when_commit_was_never_sent(self):
         for case, plan in PLAN.items():
@@ -155,7 +164,7 @@ class PlanTests(unittest.TestCase):
     def test_the_closely_spaced_case_has_no_reserve(self):
         self.assertEqual(PLAN["f-closely-spaced"]["reserve_s"], 0)
         self.assertGreater(PLAN["e-wait-timeout"]["reserve_s"], 0)
-        for case in ("e-wait-timeout", "f-closely-spaced"):
+        for case in ("e-wait-timeout", "f-closely-spaced", "g-read-blocked"):
             self.assertGreater(PLAN[case]["wait_ms"], PLAN[case]["budget_s"] * 1000)
 
 
@@ -348,6 +357,44 @@ class AuditTests(unittest.TestCase):
         trace = find(ev, "e-wait-timeout")["read"]["trace"]
         trace[1]["status"] = "success"
         self.assertFinding(ev, "condition", "e-wait-timeout")
+
+    def test_a_blocked_read_ended_by_the_watchdog_is_clean(self):
+        summary, problems = run_audit(evidence(cases=["g-read-blocked"]))
+        self.assertEqual(problems, [])
+        self.assertEqual(summary["cases"]["g-read-blocked"]["ended_by"], {"watchdog": 1})
+
+    def test_a_read_blocked_before_its_wait_is_clean(self):
+        # The read checks the receipt before it waits, and that check waits on the lock.
+        ev = evidence(cases=["g-read-blocked"])
+        run = find(ev, "g-read-blocked")
+        run["read"]["trace"] = [dict(phase="read_error", t=3.07, sqlstate="57014")]
+        summary, problems = run_audit(ev)
+        self.assertEqual(problems, [])
+        self.assertEqual(summary["cases"]["g-read-blocked"]["ended_by"], {"watchdog": 1})
+
+    def test_a_blocked_read_without_the_replayed_lock(self):
+        ev = evidence()
+        find(ev, "g-read-blocked")["condition"]["standby_lock"] = False
+        self.assertFinding(ev, "condition", "g-read-blocked")
+
+    def test_a_blocked_read_that_returned_before_the_deadline(self):
+        ev = evidence()
+        run = find(ev, "g-read-blocked")
+        run["read"]["finished"] = 1.0
+        run["read"]["trace"][-1]["t"] = 0.99
+        self.assertFinding(ev, "early-return", "g-read-blocked")
+
+    def test_a_blocked_read_that_the_server_ended(self):
+        ev = evidence()
+        find(ev, "g-read-blocked")["read"]["trace"][-1]["sqlstate"] = "40001"
+        self.assertFinding(ev, "condition", "g-read-blocked")
+
+    def test_a_record_after_a_wait_that_succeeded(self):
+        ev = evidence()
+        run = find(ev, "g-read-blocked")
+        ev["records"].append(dict(request=run["request"], side="read", phase="wait", outcome="TIMEOUT",
+                                  phase_result="timeout"))
+        self.assertFinding(ev, "record", "g-read-blocked")
 
     def test_an_unreadable_evidence_directory_is_not_a_pass(self):
         with tempfile.TemporaryDirectory() as tmp:

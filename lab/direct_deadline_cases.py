@@ -23,7 +23,10 @@ passes it to every session of the request (PLAN in audit_deadline.py):
   e  replay paused on the standby; the WAIT asks for the time left before the reserve,
      and the server's own timeout ends it: TIMEOUT with its TXA-28 record;
   f  as e with no reserve: the server's timeout and the deadline coincide, so either
-     ends the read; TIMEOUT, never CANCELLED; a record only for the server's timeout.
+     ends the read; TIMEOUT, never CANCELLED; a record only for the server's timeout;
+  g  after the capture the writer holds an ACCESS EXCLUSIVE lock on the receipt table
+     and the standby replays it: the WAIT succeeds, the read's snapshot waits on the
+     lock, and the client cancels it at the deadline: TIMEOUT, and no TXA-28 record.
 
 While a capture runs, a sampler on a lab connection keeps each change of the wait of the
 capture's backend.  After each case the lab keeps the COMMIT record of the write
@@ -83,6 +86,13 @@ COMMIT_SQL = """
     WHERE resource_manager = 'Transaction' AND record_type = 'COMMIT' AND xid = %s::xid
 """
 LOCK_SQL = "LOCK TABLE txanchor.capture_receipts IN SHARE MODE"
+# Only an ACCESS EXCLUSIVE lock is written to WAL, and so replayed on the standby.
+EXCLUSIVE_SQL = "LOCK TABLE txanchor.capture_receipts IN ACCESS EXCLUSIVE MODE"
+STANDBY_LOCK_SQL = """
+    SELECT EXISTS (SELECT FROM pg_catalog.pg_locks
+                   WHERE relation = 'txanchor.capture_receipts'::pg_catalog.regclass
+                     AND mode = 'AccessExclusiveLock' AND granted)
+"""
 
 
 def stamp(moment):
@@ -392,6 +402,25 @@ class Lab:
         require(self.diagnostics.drain(30), "BLOCKED: the diagnostics did not finish")
         self.resume()
 
+    def case_blocked_read(self, run, start):
+        deadline = start()
+        capture = self.capture(run, deadline)
+        require(capture.get("token") is not None, "BLOCKED: no token to read with")
+        with self.locking.cursor() as cursor:
+            cursor.execute("BEGIN")
+            cursor.execute(EXCLUSIVE_SQL)
+        try:
+            # The WAL writer leaves a lone lock record in a partial page; a commit flushes it.
+            value(self.watch, "SELECT pg_catalog.pg_current_xact_id()::text")
+            self.await_state(lambda: value(self.control, STANDBY_LOCK_SQL), "the standby replaying the lock", 10)
+            run["condition"] = dict(standby_lock=value(self.control, STANDBY_LOCK_SQL))
+            run["read"] = self.read(run, deadline, wait_ms=PLAN[run["case"]]["wait_ms"],
+                                    diagnostics=self.diagnostics)
+            require(self.diagnostics.drain(30), "BLOCKED: the diagnostics did not finish")
+        finally:
+            with self.locking.cursor() as cursor:
+                cursor.execute("ROLLBACK")
+
     def run(self, case, rep):
         plan = PLAN[case]
         request = f"o1d-{case[0]}-{rep}"
@@ -441,6 +470,7 @@ PROCEDURES = {
     "d-network-held": Lab.case_d,
     "e-wait-timeout": Lab.case_wait,
     "f-closely-spaced": Lab.case_wait,
+    "g-read-blocked": Lab.case_blocked_read,
 }
 
 

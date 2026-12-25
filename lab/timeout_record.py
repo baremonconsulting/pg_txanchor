@@ -55,7 +55,8 @@ PAUSE_STATES = ("not paused", "pause requested", "paused")
 REQUEST = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
 HEX16 = re.compile(r"[0-9a-f]{16}")
-REASON = re.compile(r"privilege|absent|ambiguous|connect-failed|timeout|not-applicable|error:[0-9A-Z]{5}")
+REASON = re.compile(r"privilege|absent|ambiguous|connect-failed|timeout|not-applicable|authority-changed"
+                    r"|error:[0-9A-Z]{5}")
 LSN_TEXT = re.compile(r"[0-9A-F]{1,8}/[0-9A-F]{1,8}")
 STAMP = "%Y-%m-%dT%H:%M:%S.%fZ"
 MAX_LSN = (1 << 64) - 1
@@ -190,6 +191,9 @@ def classify(target, writer, standby, node, timeline=None):
         return {"class": name, "basis": basis, "at": sample.get("ended_at") if sample else None}
 
     expected = (node["system"], node["database"])
+    for sample in (writer, standby):
+        if sample is not None and (sample.get("unavailable") or {}).get("identity") == "authority-changed":
+            return result("INCOMPLETE", ["authority-changed"], sample)
     if writer is None or writer.get("identity") is None:
         return result("INCOMPLETE", ["writer-unknown"], writer)
     identity = writer["identity"]

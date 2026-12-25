@@ -7,8 +7,10 @@ writes one timeout record (timeout_record.py).  The client is never touched: no
 statement runs on a protected read session or on a capture session.
 
 Diagnostics are off unless the client is given an instance.  Their cost is bounded:
-one worker, a bounded queue, a connect timeout and a statement timeout.  A timeout that
-finds the queue full is counted as skipped and gets no record.
+one worker, a bounded queue, a connect timeout, a statement timeout, and keepalives with
+a TCP user timeout so that a lost peer ends a sample.  A timeout that finds the queue full
+is counted as skipped and gets no record.  A timeout of another authority generation than
+the declared one is not sampled: the declared nodes need not be those the read used.
 
 The diagnostic login is configured separately from the client login.  With the
 privileges of pg_read_all_stats (for example through pg_monitor) a sample has the
@@ -20,6 +22,7 @@ pause state, and whether a WAL receiver and a walsender exist.
 import queue
 import re
 import threading
+import time
 from datetime import datetime, timezone
 
 import psycopg2
@@ -47,14 +50,16 @@ WALSENDER_SQL = """
     FROM pg_catalog.pg_stat_replication
     WHERE application_name = %s
 """
-# pg_last_wal_receive_lsn() is the position received and flushed by the WAL receiver.
+# pg_last_wal_receive_lsn() is the position received and flushed by the WAL receiver;
+# completed_timeline is the timeline of the last replayed record.
 STANDBY_SQL = """
     SELECT v.system_identifier::pg_catalog.text, v.database_oid, v.in_recovery,
            pg_catalog.pg_has_role('pg_read_all_stats', 'USAGE'),
            pg_catalog.pg_last_wal_receive_lsn()::pg_catalog.text,
            pg_catalog.pg_last_wal_replay_lsn()::pg_catalog.text,
            CASE WHEN v.in_recovery THEN pg_catalog.pg_get_wal_replay_pause_state() END,
-           w.pid IS NOT NULL, w.status, w.written_lsn::pg_catalog.text, w.flushed_lsn::pg_catalog.text
+           w.pid IS NOT NULL, w.status, w.written_lsn::pg_catalog.text, w.flushed_lsn::pg_catalog.text,
+           v.completed_timeline
     FROM txanchor.validate(NULL::pg_catalog.text) v
          LEFT JOIN pg_catalog.pg_stat_wal_receiver w ON true
 """
@@ -93,7 +98,7 @@ def failed_sample(endpoint, reason, started, ended, *, standby=False):
                   unavailable=dict(identity=reason))
     if standby:
         sample.update(receive_lsn=None, written_lsn=None, flushed_lsn=None, receiver=None, replay_lsn=None,
-                      pause_state=None)
+                      timeline=None, pause_state=None)
     else:
         sample.update(flush_lsn=None, timeline=None, walsender=None)
     return sample
@@ -149,7 +154,8 @@ def sample_standby(connection, endpoint):
                 ended_at=ended, identity=_identity(row), receive_lsn=_lsn(row[4]),
                 written_lsn=_lsn(row[9]) if present and monitor else None,
                 flushed_lsn=_lsn(row[10]) if present and monitor else None, receiver=receiver,
-                replay_lsn=_lsn(row[5]), pause_state=row[6], unavailable=unavailable)
+                replay_lsn=_lsn(row[5]), timeline=None if row[11] is None else int(row[11]),
+                pause_state=row[6], unavailable=unavailable)
 
 
 _STOP = object()
@@ -198,12 +204,20 @@ class TimeoutDiagnostics:
             return self._idle.wait_for(lambda: self._pending == 0, timeout)
 
     def close(self, timeout=10):
+        """Refuse new work and stop the worker, waiting at most the timeout.
+
+        Timeouts already queued may still be sampled after an expired wait; the worker
+        is a daemon thread."""
         with self._lock:
             if self._closed:
                 return
             self._closed = True
-        self._queue.put(_STOP)
-        self._worker.join(timeout)
+        deadline = time.monotonic() + timeout
+        try:
+            self._queue.put(_STOP, timeout=timeout)
+        except queue.Full:
+            return
+        self._worker.join(max(0.0, deadline - time.monotonic()))
 
     def stats(self):
         with self._lock:
@@ -214,7 +228,8 @@ class TimeoutDiagnostics:
             host=endpoint.host, hostaddr=endpoint.address, port=endpoint.port, dbname=declaration.database,
             user=self._user, passfile=self._passfile, sslmode="verify-full", sslrootcert=str(endpoint.ca),
             gssencmode="disable", channel_binding="require", connect_timeout=self._connect_timeout,
-            application_name=APPLICATION_NAME,
+            keepalives=1, keepalives_idle=1, keepalives_interval=1, keepalives_count=2,
+            tcp_user_timeout=self._statement_timeout_ms + 1000, application_name=APPLICATION_NAME,
             options=f"-c search_path=pg_catalog -c statement_timeout={self._statement_timeout_ms}")
         if not connection.info.ssl_in_use:
             connection.close()
@@ -236,6 +251,11 @@ class TimeoutDiagnostics:
     def _record(self, context):
         declaration = self._authority_file.load()
         reader = context["node"]["endpoint"]
+        if declaration.revision[-1][:16] != context["authority_generation"]:
+            moment = _now()
+            standby = failed_sample(reader, "authority-changed", moment, moment, standby=True)
+            self._sink.write(timeout_record.build_record(context, None, standby))
+            return
         connections = []
         try:
             # Connect to both nodes first so that the two samples follow each other closely.

@@ -9,6 +9,7 @@ import os
 import pathlib
 import sys
 import threading
+import time
 import types
 import unittest
 from datetime import datetime, timezone
@@ -120,12 +121,14 @@ def sender_rows(*rows):
 
 
 def standby_row(*, monitor=True, received="0/3000200", replay="0/3000200", pause="not paused",
-                present=True, status="streaming", written="0/3000200", flushed="0/3000200", recovery=True):
+                present=True, status="streaming", written="0/3000200", flushed="0/3000200", recovery=True,
+                timeline=1):
     if not monitor:
         status = written = flushed = None
     if not present:
         status = written = flushed = None
-    return [(str(SYSTEM), 5, recovery, monitor, received, replay, pause, present, status, written, flushed)]
+    return [(str(SYSTEM), 5, recovery, monitor, received, replay, pause, present, status, written, flushed,
+             timeline)]
 
 
 def writer_answers(row=None, senders=None):
@@ -217,6 +220,10 @@ class StandbySampleTests(unittest.TestCase):
         sample = self.sample(standby_answers(standby_row(received=None, present=False)))
         self.assertIsNone(sample["receive_lsn"])
 
+    def test_the_timeline_of_the_replay_is_sampled(self):
+        self.assertEqual(2, self.sample(standby_answers(standby_row(timeline=2)))["timeline"])
+        self.assertIsNone(self.sample(standby_answers(standby_row(timeline=None)))["timeline"])
+
     def test_statement_error(self):
         sample = self.sample({diagnostics.STANDBY_SQL: sql_error("55000")})
         self.assertEqual((None, dict(identity="error:55000")), (sample["identity"], sample["unavailable"]))
@@ -235,6 +242,7 @@ def context(request="o3-c3a-1", endpoint="reader"):
 class Declaration:
     writer = "writer"
     database = "postgres"
+    revision = (1, 2, "0123456789abcdef" + "0" * 48)
 
     def __init__(self):
         self.endpoints = {name: types.SimpleNamespace(label=name, route="direct", host=f"{name}.txa4.invalid",
@@ -297,6 +305,52 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(dict(identity="connect-failed"), rec["samples"][0]["unavailable"])
         self.assertEqual("standby", rec["samples"][1]["node"])
 
+    def test_a_changed_authority_is_not_sampled(self):
+        # The nodes of another generation need not be those the read used.
+        opened = []
+
+        class Changed(AuthorityFile):
+            def load(self):
+                declaration = Declaration()
+                declaration.revision = (1, 3, "f" * 64)
+                return declaration
+
+        def connect(declaration, endpoint):
+            opened.append(endpoint.label)
+            return FakeConnection(endpoint.label, writer_answers() if endpoint.label == "writer"
+                                  else standby_answers())
+
+        sink = record.MemorySink()
+        diag = diagnostics.TimeoutDiagnostics(Changed(), user="txa28_diag", passfile="/run/diag.pass", sink=sink,
+                                              walsender_names={"reader": "txa3-stream"}, connect=connect)
+        self.addCleanup(diag.close)
+        diag.submit(context())
+        self.assertTrue(diag.drain(5))
+        rec = sink.records[0]
+        self.assertEqual([], opened)
+        self.assertEqual(("INCOMPLETE", ["authority-changed"]),
+                         (rec["classification"]["class"], rec["classification"]["basis"]))
+        self.assertEqual(["standby"], [sample["node"] for sample in rec["samples"]])
+        self.assertEqual(dict(identity="authority-changed"), rec["samples"][0]["unavailable"])
+        self.assertEqual([], record.validate_record(rec))
+
+    def test_close_keeps_its_timeout_while_a_sample_hangs(self):
+        release, entered = threading.Event(), threading.Event()
+
+        def connect(declaration, endpoint):
+            entered.set()
+            release.wait(3)
+            raise sql_error(None)
+
+        diag, _ = self.make(connect, queue_limit=1)
+        self.addCleanup(release.set)
+        self.assertTrue(diag.submit(context("r1")))
+        self.assertTrue(entered.wait(5))
+        self.assertTrue(diag.submit(context("r2")))
+        started = time.monotonic()
+        diag.close(timeout=0.2)
+        self.assertLess(time.monotonic() - started, 1.5)
+
     def test_a_full_queue_skips_without_blocking(self):
         release, entered = threading.Event(), threading.Event()
 
@@ -354,6 +408,23 @@ class DiagnosticsTests(unittest.TestCase):
                          (options["sslmode"], options["sslrootcert"], options["channel_binding"]))
         self.assertEqual(diagnostics.APPLICATION_NAME, options["application_name"])
         self.assertIn("statement_timeout", options["options"])
+
+    def test_dial_gives_up_on_a_lost_peer(self):
+        # Without keepalives and a TCP user timeout a sample waits for a lost peer as long
+        # as the kernel retransmits, and every later timeout finds the queue full.
+        seen = []
+
+        def connect(**options):
+            seen.append(options)
+            return FakeConnection("dial", {})
+
+        diag, _ = self.make(None)
+        with mock.patch.object(diagnostics.psycopg2, "connect", connect):
+            diag._dial(Declaration(), Declaration().endpoints["reader"])
+        options = seen[0]
+        self.assertEqual((1, 1, 1, 2), (options["keepalives"], options["keepalives_idle"],
+                                        options["keepalives_interval"], options["keepalives_count"]))
+        self.assertEqual(2000, options["tcp_user_timeout"])
 
     def test_dial_refuses_a_connection_without_tls(self):
         diag, _ = self.make(None)

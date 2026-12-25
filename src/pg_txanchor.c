@@ -150,6 +150,7 @@ typedef struct TxaCapture
 typedef struct TxaResult
 {
     bool pending;
+
     /*
      * While the outcome waits for take, a message has ended outside a
      * transaction, the last one at statement timestamp statement_start.
@@ -2161,21 +2162,28 @@ txa_commit_result(void)
 }
 
 /*
- * Between two messages of the client, an idle backend runs transactions of
- * its own that no hook sees: it accepts invalidation messages when the queue
- * asks it to catch up, and it delivers notifications to a listening session,
+ * Between two messages of the client, a backend runs transactions of its own
+ * that no hook sees: it accepts invalidation messages when the queue asks it
+ * to catch up, and it reads the notification queue for a listening session,
  * also just before ReadyForQuery.  Their end must not discard an outcome that
- * take has yet to return.  Every message that starts a transaction sets
- * statement_timestamp() first, and a transaction starts at the statement
- * timestamp.  txa_message_end() records the statement timestamp at the end of
- * every message that leaves no transaction open, also of one that failed
- * before it started a transaction.  Until the next message sets the statement
- * timestamp, only a transaction that the server starts on its own starts at
- * the recorded one.  A transaction that a message of the client starts ends
- * the outcome, even one that no hook sees, such as an empty query's.  Only a
- * clock that returned the same microsecond for that message could keep the
- * outcome for take after it, and the outcome would still be the armed
- * transaction's.
+ * take has yet to return.
+ *
+ * In PostgreSQL 19.0, every message that can start a transaction sets
+ * statement_timestamp() first, a transaction starts at the statement
+ * timestamp unless a procedure starts it, and the backend starts
+ * transactions of its own only while none is open.  txa_message_end()
+ * records the statement timestamp at the end of every message that leaves no
+ * transaction open, also of one that failed before it started a transaction,
+ * so a transaction of the backend's own starts at the recorded timestamp.  A
+ * transaction that a message of the client starts ends the outcome when it
+ * ends, even one that no hook sees, such as an empty query's.  If it ends
+ * within that message, the end of the message is not recorded yet; if a
+ * later message ends it, the message that started it left it open, as BEGIN,
+ * COMMIT AND CHAIN and an extended-protocol message before Sync do, and was
+ * not recorded either.  Either way it started at the statement timestamp of a
+ * later message than the recorded one, which differs unless the clock
+ * returned the same microsecond for both.  take would then still return the
+ * armed transaction's outcome.
  */
 static bool
 txa_result_survives(XactEvent event)

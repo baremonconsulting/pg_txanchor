@@ -261,6 +261,15 @@ class RecordTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             record.build_record(context(), bad_reason, standby())
 
+    def test_every_wal_receiver_state_of_postgresql_19_is_accepted(self):
+        # The states of pg_stat_wal_receiver.status in REL_19_0; the server shows a
+        # receiver that has connected but not yet streamed as "connecting".
+        for state in ("stopped", "starting", "connecting", "streaming", "waiting", "restarting", "stopping"):
+            with self.subTest(state=state):
+                rec = record.build_record(context(), writer(walsender=sender()), standby(receiver=state))
+                self.assertEqual(state, rec["samples"][1]["receiver"])
+                self.assertEqual([], record.validate_record(rec))
+
     def test_sqlstate_reason_is_allowed(self):
         rec = record.build_record(context(), writer(flush=None, unavailable=dict(flush_lsn="error:57014")),
                                   standby())

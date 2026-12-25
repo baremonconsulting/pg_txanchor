@@ -44,7 +44,9 @@ TARGET_KINDS = ("exact", "lsn")
 PRIVILEGES = ("monitor", "basic")
 SENDER_STATES = ("startup", "catchup", "streaming", "backup", "stopping")
 # pg_stat_wal_receiver.status, or "present"/"absent" when only the pid is visible.
-RECEIVER_STATES = ("stopping", "starting", "streaming", "waiting", "restarting", "stopped",
+# pg_stat_wal_receiver.status in PostgreSQL 19, then the two values of a sample
+# without pg_read_all_stats, which sees only whether a receiver process exists.
+RECEIVER_STATES = ("stopped", "starting", "connecting", "streaming", "waiting", "restarting", "stopping",
                    "present", "absent")
 PAUSE_STATES = ("not paused", "pause requested", "paused")
 

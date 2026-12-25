@@ -150,9 +150,11 @@ typedef struct TxaCapture
 typedef struct TxaResult
 {
     bool pending;
-    /* The message that ended the transaction has ended. */
+    /*
+     * While the outcome waits for take, a message has ended outside a
+     * transaction, the last one at statement timestamp statement_start.
+     */
     bool message_ended;
-    /* statement_timestamp() when the transaction ended */
     TimestampTz statement_start;
     bool token_v2;
     TxaRequest request;
@@ -1341,8 +1343,11 @@ txa_message_end(void *arg)
     if (result.pending && result.request.report)
         txa_publish();
     /* What is left waits for take: see txa_result_survives(). */
-    if (result.pending)
+    if (result.pending && !IsTransactionOrTransactionBlock())
+    {
         result.message_ended = true;
+        result.statement_start = GetCurrentStatementStartTimestamp();
+    }
 
     /*
      * A change of identity that a function made and that outlasts the message
@@ -2162,10 +2167,12 @@ txa_commit_result(void)
  * also just before ReadyForQuery.  Their end must not discard an outcome that
  * take has yet to return.  Every message that starts a transaction sets
  * statement_timestamp() first, and a transaction starts at the statement
- * timestamp, so a transaction that starts after the message that ended the
- * armed transaction, at that message's statement timestamp, comes from no
- * message.  A transaction that a message of the client starts ends the
- * outcome, even one that no hook sees, such as an empty query's.  Only a
+ * timestamp.  txa_message_end() records the statement timestamp at the end of
+ * every message that leaves no transaction open, also of one that failed
+ * before it started a transaction.  Until the next message sets the statement
+ * timestamp, only a transaction that the server starts on its own starts at
+ * the recorded one.  A transaction that a message of the client starts ends
+ * the outcome, even one that no hook sees, such as an empty query's.  Only a
  * clock that returned the same microsecond for that message could keep the
  * outcome for take after it, and the outcome would still be the armed
  * transaction's.
@@ -2200,7 +2207,6 @@ txa_xact_callback(XactEvent event, void *arg)
         if (capture.armed)
         {
             result.pending = true;
-            result.statement_start = GetCurrentStatementStartTimestamp();
             result.request = capture.request;
             if (event == XACT_EVENT_ABORT)
                 result.reason = TXA_REASON_ABORTED;

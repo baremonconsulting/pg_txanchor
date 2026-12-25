@@ -17,7 +17,6 @@ ALLOWED = {
     # Server functions that neither allocate nor raise an error.
     "GetFlushRecPtr", "GetSystemIdentifier", "GetCurrentTransactionStopTimestamp",
     "GetTopFullTransactionIdIfAny", "GetCurrentTransactionStartTimestamp",
-    "GetCurrentStatementStartTimestamp",
     # C library functions and macros.
     "memset", "memcpy", "XLogRecPtrIsValid", "FullTransactionIdEquals", "IS_VALID_TIMESTAMP",
     # The guard of checked builds.

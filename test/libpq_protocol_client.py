@@ -24,6 +24,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 
 INETOID = 869
 INT4OID = 23
@@ -1446,6 +1447,183 @@ def deferred_sync_control(session):
     return "arm=%s take=%s" % (armed, exact(token))
 
 
+def idle_messages(session, want, timeout):
+    """Read what the server sends to a connection that libpq left idle, for up
+    to timeout seconds: only notices, parameter reports and notifications may
+    arrive.  Return True as soon as want(kind, body) has held for one of them
+    and no partial message is left, so that libpq finds the connection idle
+    again; return False if the time ran out first."""
+    fd = pq.PQsocket(session.conn)
+    pending, found = b"", False
+    end = time.monotonic() + timeout
+    while pending or not found:
+        left = end - time.monotonic()
+        if not pending and left <= 0:
+            break
+        if not select.select([fd], [], [], 30 if pending else left)[0]:
+            if pending:
+                fail("idle", "a message did not arrive whole")
+            break
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            fail("idle", "the server closed the connection")
+        pending += chunk
+        while len(pending) >= 5:
+            size = struct.unpack("!I", pending[1:5])[0]
+            if len(pending) < 1 + size:
+                break
+            kind, body = pending[:1], pending[5:1 + size]
+            pending = pending[1 + size:]
+            if kind not in (b"N", b"S", b"A"):
+                fail("idle", "unexpected message %r" % kind)
+            if want(kind, body):
+                found = True
+    return found
+
+
+CATCHUP_MESSAGE = b"ProcessCatchupEvent outside transaction"
+FLOOD_DBNAME = "regression_txa_32"
+# The advisory lock that notify_before_ready() makes its message wait for.
+NOTIFY_LOCK = 3287
+
+
+def failed_bind(session):
+    """A Bind of a statement that does not exist, and a Sync.  The Bind sets
+    statement_timestamp() and fails before it starts a transaction."""
+    raw = RawProtocol(session)
+    raw.send("failed bind", raw_bind([], "txa_pl_missing"), RAW_SYNC)
+    raw.until_error("failed bind", b"Z")
+
+
+def interrupt_before_take(session, row, interrupt, end="COMMIT", label=None,
+                          failed_message=False):
+    """TXA-32: between the end of an armed transaction and take, an idle
+    backend runs transactions of PostgreSQL's own that no hook sees.  It reads
+    the notification queue for a listening session, and it accepts
+    invalidation messages when the queue asks it to catch up.  take after them
+    still returns the outcome of the armed transaction, also after a message
+    that failed before it started a transaction (failed_message).  With
+    client_min_messages at debug4 the backend sends the DEBUG4 message of its
+    catch-up transaction, which shows that it ran.  The other connection
+    creates temporary tables in small batches until that message arrives: the
+    queue asks the backend furthest behind to catch up, but resets one that it
+    would overflow without asking.  All databases share the queue, so the
+    tables go to a database of their own, FLOOD_DBNAME, and their catalogue
+    changes leave this database as it was for the later suites."""
+    request = "pl-libpq-%s-before-take-%d" % (label or interrupt, row)
+    other = Session(DBNAME if interrupt == "notify" else FLOOD_DBNAME)
+    try:
+        load(session)
+        session.collect_notices()
+        session.simple("warm table", "SELECT count(*) FROM txa_pl_libpq")
+        if interrupt == "notify":
+            session.simple("listen", "LISTEN txa_pl_channel")
+        else:
+            session.simple("debug", "SET client_min_messages = debug4")
+        session.simple("begin", "BEGIN")
+        armed = session.simple("arm", "SELECT txanchor.arm('%s')" % request)
+        session.simple("insert", "INSERT INTO txa_pl_libpq VALUES (%d, '%s')" % (row, request))
+        session.simple("end", end)
+        if failed_message:
+            failed_bind(session)
+        if interrupt == "notify":
+            other.simple("notify", "NOTIFY txa_pl_channel")
+            if not idle_messages(session, lambda kind, body: kind == b"A", 30):
+                fail("notify", "the notification did not arrive")
+        else:
+            for batch in range(200):
+                other.simple("flood", "DO $$BEGIN FOR i IN 1..10 LOOP EXECUTE pg_catalog.format("
+                             "'CREATE TEMP TABLE txa_pl_flood_%%s(i integer)', %d + i); "
+                             "END LOOP; END$$" % (batch * 10))
+                if idle_messages(session, lambda kind, body: kind == b"N" and
+                                 CATCHUP_MESSAGE in body, 0.2):
+                    break
+            else:
+                fail("flood", "the backend was not asked to catch up")
+        token = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+        session.simple("listen" if interrupt == "notify" else "debug",
+                       "UNLISTEN *" if interrupt == "notify" else "RESET client_min_messages")
+    finally:
+        other.finish()
+    return "arm=%s take=%s" % (armed, exact(token))
+
+
+def notify_before_ready(session, row):
+    """TXA-32: a notification that arrives while the message that ends the
+    armed transaction runs is read after that message, just before
+    ReadyForQuery, in a transaction of PostgreSQL's own.  take after it still
+    returns the outcome.  The message waits for an advisory lock that the
+    other connection holds; that connection sends the notification once
+    pg_locks shows the wait, then releases the lock.  The message ends the
+    armed transaction with ROLLBACK, so the outcome is ABORTED whatever its
+    other statement did to the capture."""
+    request = "pl-libpq-notify-before-ready-%d" % row
+    other = Session(DBNAME)
+    try:
+        load(session)
+        session.collect_notices()
+        session.simple("warm table", "SELECT count(*) FROM txa_pl_libpq")
+        pid = int(session.simple("backend pid", "SELECT pg_catalog.pg_backend_pid()"))
+        session.simple("listen", "LISTEN txa_pl_channel")
+        other.simple("lock", "SELECT pg_catalog.pg_advisory_lock(%d)" % NOTIFY_LOCK)
+        session.simple("begin", "BEGIN")
+        armed = session.simple("arm", "SELECT txanchor.arm('%s')" % request)
+        session.simple("insert", "INSERT INTO txa_pl_libpq VALUES (%d, '%s')" % (row, request))
+        raw = RawProtocol(session)
+        raw.send("rollback", raw_message(b"Q", b"SELECT pg_catalog.pg_advisory_xact_lock(%d); "
+                                         b"ROLLBACK\0" % NOTIFY_LOCK))
+        deadline = time.monotonic() + 30
+        while other.simple("wait", "SELECT count(*) FROM pg_catalog.pg_locks WHERE pid = %d "
+                           "AND locktype = 'advisory' AND NOT granted" % pid) != "1":
+            if time.monotonic() > deadline:
+                fail("wait", "the message does not wait for the lock")
+            time.sleep(0.05)
+        other.simple("notify", "NOTIFY txa_pl_channel")
+        other.simple("unlock", "SELECT pg_catalog.pg_advisory_unlock(%d)" % NOTIFY_LOCK)
+        kinds = []
+        while not kinds or kinds[-1] != b"Z":
+            kinds.append(raw.receive("rollback")[0])
+        if b"A" not in kinds:
+            fail("rollback", "the notification did not arrive before ReadyForQuery")
+        token = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+        session.simple("listen", "UNLISTEN *")
+    finally:
+        other.finish()
+    return "arm=%s take=%s" % (armed, exact(token))
+
+
+def client_transaction_before_take(session, row, message, label=None, failed_message=False):
+    """TXA-32 controls: a transaction that a message of the client starts
+    between COMMIT and take still ends the result, even when no hook sees it,
+    also after a message that failed before it started a transaction
+    (failed_message).  An empty query starts and commits one in its own
+    message.  An Execute of a cursor held from an earlier transaction starts
+    one that its Sync commits."""
+    request = "pl-libpq-%s-before-take-%d" % (label or message, row)
+    load(session)
+    session.collect_notices()
+    session.simple("warm table", "SELECT count(*) FROM txa_pl_libpq")
+    if message == "held-execute":
+        session.simple("declare", "DECLARE txa_pl_held CURSOR WITH HOLD FOR SELECT 1")
+    session.simple("begin", "BEGIN")
+    armed = session.simple("arm", "SELECT txanchor.arm('%s')" % request)
+    session.simple("insert", "INSERT INTO txa_pl_libpq VALUES (%d, '%s')" % (row, request))
+    session.simple("commit", "COMMIT")
+    if failed_message:
+        failed_bind(session)
+    if message == "empty-query":
+        session.simple("empty query", "")
+    else:
+        raw = RawProtocol(session)
+        raw.send("execute held portal", raw_execute("txa_pl_held"), RAW_SYNC)
+        if raw.until("execute held portal", b"Z") != ["1"]:
+            fail("execute held portal", "expected the held row")
+    token = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+    if message == "held-execute":
+        session.simple("close", "CLOSE txa_pl_held")
+    return "arm=%s take=%s" % (armed, exact(token))
+
+
 def report_unreported_take(s):
     """TXA-44 T24 and T19: a backend that loads the library lazily reports no
     pg_txanchor.commit_token, before or after a transaction armed for take, and
@@ -2594,6 +2772,17 @@ CASES = {
     "fastpath-before-load": fastpath_before_load,
     "lo-read-after-arm": lo_read_after_arm,
     "deferred-sync-control": deferred_sync_control,
+    "notify-before-take": lambda s: interrupt_before_take(s, 80, "notify"),
+    "notify-after-rollback-before-take": lambda s: interrupt_before_take(
+        s, 81, "notify", end="ROLLBACK"),
+    "catchup-before-take": lambda s: interrupt_before_take(s, 82, "catchup"),
+    "empty-query-before-take": lambda s: client_transaction_before_take(s, 83, "empty-query"),
+    "held-execute-before-take": lambda s: client_transaction_before_take(s, 84, "held-execute"),
+    "failed-bind-notify-before-take": lambda s: interrupt_before_take(
+        s, 85, "notify", label="failed-bind-notify", failed_message=True),
+    "failed-bind-empty-query-before-take": lambda s: client_transaction_before_take(
+        s, 86, "empty-query", label="failed-bind-empty-query", failed_message=True),
+    "notify-before-ready": lambda s: notify_before_ready(s, 87),
     "failed-bind-in-savepoint": failed_bind_in_savepoint,
     "savepoint-rollback-before-arm": lambda s: failed_bind_in_savepoint(s, bind=False),
     "savepoint-release-control": lambda s: failed_bind_in_savepoint(s, bind=False,
@@ -2690,6 +2879,9 @@ CONNECT_OPTIONS = {
 
 # Cases whose messages go to the socket directly need a connection without encryption.
 RAW_CASES = {"fastpath-before-extended-begin", "fastpath-before-extended-begin-commit",
+             "notify-before-take", "notify-after-rollback-before-take", "catchup-before-take",
+             "held-execute-before-take", "failed-bind-notify-before-take",
+             "failed-bind-empty-query-before-take", "notify-before-ready",
              "generic-bind-before-arm",
              "utility-bind-before-begin", "utility-bind-synced-control",
              "preload-bind-before-first-hook", "preload-bind-before-first-hook-synced",

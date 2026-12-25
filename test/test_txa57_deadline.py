@@ -483,12 +483,30 @@ class OpenTests(unittest.TestCase):
         self.assertEqual((1, 0), direct.admission.state())
 
     def test_queue_time_counts_towards_the_deadline(self):
-        direct = self.make(read_limit=1, read_queue=1)
+        direct = self.make(read_limit=1, read_queue=1, read_reserve_s=0)
         self.hold(direct)
         start = time.monotonic()
         self.assertEqual("TIMEOUT", self.refusal(direct, deadline=client.Deadline(SHORT)))
         self.assertGreaterEqual(time.monotonic() - start, SHORT * 0.9)
         self.assertEqual(1, len(direct.dials))
+        self.assertEqual((1, 0), direct.admission.state())
+
+    def test_a_queued_read_leaves_the_queue_when_only_its_reserve_is_left(self):
+        # A read admitted later could not wait at all: the WAIT keeps the reserve.
+        direct = self.make(read_limit=1, read_queue=1, read_reserve_s=SHORT)
+        self.hold(direct)
+        start = time.monotonic()
+        self.assertEqual("TIMEOUT", self.refusal(direct, deadline=client.Deadline(3 * SHORT)))
+        self.assertGreaterEqual(time.monotonic() - start, 1.8 * SHORT)
+        self.assertLess(time.monotonic() - start, 2.8 * SHORT)
+        self.assertEqual(1, len(direct.dials))
+
+    def test_a_read_without_time_for_its_reserve_never_queues(self):
+        direct = self.make(read_limit=1, read_queue=1, read_reserve_s=1.0)
+        self.hold(direct)
+        start = time.monotonic()
+        self.assertEqual("TIMEOUT", self.refusal(direct, deadline=client.Deadline(0.5)))
+        self.assertLess(time.monotonic() - start, SHORT)
         self.assertEqual((1, 0), direct.admission.state())
 
     def test_a_queued_open_takes_the_released_slot(self):

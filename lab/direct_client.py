@@ -268,7 +268,9 @@ class DirectClient:
 
         On a client with read limits a reader session first takes a slot: a
         full queue is REJECTED at once, and the time in the queue counts
-        towards the deadline.  Without a deadline a reader never queues."""
+        towards the deadline.  A reader leaves the queue with TIMEOUT when
+        only read_reserve_s is left, since its WAIT keeps that reserve.
+        Without a deadline a reader never queues."""
         if deadline is not None and not isinstance(deadline, Deadline):
             raise Refusal("UNSUPPORTED")
         declaration = self.authority_file.load()
@@ -278,7 +280,8 @@ class DirectClient:
         ticket = None
         if gate is not None:
             ticket = next(self._tickets)
-            latest = time.monotonic() + deadline.remaining() if deadline is not None else -math.inf
+            latest = (time.monotonic() + deadline.remaining() - self.read_reserve_s
+                      if deadline is not None else -math.inf)
             admission = gate.enter(latest, ticket)
             if admission.status != "admitted":
                 raise Refusal("TIMEOUT" if admission.status == "expired" and deadline is not None

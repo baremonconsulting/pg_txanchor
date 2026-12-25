@@ -90,7 +90,8 @@ def schedule_sha(schedule):
 
 def complete(names):
     """Whether the arms run make up TXA-27's plan or TXA-57's deadline plan."""
-    return set(names) >= set(REQUIRED_ARMS) or set(names) >= set(REQUIRED_DEADLINE_ARMS)
+    names = set(names)
+    return names >= set(REQUIRED_ARMS) or names >= set(REQUIRED_DEADLINE_ARMS)
 
 
 def quantile(values, q):

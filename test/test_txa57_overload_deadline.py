@@ -5,6 +5,7 @@ names the client's tickets, the request runner against stand-in sessions and the
 audit's deadline checks against simulated evidence."""
 
 import itertools
+import json
 import pathlib
 import sys
 import tempfile
@@ -43,6 +44,36 @@ def simulate_deadline(arm, repetition=1):
                 if phase["phase"] == "wait_started":
                     phase["timeout_ms"] = int((record["deadline_at"] - arm["reserve_s"] - phase["t"]) * 1000)
     return evidence
+
+
+def without_gate(evidence):
+    """A client without limits has no gate: no events, and no admission in the records."""
+    evidence["events"] = []
+    for record in evidence["records"]:
+        for key in ("gate", "queued_s", "decided"):
+            record.pop(key, None)
+    return evidence
+
+
+def write_plan(root, evidences):
+    """Evidence of several arms of one repetition in one directory, as the laboratory writes it."""
+    root = pathlib.Path(root)
+    metas = [dict(e["meta"], logs_after=dict(writer=0, reader=0)) for e in evidences]
+
+    def lines(rows):
+        return "".join(json.dumps(row) + "\n" for row in rows)
+
+    (root / "o2-plan.json").write_text(json.dumps(dict(repeat=1, plan=[meta["arm"] for meta in metas])))
+    (root / "authority.jsonl").write_text(json.dumps(dict(timeline=1)) + "\n")
+    (root / "o2-arms.jsonl").write_text(lines(metas))
+    (root / "o2-gate.jsonl").write_text(lines(dict(tag=m["tag"], events=e["events"]) for m, e in zip(metas, evidences)))
+    (root / "o2-samples.jsonl").write_text(lines(e["samples"] for e in evidences))
+    (root / "o2-commits.jsonl").write_text(lines(dict(tag=m["tag"], commits=e["commits"])
+                                                 for m, e in zip(metas, evidences)))
+    (root / "o2-requests.jsonl").write_text(lines(dict(r, tag=m["tag"]) for m, e in zip(metas, evidences)
+                                                  for r in e["records"]))
+    for node in ("writer", "reader"):
+        (root / f"{node}.log").write_text("")
 
 
 class PlanTests(unittest.TestCase):
@@ -234,6 +265,17 @@ class DeadlineAuditTests(unittest.TestCase):
         partner = dict(tag="r1-deadline-paused", repetition=1, arm=D_PAUSED, schedule_sha="s", arrivals=3)
         self.assertEqual([], audit.paired_arrivals([partner, meta]))
         self.assertTrue(audit.paired_arrivals([meta])[0].endswith("has no paused arm to compare with"))
+
+    def test_the_full_deadline_plan_can_pass(self):
+        evidences = [simulate_deadline(D_PAUSED), simulate_deadline(D_SLOW_OVER),
+                     without_gate(simulate_deadline(D_UNBOUNDED))]
+        with tempfile.TemporaryDirectory() as root:
+            write_plan(root, evidences)
+            summary, problems = audit.audit(root)
+        self.assertEqual([], problems)
+        self.assertEqual("PASS", summary["result"])
+        self.assertEqual(["server-backends-over-limit", "server-waits-over-limit"],
+                         summary["arms"]["r1-deadline-unbounded"]["findings"])
 
     def test_either_full_plan_is_complete(self):
         self.assertTrue(audit.complete({arm["name"] for arm in driver.plan()}))

@@ -59,7 +59,8 @@ class TracedClient(DirectClient):
         return super()._connect(endpoint, declaration)
 
     def _new_session(self, connection, endpoint, declaration, writer):
-        return TracedSession(self.authority_file, connection, endpoint, declaration, writer)
+        return TracedSession(self.authority_file, connection, endpoint, declaration, writer,
+                             diagnostics=self.diagnostics)
 
 
 class ProtocolFixture(Fixture):

@@ -14,6 +14,7 @@ import time
 import types
 import unittest
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -44,6 +45,37 @@ def simulate_deadline(arm, repetition=1):
                 if phase["phase"] == "wait_started":
                     phase["timeout_ms"] = int((record["deadline_at"] - arm["reserve_s"] - phase["t"]) * 1000)
     return evidence
+
+
+STANDBY_CLOCK = datetime(2026, 12, 21, tzinfo=timezone.utc)
+
+
+def with_server_clock(evidence):
+    """The standby's clock on the samples and on the snapshots, as the laboratory records it."""
+    for sample in evidence["samples"]["samples"]:
+        sample["server"] = (STANDBY_CLOCK + timedelta(seconds=sample["t"])).isoformat()
+    for record in evidence["records"]:
+        for entry in record.get("read_trace") or []:
+            if entry["phase"] == "snapshot":
+                entry["stamp"] = (STANDBY_CLOCK + timedelta(seconds=entry["t"])).isoformat()
+    return evidence
+
+
+def sample_around_a_snapshot(evidence):
+    """A SATISFIED read whose COMMIT replay covered between the reader samples just before and
+    just after its snapshot: the snapshot and those two samples."""
+    reader = [s for s in evidence["samples"]["samples"] if s["node"] == "reader"]
+    commits = {int(xid): end for xid, _, end in evidence["commits"]}
+    for record in evidence["records"]:
+        if record["outcome"] != "SATISFIED":
+            continue
+        snapshot = next(p for p in record["read_trace"] if p["phase"] == "snapshot")
+        before = [s for s in reader if s["t"] < snapshot["t"]]
+        after = next((s for s in reader if s["t"] >= snapshot["t"]), None)
+        end = int(commits[record["xid"]].replace("/", ""), 16)
+        if before and after and int(before[-1]["replay"].replace("/", ""), 16) < end:
+            return snapshot, before[-1], after
+    raise AssertionError("no read whose COMMIT replayed between two samples")
 
 
 def without_gate(evidence):
@@ -247,6 +279,41 @@ class DeadlineAuditTests(unittest.TestCase):
         record = next(r for r in evidence["records"] if r["outcome"] == "SATISFIED")
         record["released"] = record["deadline_at"] + 0.01
         self.assert_finds(evidence, "satisfied-after-deadline", "check_budget")
+
+    def test_a_deadline_that_started_after_the_request(self):
+        # A driver that starts the deadline late, at the gate as TXA-27 did, charges the WAIT
+        # consistently with it: only the start of the request shows the difference.
+        evidence = simulate_deadline(D_PAUSED)
+        record = next(r for r in evidence["records"]
+                      if any(p["phase"] == "wait_started" for p in r.get("read_trace", [])))
+        record["deadline_at"] += 1.0
+        for entry in record["read_trace"]:
+            if entry["phase"] == "wait_started":
+                entry["timeout_ms"] += 1000
+        self.assert_finds(evidence, "deadline-start", "check_budget")
+
+    def test_a_rejection_that_came_after_a_wait(self):
+        for evidence in (simulate_deadline(D_PAUSED), o2.simulate(o2.TINY)):
+            with self.subTest(arm=evidence["meta"]["arm"]["name"]):
+                record = next(r for r in evidence["records"] if r["outcome"] == "REJECTED")
+                record["finished"] = record["submitted"] + 0.6
+                self.assert_finds(evidence, "gate-late-reject", "check_gate")
+
+    def test_a_sample_stamped_after_the_snapshot_but_taken_before_it(self):
+        # The sampler stamps its local time when the query returns.  On a busy host that can
+        # come after a snapshot that the standby took later, while replay was short of the
+        # COMMIT; the standby's own clock orders the two.
+        evidence = with_server_clock(simulate_deadline(D_SLOW_OVER))
+        snapshot, before, after = sample_around_a_snapshot(evidence)
+        taken = datetime.fromisoformat(snapshot["stamp"]) - timedelta(milliseconds=3)
+        after.update(server=taken.isoformat(), replay=before["replay"])
+        self.assertNotIn("false-satisfied", self.findings(evidence))
+
+    def test_a_sample_taken_after_the_snapshot_short_of_the_commit(self):
+        evidence = with_server_clock(simulate_deadline(D_SLOW_OVER))
+        snapshot, before, after = sample_around_a_snapshot(evidence)
+        after["replay"] = before["replay"]
+        self.assert_finds(evidence, "false-satisfied", "check_satisfied")
 
     def test_a_deadline_arm_that_never_filled_the_queue(self):
         evidence = simulate_deadline(D_PAUSED)

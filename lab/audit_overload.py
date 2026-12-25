@@ -27,6 +27,7 @@ import json
 import math
 import random
 import re
+from datetime import datetime
 from pathlib import Path
 
 LINGER_S = 0.5          # a backend may outlive its client's close by this much
@@ -38,6 +39,8 @@ RECOVERY_S = 2.0        # after a resume, requests arriving this much later must
 MARK_SLACK_S = 0.5
 CHARGE_SLACK_MS = 2
 HARD_GRACE_S = 1.0      # TXA-57: the client returns within the deadline and this grace
+ANCHOR_SLACK_S = 0.001  # TXA-57: the deadline starts between the request's start and its capture
+REJECT_SLACK_S = 0.25   # a rejection comes at once, without a wait in the queue
 MAX_WAIT_MS = 60000
 BOUNDED_OUTCOMES = {"SATISFIED", "TIMEOUT", "REJECTED", "QUEUE_TIMEOUT", "BUDGET_EXHAUSTED"}
 CONTROL_FAILURES = {
@@ -151,8 +154,17 @@ class Arm:
         found = self.commits.get(int(record["xid"]) & 0xFFFFFFFF) if record.get("xid") is not None else None
         return found[1] if found else None
 
-    def replay_after(self, t):
-        """The replay position of the first reader sample taken at or after t."""
+    def replay_after(self, t, stamp=None):
+        """The replay position of the first reader sample taken at or after t.
+
+        With stamp, the standby's clock at the start of a statement on the standby, the
+        first sample that the standby took at or after it.  The sampler stamps its local
+        time only when its query returns, so on a busy host a sample taken before a
+        snapshot can carry a later local time than the snapshot."""
+        if stamp is not None:
+            at = datetime.fromisoformat(stamp)
+            return next((lsn(s["replay"]) for s in self.reader
+                         if datetime.fromisoformat(s["server"]) >= at), None)
         return next((lsn(s["replay"]) for s in self.reader if s["t"] >= t), None)
 
     def first_cover(self, end):
@@ -245,6 +257,9 @@ class Arm:
         for record in self.requests:
             if "gate" in record and (record["gate"] == "admitted") != (record["request"] in admitted):
                 self.find("gate-log", f"{record['request']}: gate {record['gate']} disagrees with the log")
+            if record["outcome"] == "REJECTED" and record["finished"] - record["submitted"] > REJECT_SLACK_S:
+                self.find("gate-late-reject", f"{record['request']} rejected "
+                                              f"{record['finished'] - record['submitted']:.3f} s after it arrived")
 
     # --- C3: what the standby saw ----------------------------------------------------------
     def reader_owner(self, pid, t):
@@ -300,6 +315,10 @@ class Arm:
             if "deadline_at" not in record or ended is None:
                 self.find("budget-overrun", f"{record['request']}: no deadline or no end")
                 continue
+            begun = record["deadline_at"] - self.arm["budget_s"]
+            if not record["started"] - ANCHOR_SLACK_S <= begun <= record.get("writer_opened", -1) + ANCHOR_SLACK_S:
+                self.find("deadline-start", f"{record['request']}: the deadline started at {begun:.6f}, "
+                                            f"the request at {record['started']}")
             if ended - record["deadline_at"] > HARD_GRACE_S + BUDGET_SLACK_S:
                 self.find("budget-overrun", f"{record['request']} ended {ended - record['deadline_at']:.3f} s "
                                             f"after its deadline")
@@ -367,7 +386,7 @@ class Arm:
             if end is None:
                 self.find("false-satisfied", f"{name}: no COMMIT record for XID {record.get('xid')}")
                 continue
-            replay = self.replay_after(snapshot["t"])
+            replay = self.replay_after(snapshot["t"], snapshot.get("stamp"))
             if replay is None:
                 self.find("replay-unsampled", f"{name}: no standby sample after the snapshot")
             elif replay < end:

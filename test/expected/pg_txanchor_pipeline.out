@@ -2067,7 +2067,10 @@ DROP DATABASE regression_txa_c3 WITH (FORCE);
 --     ROLLBACK.  Controls: a transaction that a message of the client starts
 --     still ends the result when no hook sees it, here an empty query and an
 --     Execute of a cursor held from an earlier transaction, committed by its
---     Sync.  The catch-up case creates temporary tables in a database of its
+--     Sync.  A message that fails before it starts a transaction, a Bind of a
+--     statement that does not exist, changes neither: a notification after it
+--     leaves the outcome, and an empty query after it ends the outcome.  The
+--     catch-up case creates temporary tables in a database of its
 --     own, whose invalidation messages reach this backend too, so that their
 --     catalogue changes leave this database as it was for the later suites.
 \set pl_result `:pl_client notify-before-take`
@@ -2098,6 +2101,20 @@ SELECT :'pl_result' AS held_execute_before_take;
  arm=ARMED take=UNAVAILABLE:NO_TOKEN
 (1 row)
 
+\set pl_result `:pl_client failed-bind-notify-before-take`
+SELECT :'pl_result' AS failed_bind_notify_before_take;
+ failed_bind_notify_before_take 
+--------------------------------
+ arm=ARMED take=EXACT
+(1 row)
+
+\set pl_result `:pl_client failed-bind-empty-query-before-take`
+SELECT :'pl_result' AS failed_bind_empty_query_before_take;
+ failed_bind_empty_query_before_take 
+-------------------------------------
+ arm=ARMED take=UNAVAILABLE:NO_TOKEN
+(1 row)
+
 SET client_min_messages = warning;
 DROP DATABASE IF EXISTS regression_txa_32;
 RESET client_min_messages;
@@ -2111,13 +2128,15 @@ SELECT :'pl_result' AS catchup_before_take;
 
 DROP DATABASE regression_txa_32 WITH (FORCE);
 SELECT id, op FROM txa_pl_libpq WHERE id >= 80 ORDER BY id;
- id |                  op                  
-----+--------------------------------------
+ id |                       op                        
+----+-------------------------------------------------
  80 | pl-libpq-notify-before-take-80
  82 | pl-libpq-catchup-before-take-82
  83 | pl-libpq-empty-query-before-take-83
  84 | pl-libpq-held-execute-before-take-84
-(4 rows)
+ 85 | pl-libpq-failed-bind-notify-before-take-85
+ 86 | pl-libpq-failed-bind-empty-query-before-take-86
+(6 rows)
 
 SELECT id, op FROM txa_pl ORDER BY id;
  id |        op        

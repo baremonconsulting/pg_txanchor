@@ -976,7 +976,10 @@ DROP DATABASE regression_txa_c3 WITH (FORCE);
 --     Execute of a cursor held from an earlier transaction, committed by its
 --     Sync.  A message that fails before it starts a transaction, a Bind of a
 --     statement that does not exist, changes neither: a notification after it
---     leaves the outcome, and an empty query after it ends the outcome.  The
+--     leaves the outcome, and an empty query after it ends the outcome.  A
+--     notification that arrives while the message that ends the armed
+--     transaction runs is read just before ReadyForQuery and leaves the
+--     outcome too; that message ends the transaction with ROLLBACK.  The
 --     catch-up case creates temporary tables in a database of its
 --     own, whose invalidation messages reach this backend too, so that their
 --     catalogue changes leave this database as it was for the later suites.
@@ -992,6 +995,8 @@ SELECT :'pl_result' AS held_execute_before_take;
 SELECT :'pl_result' AS failed_bind_notify_before_take;
 \set pl_result `:pl_client failed-bind-empty-query-before-take`
 SELECT :'pl_result' AS failed_bind_empty_query_before_take;
+\set pl_result `:pl_client notify-before-ready`
+SELECT :'pl_result' AS notify_before_ready;
 SET client_min_messages = warning;
 DROP DATABASE IF EXISTS regression_txa_32;
 RESET client_min_messages;

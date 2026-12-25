@@ -1483,6 +1483,8 @@ def idle_messages(session, want, timeout):
 
 CATCHUP_MESSAGE = b"ProcessCatchupEvent outside transaction"
 FLOOD_DBNAME = "regression_txa_32"
+# The advisory lock that notify_before_ready() makes its message wait for.
+NOTIFY_LOCK = 3287
 
 
 def failed_bind(session):
@@ -1496,8 +1498,8 @@ def failed_bind(session):
 def interrupt_before_take(session, row, interrupt, end="COMMIT", label=None,
                           failed_message=False):
     """TXA-32: between the end of an armed transaction and take, an idle
-    backend runs transactions of PostgreSQL's own that no hook sees.  It
-    delivers a notification to a listening session, and it accepts
+    backend runs transactions of PostgreSQL's own that no hook sees.  It reads
+    the notification queue for a listening session, and it accepts
     invalidation messages when the queue asks it to catch up.  take after them
     still returns the outcome of the armed transaction, also after a message
     that failed before it started a transaction (failed_message).  With
@@ -1541,6 +1543,50 @@ def interrupt_before_take(session, row, interrupt, end="COMMIT", label=None,
         token = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
         session.simple("listen" if interrupt == "notify" else "debug",
                        "UNLISTEN *" if interrupt == "notify" else "RESET client_min_messages")
+    finally:
+        other.finish()
+    return "arm=%s take=%s" % (armed, exact(token))
+
+
+def notify_before_ready(session, row):
+    """TXA-32: a notification that arrives while the message that ends the
+    armed transaction runs is read after that message, just before
+    ReadyForQuery, in a transaction of PostgreSQL's own.  take after it still
+    returns the outcome.  The message waits for an advisory lock that the
+    other connection holds; that connection sends the notification once
+    pg_locks shows the wait, then releases the lock.  The message ends the
+    armed transaction with ROLLBACK, so the outcome is ABORTED whatever its
+    other statement did to the capture."""
+    request = "pl-libpq-notify-before-ready-%d" % row
+    other = Session(DBNAME)
+    try:
+        load(session)
+        session.collect_notices()
+        session.simple("warm table", "SELECT count(*) FROM txa_pl_libpq")
+        pid = int(session.simple("backend pid", "SELECT pg_catalog.pg_backend_pid()"))
+        session.simple("listen", "LISTEN txa_pl_channel")
+        other.simple("lock", "SELECT pg_catalog.pg_advisory_lock(%d)" % NOTIFY_LOCK)
+        session.simple("begin", "BEGIN")
+        armed = session.simple("arm", "SELECT txanchor.arm('%s')" % request)
+        session.simple("insert", "INSERT INTO txa_pl_libpq VALUES (%d, '%s')" % (row, request))
+        raw = RawProtocol(session)
+        raw.send("rollback", raw_message(b"Q", b"SELECT pg_catalog.pg_advisory_xact_lock(%d); "
+                                         b"ROLLBACK\0" % NOTIFY_LOCK))
+        deadline = time.monotonic() + 30
+        while other.simple("wait", "SELECT count(*) FROM pg_catalog.pg_locks WHERE pid = %d "
+                           "AND locktype = 'advisory' AND NOT granted" % pid) != "1":
+            if time.monotonic() > deadline:
+                fail("wait", "the message does not wait for the lock")
+            time.sleep(0.05)
+        other.simple("notify", "NOTIFY txa_pl_channel")
+        other.simple("unlock", "SELECT pg_catalog.pg_advisory_unlock(%d)" % NOTIFY_LOCK)
+        kinds = []
+        while not kinds or kinds[-1] != b"Z":
+            kinds.append(raw.receive("rollback")[0])
+        if b"A" not in kinds:
+            fail("rollback", "the notification did not arrive before ReadyForQuery")
+        token = session.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+        session.simple("listen", "UNLISTEN *")
     finally:
         other.finish()
     return "arm=%s take=%s" % (armed, exact(token))
@@ -2736,6 +2782,7 @@ CASES = {
         s, 85, "notify", label="failed-bind-notify", failed_message=True),
     "failed-bind-empty-query-before-take": lambda s: client_transaction_before_take(
         s, 86, "empty-query", label="failed-bind-empty-query", failed_message=True),
+    "notify-before-ready": lambda s: notify_before_ready(s, 87),
     "failed-bind-in-savepoint": failed_bind_in_savepoint,
     "savepoint-rollback-before-arm": lambda s: failed_bind_in_savepoint(s, bind=False),
     "savepoint-release-control": lambda s: failed_bind_in_savepoint(s, bind=False,
@@ -2834,7 +2881,7 @@ CONNECT_OPTIONS = {
 RAW_CASES = {"fastpath-before-extended-begin", "fastpath-before-extended-begin-commit",
              "notify-before-take", "notify-after-rollback-before-take", "catchup-before-take",
              "held-execute-before-take", "failed-bind-notify-before-take",
-             "failed-bind-empty-query-before-take",
+             "failed-bind-empty-query-before-take", "notify-before-ready",
              "generic-bind-before-arm",
              "utility-bind-before-begin", "utility-bind-synced-control",
              "preload-bind-before-first-hook", "preload-bind-before-first-hook-synced",

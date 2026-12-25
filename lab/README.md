@@ -606,9 +606,10 @@ bystander probes the standby.
 
 The audit reads only the evidence files. It recomputes the seeded schedules
 and replays the gate's event log. It checks the bounds on the gate and on
-the standby, the budget, the release of writer resources, one connection
-per read, every `SATISFIED` read against the receipt in its snapshot, the
-genuine COMMIT and later replay, and the server logs. It checks that
+the standby, that rejections come at once, the budget, the release of
+writer resources, one connection per read, every `SATISFIED` read against
+the receipt in its snapshot, the genuine COMMIT and the standby's replay
+after the snapshot on the standby's own clock, and the server logs. It checks that
 `unbounded` differs from `paused` only in those limits and reports the two
 side by side. Only a run of all six arms can pass; a clean run of fewer
 arms is reported as `PARTIAL`.
@@ -814,10 +815,10 @@ Each arm runs a client of its own with `read_limit` 8 and `read_queue` 16,
 and the deadline starts with the request, so it covers the capture as well.
 The comparison arm `deadline-unbounded` has the same arrivals and deadline
 without the client's limits. The audit replays the client's admissions
-under the request names. Instead of the gate's budget, it checks that
-every answer came by the deadline plus one second, that no `SATISFIED`
-result was released after its deadline, and that every `WAIT` asked for
-the time left before the reserve. `deadline-unbounded` must exceed the
+under the request names. Instead of the gate's budget, it checks that each
+deadline started with its request, that every answer came by the deadline
+plus one second, that no `SATISFIED` result was released after its
+deadline, and that every `WAIT` asked for the time left before the reserve. `deadline-unbounded` must exceed the
 limits on the waits and backends of the standby. Only a run of all three
 arms can pass.
 

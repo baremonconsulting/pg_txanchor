@@ -10,6 +10,8 @@ only counts them: the laboratory's control without a gate.
 
 Every change of the counts is appended to `events` under the gate's lock, with the
 monotonic time, so that the occupancy and the queue length can be replayed exactly.
+With `record=False` nothing is kept and `events` is None.  Since TXA-57 the reference
+client holds such a gate for its own reader sessions (DirectClient read_limit).
 """
 
 import threading
@@ -34,7 +36,7 @@ class _Ticket:
 
 
 class AdmissionGate:
-    def __init__(self, *, limit, queue_limit, clock=time.monotonic):
+    def __init__(self, *, limit, queue_limit, clock=time.monotonic, record=True):
         if limit is not None and (type(limit) is not int or limit < 1):
             raise ValueError("limit must be a positive integer or None")
         if type(queue_limit) is not int or queue_limit < 0 or (limit is None and queue_limit):
@@ -46,11 +48,12 @@ class AdmissionGate:
         self._changed = threading.Condition(self._lock)
         self._active = 0
         self._queue = deque()
-        self.events = []
+        self.events = [] if record else None
 
     def _log(self, event, name, **details):
-        self.events.append(dict(t=self._clock(), event=event, request=name,
-                                active=self._active, queued=len(self._queue), **details))
+        if self.events is not None:
+            self.events.append(dict(t=self._clock(), event=event, request=name,
+                                    active=self._active, queued=len(self._queue), **details))
         self._changed.notify_all()
 
     def state(self):

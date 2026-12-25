@@ -1,0 +1,406 @@
+"""TXA-57: the independent audit of the deadline cases O1-D (stopped synchronous standby)
+and O3-D (WAIT timeout).  These tests need no server: they build the evidence that a
+clean run records, check that the audit passes it, and change it so that each check
+must fail."""
+
+import copy
+import importlib.util
+import json
+import pathlib
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "lab" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+audit_module = load("audit_deadline")
+PLAN = audit_module.PLAN
+GRACE = audit_module.HARD_GRACE_S
+
+
+def text_lsn(number):
+    return f"{number >> 32:X}/{number & 0xFFFFFFFF:X}"
+
+
+def satisfied_read(request, xid, started, deadline_at):
+    """A read released from the standby with the receipt of its own write."""
+    receipt = [request, f"op-{request}", str(xid)]
+    trace = [dict(phase="wait_started", t=started + 0.004, timeout_ms=1000),
+             dict(phase="wait_finished", t=started + 0.005, status="success"),
+             dict(phase="snapshot", t=started + 0.006, receipts={request: receipt}),
+             dict(phase="replay", t=started + 0.007, stage="release",
+                  observation=dict(endpoint="reader", completed_tli=1))]
+    return dict(outcome="SATISFIED", started=started, finished=started + 0.008, pid=6100,
+                deadline_at=deadline_at, receipt=receipt, trace=trace)
+
+
+def clean_run(case, rep=1):
+    """The record of one case of a run in which everything went to plan."""
+    plan = PLAN[case]
+    budget = plan["budget_s"]
+    request = f"o1d-{case[0]}-{rep}"
+    xid, pid = 700 + rep, 5000 + rep
+    commit = dict(start_lsn=text_lsn(0x3000000 + rep * 0x100), end_lsn=text_lsn(0x3000080 + rep * 0x100))
+    capture = dict(outcome=plan["capture"], expired=plan["expired"], token="TXA2:...", xid=xid, pid=pid,
+                   started=0.001, trace=[dict(phase="before_arm", t=0.01), dict(phase="before_write", t=0.02)])
+    run = dict(case=case, rep=rep, request=request, budget_s=budget, reserve_s=plan["reserve_s"],
+               wait_ms=plan["wait_ms"], deadline_at=budget, condition={}, read=None, control=None, relay=[],
+               server=dict(waits=[], commit=commit, receipts=1, backends_after=0), capture=capture)
+    if case != "b-write-blocked":
+        capture["trace"].append(dict(phase="before_commit", t=0.05, xid=xid))
+    if case == "a-commit-cancelled":
+        run["condition"] = dict(sync_walsenders=0)
+        run["server"]["waits"] = [dict(t=0.06, pid=pid, wait_event_type="IPC", wait_event="SyncRep")]
+        capture["finished"] = budget + 0.012
+        capture["trace"] += [dict(phase="committed", t=budget + 0.006, xid=xid),
+                             dict(phase="captured", t=budget + 0.011, xid=xid)]
+        run["read"] = dict(outcome="TIMEOUT", started=budget + 0.013, finished=budget + 0.014, pid=None,
+                           deadline_at=budget, receipt=None, trace=[])
+        run["control"] = satisfied_read(request, xid, budget + 2.0, budget + 12.0)
+    elif case == "b-write-blocked":
+        run["condition"] = dict(lock="SHARE")
+        run["server"].update(waits=[dict(t=0.06, pid=pid, wait_event_type="Lock", wait_event="relation")],
+                             commit=None, receipts=0)
+        capture.update(xid=None, token=None, finished=budget + 0.02)
+    elif case == "c-connection-lost":
+        run["condition"] = dict(sync_walsenders=0)
+        run["server"]["waits"] = [dict(t=0.1, pid=pid, wait_event_type="IPC", wait_event="SyncRep")]
+        run["relay"] = [dict(t=0.3, mode="cut"), dict(t=0.5, mode="pass")]
+        capture.update(token=None, finished=0.31)
+    elif case == "d-network-held":
+        run["relay"] = [dict(t=0.049, mode="hold"), dict(t=budget + 1.2, mode="pass")]
+        capture.update(token=None, finished=budget + GRACE + 0.004)
+    elif case == "g-read-blocked":
+        run["condition"] = dict(standby_lock=True)
+        capture.update(finished=0.03, trace=capture["trace"] + [dict(phase="captured", t=0.029, xid=xid)])
+        timeout_ms = int((budget - plan["reserve_s"] - 0.21) * 1000)
+        trace = [dict(phase="wait_started", t=0.21, timeout_ms=timeout_ms),
+                 dict(phase="wait_finished", t=0.212, status="success"),
+                 dict(phase="read_error", t=budget + 0.07, sqlstate="57014")]
+        run["read"] = dict(outcome="TIMEOUT", started=0.2, finished=budget + 0.071, pid=6300,
+                           deadline_at=budget, receipt=None, trace=trace)
+    else:
+        run["condition"] = dict(pause_state="paused")
+        capture.update(finished=0.03, trace=capture["trace"] + [dict(phase="captured", t=0.029, xid=xid)])
+        waited = 0.04
+        timeout_ms = int((budget - plan["reserve_s"] - waited) * 1000)
+        ended = waited + timeout_ms / 1000 + 0.002
+        trace = [dict(phase="wait_started", t=waited, timeout_ms=timeout_ms),
+                 dict(phase="wait_finished", t=ended, status="timeout")]
+        run["read"] = dict(outcome="TIMEOUT", started=0.031, finished=ended + 0.003, pid=6200,
+                           deadline_at=budget, receipt=None, trace=trace)
+    return run
+
+
+def log_line(pid, level, message):
+    return f"2026-12-25 12:00:00.000 UTC [{pid}] [txa4-direct] {level}:  {message}\n"
+
+
+def evidence(repeat=1, cases=None):
+    """Plan, runs, TXA-28 records and server logs of a clean run."""
+    cases = list(cases or PLAN)
+    runs, records, writer = [], [], ""
+    for rep in range(1, repeat + 1):
+        for case in cases:
+            run = clean_run(case, rep)
+            start = len(writer.encode())
+            writer += log_line(1, "LOG", "statement: SELECT 1")
+            if case == "a-commit-cancelled":
+                writer += log_line(run["capture"]["pid"], "WARNING", audit_module.CANCEL_WARNING)
+            run["logs"] = dict(writer=[start, len(writer.encode())], reader=[0, 0], sync=[0, 0])
+            if case in ("e-wait-timeout", "f-closely-spaced"):
+                records.append(dict(request=run["request"], side="read", phase="wait", outcome="TIMEOUT",
+                                    phase_result="timeout", notes=["replay-paused"]))
+            runs.append(run)
+    plan = dict(cases=cases, repeat=repeat, plan={case: PLAN[case] for case in cases}, hard_grace_s=GRACE)
+    return dict(plan=plan, runs=runs, records=records, logs=dict(writer=writer, reader="", sync=""))
+
+
+def write(root, ev):
+    (root / "plan.json").write_text(json.dumps(ev["plan"]))
+    (root / "deadline-runs.jsonl").write_text("".join(json.dumps(run) + "\n" for run in ev["runs"]))
+    (root / "records.jsonl").write_text("".join(json.dumps(rec) + "\n" for rec in ev["records"]))
+    for node, text in ev["logs"].items():
+        (root / f"{node}.log").write_text(text)
+
+
+def run_audit(ev):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        write(root, ev)
+        return audit_module.audit(root)
+
+
+def find(ev, case, rep=1):
+    return next(run for run in ev["runs"] if run["case"] == case and run["rep"] == rep)
+
+
+class PlanTests(unittest.TestCase):
+    def test_the_plan_covers_the_stopped_standby_and_the_wait_timeout(self):
+        families = {case: plan["family"] for case, plan in PLAN.items()}
+        self.assertEqual(sorted(case for case, family in families.items() if family == "O1-D"),
+                         ["a-commit-cancelled", "b-write-blocked", "c-connection-lost", "d-network-held"])
+        self.assertEqual(sorted(case for case, family in families.items() if family == "O3-D"),
+                         ["e-wait-timeout", "f-closely-spaced", "g-read-blocked"])
+
+    def test_a_capture_is_timeout_only_when_commit_was_never_sent(self):
+        for case, plan in PLAN.items():
+            if plan["capture"] == "TIMEOUT":
+                self.assertEqual(case, "b-write-blocked")
+        self.assertEqual(PLAN["a-commit-cancelled"]["capture"], "EXACT")
+        self.assertTrue(PLAN["a-commit-cancelled"]["expired"])
+        self.assertEqual(PLAN["c-connection-lost"]["capture"], "COMMIT_UNKNOWN")
+        self.assertFalse(PLAN["c-connection-lost"]["expired"])
+        self.assertEqual(PLAN["d-network-held"]["capture"], "COMMIT_UNKNOWN")
+        self.assertTrue(PLAN["d-network-held"]["expired"])
+
+    def test_the_closely_spaced_case_has_no_reserve(self):
+        self.assertEqual(PLAN["f-closely-spaced"]["reserve_s"], 0)
+        self.assertGreater(PLAN["e-wait-timeout"]["reserve_s"], 0)
+        for case in ("e-wait-timeout", "f-closely-spaced", "g-read-blocked"):
+            self.assertGreater(PLAN[case]["wait_ms"], PLAN[case]["budget_s"] * 1000)
+
+
+class AuditTests(unittest.TestCase):
+    def assertFinding(self, ev, code, case=None):
+        summary, problems = run_audit(ev)
+        self.assertEqual(summary["result"], "FAIL")
+        matching = [p for p in problems if f" {code}:" in p and (case is None or p.startswith(case))]
+        self.assertTrue(matching, f"no {code} in {problems}")
+        return problems
+
+    def test_a_clean_run_passes(self):
+        summary, problems = run_audit(evidence(repeat=2))
+        self.assertEqual(problems, [])
+        self.assertEqual(summary["result"], "PASS")
+        self.assertEqual(summary["satisfied"], 2)
+        self.assertEqual(summary["false_satisfied"], 0)
+        self.assertEqual(summary["cases"]["a-commit-cancelled"]["capture"], {"EXACT": 2})
+
+    def test_a_run_missing_from_the_plan(self):
+        ev = evidence()
+        ev["runs"] = [run for run in ev["runs"] if run["case"] != "c-connection-lost"]
+        summary, problems = run_audit(ev)
+        self.assertEqual(summary["result"], "FAIL")
+        self.assertTrue(any("plan:" in p for p in problems), problems)
+
+    def test_a_harness_error(self):
+        ev = evidence()
+        find(ev, "b-write-blocked")["error"] = "RuntimeError: BLOCKED"
+        self.assertFinding(ev, "harness", "b-write-blocked")
+
+    def test_a_deadline_other_than_the_budget(self):
+        ev = evidence()
+        find(ev, "a-commit-cancelled")["deadline_at"] = 5.0
+        self.assertFinding(ev, "deadline", "a-commit-cancelled")
+
+    def test_a_capture_that_returned_after_the_hard_bound(self):
+        ev = evidence()
+        find(ev, "a-commit-cancelled")["capture"]["finished"] = 3.0 + GRACE + 0.5
+        self.assertFinding(ev, "late-return", "a-commit-cancelled")
+
+    def test_a_read_that_returned_after_the_hard_bound(self):
+        ev = evidence()
+        find(ev, "f-closely-spaced")["read"]["finished"] = 3.0 + GRACE + 0.5
+        self.assertFinding(ev, "late-return", "f-closely-spaced")
+
+    def test_an_unexpected_capture_outcome(self):
+        ev = evidence()
+        find(ev, "c-connection-lost")["capture"]["outcome"] = "TIMEOUT"
+        self.assertFinding(ev, "outcome", "c-connection-lost")
+
+    def test_an_unexpected_expiry_flag(self):
+        ev = evidence()
+        find(ev, "a-commit-cancelled")["capture"]["expired"] = False
+        self.assertFinding(ev, "outcome", "a-commit-cancelled")
+
+    def test_a_cancelled_read_is_not_a_timeout(self):
+        ev = evidence()
+        find(ev, "f-closely-spaced")["read"]["outcome"] = "CANCELLED"
+        self.assertFinding(ev, "outcome", "f-closely-spaced")
+
+    def test_a_satisfied_read_after_the_deadline(self):
+        ev = evidence()
+        run = find(ev, "a-commit-cancelled")
+        run["read"] = satisfied_read(run["request"], run["capture"]["xid"], 3.013, 3.0)
+        self.assertFinding(ev, "satisfied-after-deadline", "a-commit-cancelled")
+
+    def test_a_satisfied_read_with_the_receipt_of_another_write(self):
+        ev = evidence()
+        run = find(ev, "a-commit-cancelled")
+        snapshot = next(e for e in run["control"]["trace"] if e["phase"] == "snapshot")
+        snapshot["receipts"][run["request"]][2] = "999"
+        run["control"]["receipt"] = snapshot["receipts"][run["request"]]
+        problems = self.assertFinding(ev, "false-satisfied", "a-commit-cancelled")
+        summary, _ = run_audit(ev)
+        self.assertEqual(summary["false_satisfied"], 1, problems)
+
+    def test_a_satisfied_read_without_its_receipt_in_the_snapshot(self):
+        ev = evidence()
+        run = find(ev, "a-commit-cancelled")
+        next(e for e in run["control"]["trace"] if e["phase"] == "snapshot")["receipts"] = {}
+        self.assertFinding(ev, "false-satisfied", "a-commit-cancelled")
+
+    def test_a_satisfied_read_released_from_another_endpoint(self):
+        ev = evidence()
+        run = find(ev, "a-commit-cancelled")
+        next(e for e in run["control"]["trace"] if e["phase"] == "replay")["observation"]["endpoint"] = "writer"
+        self.assertFinding(ev, "false-satisfied", "a-commit-cancelled")
+
+    def test_a_satisfied_read_of_a_write_without_a_commit_record(self):
+        ev = evidence()
+        find(ev, "a-commit-cancelled")["server"]["commit"] = None
+        self.assertFinding(ev, "false-satisfied", "a-commit-cancelled")
+
+    def test_a_commit_cancelled_without_the_servers_warning(self):
+        ev = evidence()
+        ev["logs"]["writer"] = ev["logs"]["writer"].replace(audit_module.CANCEL_WARNING, "something else")
+        self.assertFinding(ev, "no-cancel-warning", "a-commit-cancelled")
+
+    def test_the_warning_of_another_backend_does_not_count(self):
+        ev = evidence()
+        run = find(ev, "a-commit-cancelled")
+        run["capture"]["pid"] += 1
+        self.assertFinding(ev, "no-cancel-warning", "a-commit-cancelled")
+
+    def test_a_commit_that_never_waited_for_the_standby(self):
+        ev = evidence()
+        find(ev, "a-commit-cancelled")["server"]["waits"] = []
+        self.assertFinding(ev, "stall-unseen", "a-commit-cancelled")
+
+    def test_a_commit_that_ended_before_the_deadline(self):
+        ev = evidence()
+        find(ev, "a-commit-cancelled")["capture"]["finished"] = 1.0
+        self.assertFinding(ev, "early-return", "a-commit-cancelled")
+
+    def test_a_blocked_write_that_never_waited_on_the_lock(self):
+        ev = evidence()
+        find(ev, "b-write-blocked")["server"]["waits"] = []
+        self.assertFinding(ev, "stall-unseen", "b-write-blocked")
+
+    def test_a_blocked_write_whose_commit_was_sent(self):
+        ev = evidence()
+        find(ev, "b-write-blocked")["capture"]["trace"].append(dict(phase="before_commit", t=2.9, xid=1))
+        self.assertFinding(ev, "commit-sent", "b-write-blocked")
+
+    def test_a_timed_out_write_whose_receipt_became_visible(self):
+        ev = evidence()
+        find(ev, "b-write-blocked")["server"]["receipts"] = 1
+        self.assertFinding(ev, "receipt-visible", "b-write-blocked")
+
+    def test_a_timed_out_write_with_a_commit_record(self):
+        ev = evidence()
+        find(ev, "b-write-blocked")["server"]["commit"] = dict(start_lsn="0/1", end_lsn="0/2")
+        self.assertFinding(ev, "committed", "b-write-blocked")
+
+    def test_a_connection_cut_before_commit_waited(self):
+        ev = evidence()
+        find(ev, "c-connection-lost")["relay"][0]["t"] = 0.05
+        self.assertFinding(ev, "condition", "c-connection-lost")
+
+    def test_an_unknown_commit_that_the_server_never_made(self):
+        ev = evidence()
+        run = find(ev, "c-connection-lost")
+        run["server"].update(commit=None, receipts=0)
+        self.assertFinding(ev, "write-lost", "c-connection-lost")
+
+    def test_a_held_network_that_did_not_need_the_hard_bound(self):
+        ev = evidence()
+        find(ev, "d-network-held")["capture"]["finished"] = 3.1
+        self.assertFinding(ev, "hard-bound-unused", "d-network-held")
+
+    def test_a_network_held_only_after_commit(self):
+        ev = evidence()
+        find(ev, "d-network-held")["relay"][0]["t"] = 0.2
+        self.assertFinding(ev, "condition", "d-network-held")
+
+    def test_a_server_backend_left_after_the_case(self):
+        ev = evidence()
+        find(ev, "d-network-held")["server"]["backends_after"] = 1
+        self.assertFinding(ev, "backend-left", "d-network-held")
+
+    def test_a_wait_timeout_without_its_record(self):
+        ev = evidence()
+        ev["records"] = [rec for rec in ev["records"] if not rec["request"].startswith("o1d-e")]
+        self.assertFinding(ev, "record", "e-wait-timeout")
+
+    def test_a_record_without_a_wait_timeout(self):
+        ev = evidence()
+        run = find(ev, "f-closely-spaced")
+        run["read"]["trace"] = [run["read"]["trace"][0], dict(phase="read_error", t=3.001, sqlstate="57014")]
+        self.assertFinding(ev, "record", "f-closely-spaced")
+
+    def test_a_watchdog_cancel_without_a_record_is_clean(self):
+        ev = evidence()
+        run = find(ev, "f-closely-spaced")
+        run["read"]["trace"] = [run["read"]["trace"][0], dict(phase="read_error", t=3.001, sqlstate="57014")]
+        ev["records"] = [rec for rec in ev["records"] if rec["request"] != run["request"]]
+        summary, problems = run_audit(ev)
+        self.assertEqual(problems, [])
+        self.assertEqual(summary["cases"]["f-closely-spaced"]["ended_by"], {"watchdog": 1})
+
+    def test_a_wait_that_ignored_the_deadline(self):
+        ev = evidence()
+        trace = find(ev, "e-wait-timeout")["read"]["trace"]
+        trace[0]["timeout_ms"] = 60000
+        self.assertFinding(ev, "budget-not-charged", "e-wait-timeout")
+
+    def test_a_wait_timeout_that_was_not_the_servers(self):
+        ev = evidence()
+        trace = find(ev, "e-wait-timeout")["read"]["trace"]
+        trace[1]["status"] = "success"
+        self.assertFinding(ev, "condition", "e-wait-timeout")
+
+    def test_a_blocked_read_ended_by_the_watchdog_is_clean(self):
+        summary, problems = run_audit(evidence(cases=["g-read-blocked"]))
+        self.assertEqual(problems, [])
+        self.assertEqual(summary["cases"]["g-read-blocked"]["ended_by"], {"watchdog": 1})
+
+    def test_a_read_blocked_before_its_wait_is_clean(self):
+        # The read checks the receipt before it waits, and that check waits on the lock.
+        ev = evidence(cases=["g-read-blocked"])
+        run = find(ev, "g-read-blocked")
+        run["read"]["trace"] = [dict(phase="read_error", t=3.07, sqlstate="57014")]
+        summary, problems = run_audit(ev)
+        self.assertEqual(problems, [])
+        self.assertEqual(summary["cases"]["g-read-blocked"]["ended_by"], {"watchdog": 1})
+
+    def test_a_blocked_read_without_the_replayed_lock(self):
+        ev = evidence()
+        find(ev, "g-read-blocked")["condition"]["standby_lock"] = False
+        self.assertFinding(ev, "condition", "g-read-blocked")
+
+    def test_a_blocked_read_that_returned_before_the_deadline(self):
+        ev = evidence()
+        run = find(ev, "g-read-blocked")
+        run["read"]["finished"] = 1.0
+        run["read"]["trace"][-1]["t"] = 0.99
+        self.assertFinding(ev, "early-return", "g-read-blocked")
+
+    def test_a_blocked_read_that_the_server_ended(self):
+        ev = evidence()
+        find(ev, "g-read-blocked")["read"]["trace"][-1]["sqlstate"] = "40001"
+        self.assertFinding(ev, "condition", "g-read-blocked")
+
+    def test_a_record_after_a_wait_that_succeeded(self):
+        ev = evidence()
+        run = find(ev, "g-read-blocked")
+        ev["records"].append(dict(request=run["request"], side="read", phase="wait", outcome="TIMEOUT",
+                                  phase_result="timeout"))
+        self.assertFinding(ev, "record", "g-read-blocked")
+
+    def test_an_unreadable_evidence_directory_is_not_a_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises((OSError, ValueError, KeyError)):
+                audit_module.audit(pathlib.Path(tmp))
+
+
+if __name__ == "__main__":
+    unittest.main()

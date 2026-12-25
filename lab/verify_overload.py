@@ -1,5 +1,7 @@
 """Run TXA-27 scenario O2, protected reads under open-loop arrivals while replay is
-paused or slowed, on a disposable writer with one asynchronous standby."""
+paused or slowed, on a disposable writer with one asynchronous standby.  With --deadline,
+run TXA-57's O2-D arms instead: the limits in the reference client and one deadline per
+request that covers capture, queue and read."""
 
 import argparse
 import hashlib
@@ -13,7 +15,7 @@ import psycopg2.extensions
 
 from capture_oracle import Evidence, require
 from direct_fixture import ProtocolFixture
-from direct_overload_cases import o2, plan
+from direct_overload_cases import o2, plan, plan_deadline
 from verify_lineage import check_loopback_ports
 
 
@@ -22,12 +24,16 @@ def main():
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--repeat", type=int, default=3)
-    parser.add_argument("--arms", nargs="+", choices=[arm["name"] for arm in plan()],
-                        help="run only these arms (default: all, in plan order)")
+    parser.add_argument("--deadline", action="store_true",
+                        help="run TXA-57's O2-D arms (client limits, end-to-end deadline)")
+    parser.add_argument("--arms", nargs="+", choices=[arm["name"] for arm in plan() + plan_deadline()],
+                        help="run only these arms of the chosen plan (default: all, in plan order)")
     parser.add_argument("--source-manifest", type=Path)
     args = parser.parse_args()
     require(args.root.is_absolute(), "run root must be a fresh absolute path")
     require(args.repeat >= 1, "at least one repetition")
+    names = {arm["name"] for arm in (plan_deadline() if args.deadline else plan())}
+    require(not args.arms or set(args.arms) <= names, "an arm of the other plan; see --deadline")
     source_hash = hashlib.sha256(args.source_manifest.read_bytes()).hexdigest() if args.source_manifest else None
     check_loopback_ports(args.port, 1)
     args.root.mkdir()
@@ -45,8 +51,8 @@ def main():
             configure=subprocess.check_output([pg_config, "--configure"], text=True).strip(),
             source_manifest_sha256=source_hash, python=platform.python_version(),
             psycopg2=psycopg2.__version__, libpq=psycopg2.extensions.libpq_version(),
-            repeat=args.repeat, arms=args.arms))
-        summary, problems = o2(fixture, repeat=args.repeat, arms=args.arms)
+            repeat=args.repeat, arms=args.arms, deadline=args.deadline))
+        summary, problems = o2(fixture, repeat=args.repeat, arms=args.arms, deadline=args.deadline)
     finally:
         fixture.close()
     result = dict(summary, problem_list=problems, source_manifest_sha256=source_hash)

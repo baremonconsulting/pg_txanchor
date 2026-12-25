@@ -718,7 +718,8 @@ class AuditTests(unittest.TestCase):
 
     def test_only_the_full_plan_with_both_controls_can_pass(self):
         self.assertEqual([arm["name"] for arm in driver.plan()], list(audit.REQUIRED_ARMS))
-        self.assertTrue(set(audit.CONTROL_FAILURES) <= set(audit.REQUIRED_ARMS))
+        # TXA-57 adds a plan of its own; each control belongs to one of the two plans.
+        self.assertTrue(set(audit.CONTROL_FAILURES) <= set(audit.REQUIRED_ARMS) | set(audit.REQUIRED_DEADLINE_ARMS))
 
     def test_a_rejection_while_the_gate_still_had_room(self):
         evidence = simulate(TINY)

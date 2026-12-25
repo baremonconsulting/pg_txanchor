@@ -1,16 +1,22 @@
 """Reference TXA v2 protocol for authenticated direct PostgreSQL sessions."""
 
+import math
 import os
 import re
+import socket
+import threading
+import time
 from contextlib import contextmanager, closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import count
 from pathlib import Path
 from threading import Lock
 
 import psycopg2
 from psycopg2.extensions import TRANSACTION_STATUS_IDLE
 
+from admission_gate import AdmissionGate
 from direct_authority import Refusal
 from lineage import (
     COVERED, TOKEN_LIMIT, HistoryError, Observation, Point, TokenError, ancestry_digest,
@@ -25,6 +31,15 @@ READ_SNAPSHOT = {
     "repeatable read": "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
 }
 MAX_WAIT_MS = 60000
+# TXA-57, experimental (D10): the end-to-end deadline of one logical request.
+MAX_BUDGET_S = 3600
+CONNECT_TIMEOUT_S = 5
+# The watchdog's own short connection that asks the server to cancel a statement.
+CANCEL_TIMEOUT_S = 1
+# A statement still running this long after the deadline loses its socket.
+HARD_GRACE_S = 1.0
+# The time a protected read keeps after its WAIT for the snapshot and the release check.
+READ_RESERVE_S = 1.0
 
 IDENTITY_FIELDS = """
     system_identifier, database_oid, backend_pid, backend_start, in_recovery
@@ -43,12 +58,22 @@ RECEIPTS_SQL = """
     WHERE request_id = ANY(%s)
 """
 WAIT_SQL = "WAIT FOR LSN %s WITH (MODE 'standby_replay', TIMEOUT %s, NO_THROW)"
+# The row's backend_start keeps a recycled pid of another session out of reach.
+CANCEL_SQL = """
+    SELECT pg_catalog.pg_cancel_backend(pid) FROM pg_catalog.pg_stat_activity
+    WHERE pid = %s AND backend_start = %s
+"""
 
 
 @dataclass(frozen=True)
 class CaptureResult:
     outcome: str
     token: str | None = None
+    # The deadline passed before the capture returned.  With EXACT, the
+    # client's cancel may have ended COMMIT's wait for a synchronous standby:
+    # the transaction committed on the writer, but the standby's
+    # acknowledgement is not confirmed.
+    expired: bool = False
 
 
 @dataclass(frozen=True)
@@ -84,45 +109,226 @@ def _point(end, tli):
     return Point(parse_lsn(end) if end else 0, tli or 0)
 
 
+class Deadline:
+    """The end-to-end time budget of one logical request (TXA-57, experimental).
+
+    The caller starts it when the request arrives and passes the same object
+    to every session of the request, so that it covers the reader queue,
+    connection setup, the write, COMMIT, take_commit_token(), the WAIT and the
+    snapshot.  It counts on a monotonic clock."""
+
+    def __init__(self, seconds, *, clock=time.monotonic):
+        if (type(seconds) not in (int, float) or not math.isfinite(seconds) or
+                not 0 < seconds <= MAX_BUDGET_S):
+            raise ValueError(f"a budget is a positive number of seconds, at most {MAX_BUDGET_S}")
+        self._clock = clock
+        self.at = clock() + seconds
+
+    def remaining(self, grace=0.0):
+        """The seconds left until the deadline, or until grace seconds after it."""
+        return max(0.0, self.at + grace - self._clock())
+
+    def expired(self):
+        return self._clock() >= self.at
+
+
+def _duplicate(connection):
+    """A socket object on a duplicate of the connection's descriptor, or None."""
+    try:
+        descriptor = os.dup(connection.fileno())
+    except (OSError, ValueError, psycopg2.Error):
+        return None
+    try:
+        return socket.socket(fileno=descriptor)
+    except OSError:
+        os.close(descriptor)
+        return None
+
+
+def _quietly(function):
+    try:
+        function()
+    except Exception:
+        pass  # A cancel that fails leaves the socket shutdown to bound the operation.
+
+
+class _Watchdog:
+    """Ends the statement of one operation when its deadline passes (TXA-57).
+
+    At the deadline the watchdog asks the server, in a thread of its own and
+    on a separate short connection, to cancel the session's statement.  It
+    does not use psycopg2's connection.cancel(): psycopg2 sends that cancel
+    request with the interpreter lock held, so a server or network that does
+    not answer would stop every thread of the client.  If the operation has
+    not ended HARD_GRACE_S later, the watchdog shuts the session's socket
+    down and the client returns, whatever the server and the network do.  It
+    shuts down a duplicate of the descriptor taken when the operation started,
+    never a descriptor number that the process may have reused since."""
+
+    def __init__(self, deadline, connection, cancel):
+        self._deadline = deadline
+        self._cancel = cancel
+        self._socket = _duplicate(connection)
+        self._stopped = threading.Event()
+        self._lock = threading.Lock()
+        self.fired = self.shut = False
+        self._thread = threading.Thread(target=self._run, name="txa57-deadline", daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        if self._stopped.wait(self._deadline.remaining()):
+            return
+        self.fired = True
+        if self._cancel is not None:
+            threading.Thread(target=_quietly, args=(self._cancel,), name="txa57-cancel", daemon=True).start()
+        # HARD_GRACE_S after the deadline, also for an operation that started after it.
+        if self._stopped.wait(self._deadline.remaining(HARD_GRACE_S)):
+            return
+        with self._lock:
+            if self._stopped.is_set() or self._socket is None:
+                return
+            self.shut = True
+            try:
+                self._socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def stop(self):
+        with self._lock:
+            self._stopped.set()
+        self._thread.join()
+        if self._socket is not None:
+            self._socket.close()
+
+
+@contextmanager
+def _watching(deadline, connection, cancel):
+    if deadline is None:
+        yield None
+        return
+    watchdog = _Watchdog(deadline, connection, cancel)
+    try:
+        yield watchdog
+    finally:
+        watchdog.stop()
+
+
 class DirectClient:
     """Open only explicitly provisioned routes under the operator declaration."""
 
-    def __init__(self, authority_file, *, user, passfile, diagnostics=None):
+    def __init__(self, authority_file, *, user, passfile, diagnostics=None, read_limit=None, read_queue=0,
+                 read_reserve_s=READ_RESERVE_S, admission_log=False):
         self.authority_file = authority_file
         self.user = user
         self.passfile = Path(passfile).absolute()
         # Off by default; see DirectSession._report_timeout.
         self.diagnostics = diagnostics
+        if (type(read_reserve_s) not in (int, float) or not math.isfinite(read_reserve_s) or
+                not 0 <= read_reserve_s < MAX_WAIT_MS / 1000):
+            raise ValueError("read_reserve_s is at least 0 and shorter than the longest wait")
+        self.read_reserve_s = read_reserve_s
+        # TXA-57: at most read_limit reader sessions at once, and at most
+        # read_queue more waiting for a slot in arrival order.  The limits hold
+        # for this client object.
+        if read_limit is None:
+            if read_queue != 0:
+                raise ValueError("read_queue needs read_limit")
+            self.admission = None
+        else:
+            self.admission = AdmissionGate(limit=read_limit, queue_limit=read_queue, record=admission_log)
+        self._tickets = count(1)
 
-    def _connect(self, endpoint, declaration):
+    def _connect(self, endpoint, declaration, *, timeout=CONNECT_TIMEOUT_S, cancel=False):
         return psycopg2.connect(
             host=endpoint.host, hostaddr=endpoint.address, port=endpoint.port,
             dbname=declaration.database, user=self.user, passfile=str(self.passfile),
             sslmode="verify-full", sslrootcert=str(endpoint.ca), gssencmode="disable",
-            channel_binding="require", target_session_attrs="any", connect_timeout=5,
-            application_name="txa4-direct", options="-c search_path=pg_catalog -c statement_timeout=60s",
+            channel_binding="require", target_session_attrs="any", connect_timeout=timeout,
+            application_name="txa4-cancel" if cancel else "txa4-direct",
+            options="-c search_path=pg_catalog -c statement_timeout=" + ("1s" if cancel else "60s"),
         )
+
+    def _cancel_backend(self, endpoint, declaration, pid, started):
+        """Ask the server to cancel the statement of one backend of this client.
+
+        PostgreSQL handles it like a cancel request: a COMMIT that waits for a
+        synchronous standby returns with a WARNING and stays committed."""
+        try:
+            with closing(self._connect(endpoint, declaration, timeout=CANCEL_TIMEOUT_S, cancel=True)) as conn:
+                conn.autocommit = True
+                _send(conn, CANCEL_SQL, pid, started)
+        except (psycopg2.Error, OSError):
+            pass  # The socket shutdown after HARD_GRACE_S still bounds the operation.
 
     def _new_session(self, connection, endpoint, declaration, writer):
         return DirectSession(self.authority_file, connection, endpoint, declaration, writer,
                              diagnostics=self.diagnostics)
 
     @contextmanager
-    def open(self, label=None, *, writer=False):
+    def open(self, label=None, *, writer=False, deadline=None):
+        """A session for one logical request, under its deadline if one is given.
+
+        On a client with read limits a reader session first takes a slot: a
+        full queue is REJECTED at once, and the time in the queue counts
+        towards the deadline.  A reader leaves the queue with TIMEOUT when
+        only read_reserve_s is left, since its WAIT keeps that reserve.
+        Without a deadline a reader never queues."""
+        if deadline is not None and not isinstance(deadline, Deadline):
+            raise Refusal("UNSUPPORTED")
         declaration = self.authority_file.load()
         endpoint = declaration.endpoint(declaration.writer if writer and label is None else label,
                                         writer=writer)
+        gate = None if writer else self.admission
+        ticket = None
+        if gate is not None:
+            ticket = next(self._tickets)
+            latest = (time.monotonic() + deadline.remaining() - self.read_reserve_s
+                      if deadline is not None else -math.inf)
+            admission = gate.enter(latest, ticket)
+            if admission.status != "admitted":
+                raise Refusal("TIMEOUT" if admission.status == "expired" and deadline is not None
+                              else "REJECTED")
         try:
-            connection = self._connect(endpoint, declaration)
+            with self._session(endpoint, declaration, writer, deadline) as session:
+                yield session
+        finally:
+            if gate is not None:
+                gate.leave(ticket)
+
+    @contextmanager
+    def _session(self, endpoint, declaration, writer, deadline):
+        if deadline is not None and deadline.expired():
+            raise Refusal("TIMEOUT")
+        # libpq counts connect_timeout in whole seconds.
+        timeout = (CONNECT_TIMEOUT_S if deadline is None else
+                   min(CONNECT_TIMEOUT_S, max(1, math.ceil(deadline.remaining()))))
+        try:
+            connection = self._connect(endpoint, declaration, timeout=timeout)
         except psycopg2.Error as error:
-            raise Refusal("AUTHORITY_UNKNOWN") from error
+            raise Refusal("TIMEOUT" if deadline is not None and deadline.expired()
+                          else "AUTHORITY_UNKNOWN") from error
+        if deadline is not None and deadline.expired():
+            # The whole seconds of connect_timeout can outlast the deadline.
+            connection.close()
+            raise Refusal("TIMEOUT")
         with closing(connection):
             try:
-                session = self._new_session(connection, endpoint, declaration, writer)
+                with _watching(deadline, connection, None):
+                    session = self._new_session(connection, endpoint, declaration, writer)
             except psycopg2.Error as error:
+                if deadline is not None and deadline.expired():
+                    raise Refusal("TIMEOUT") from error
                 outcome = ("UNSUPPORTED" if error.pgcode in {"3F000", "42501", "42883"}
                            else "AUTHORITY_UNKNOWN")
                 raise Refusal(outcome) from error
+            except Refusal as refusal:
+                if deadline is not None and deadline.expired():
+                    raise Refusal("TIMEOUT") from refusal
+                raise
+            session._deadline = deadline
+            session._reserve = self.read_reserve_s
+            pid, started = session._identity[2:4]
+            session._cancel = lambda: self._cancel_backend(endpoint, declaration, pid, started)
             yield session
 
 
@@ -130,6 +336,12 @@ class DirectSession:
     # Off unless the client passes diagnostics; see _report_timeout.
     _diagnostics = None
     _waited = None
+    # TXA-57: set by DirectClient.open; a session built without it has no deadline.
+    _deadline = None
+    _cancel = None
+    _reserve = READ_RESERVE_S
+    # Statements after a COMMIT that returned may run past the deadline, under the watchdog.
+    _late = False
 
     def __init__(self, authority_file, connection, endpoint, declaration, writer, *, diagnostics=None):
         self._authority_file = authority_file
@@ -157,6 +369,8 @@ class DirectSession:
         """A synchronous observation point for the disposable lab driver."""
 
     def _bound(self):
+        if self._deadline is not None and not self._late and self._deadline.expired():
+            raise Refusal("TIMEOUT")
         conn = self._connection
         if (conn is not self._original or conn.closed or not conn.info.ssl_in_use or
                 _socket_identity(conn) != self._socket or conn.get_backend_pid() != self._identity[2]):
@@ -202,13 +416,41 @@ class DirectSession:
         self._phase("replay", stage=stage, observation=observation, local_outcome=outcome)
         return observation, outcome
 
+    @contextmanager
+    def _guard(self):
+        """Run one operation under the session's deadline (TXA-57)."""
+        if self._deadline is None:
+            yield
+            return
+        watchdog = _Watchdog(self._deadline, self._original, self._cancel)
+        try:
+            yield
+        finally:
+            watchdog.stop()
+            self._late = False
+            if watchdog.fired:
+                # No late cancel can reach a later statement: the session ends here.
+                self._original.close()
+
+    def _expired(self):
+        return self._deadline is not None and self._deadline.expired()
+
+    def _wait_budget(self, wait_ms):
+        """The WAIT's own timeout, which ends the reserve before the deadline."""
+        if self._deadline is None:
+            return wait_ms
+        left = math.floor((self._deadline.remaining() - self._reserve) * 1000)
+        if left < 1:
+            raise Refusal("TIMEOUT")
+        return min(wait_ms, left)
+
     def _wait(self, end, timeout):
         self._idle()
         begin = f"{end >> 32:X}/{end & 0xFFFFFFFF:X}"
         started = datetime.now(timezone.utc) if self._waited is not None else None
         status, = _send(self._bound(), WAIT_SQL, begin, f"{timeout}ms")
         if started is not None:
-            self._waited.update(started=started, ended=datetime.now(timezone.utc))
+            self._waited.update(started=started, ended=datetime.now(timezone.utc), status=status)
         self._phase("wait_finished", status=status)
         if status != "success":
             raise Refusal({"timeout": "TIMEOUT", "not in recovery": "TOPOLOGY_CHANGED"}
@@ -247,10 +489,14 @@ class DirectSession:
             if anchor.request != request:
                 return ReadResult("INVALID_TOKEN")
 
-            cycle = self._read_cycle(anchor, lambda: self._snapshot(request, isolation),
-                                     wait_ms, confirm_divergence=True)
+            with self._guard():
+                cycle = self._read_cycle(anchor, lambda: self._snapshot(request, isolation),
+                                         wait_ms, confirm_divergence=True)
             if self._waited is not None:
                 self._report_timeout(cycle.outcome, request, anchor)
+            if self._expired():
+                # Nothing decided after the deadline is SATISFIED (TXA-57).
+                return ReadResult("TIMEOUT")
             if cycle.outcome != COVERED:
                 return ReadResult(cycle.outcome)
             if cycle.held is None or cycle.held[2] != anchor.xid:
@@ -266,7 +512,7 @@ class DirectSession:
         never change the outcome.  Only the fingerprint of the token leaves the
         session."""
         waited, self._waited = self._waited, None
-        if outcome != "TIMEOUT" or "ended" not in waited:
+        if outcome != "TIMEOUT" or waited.get("status") != "timeout":
             return
         try:
             observation = waited["observation"]
@@ -311,9 +557,10 @@ class DirectSession:
                 if compatibility != COVERED:
                     return _ReadCycle(compatibility)
                 self._same_policy(initial_policy)
+                timeout = self._wait_budget(wait_ms)
                 if self._diagnostics is not None:
                     self._waited = dict(observation=before, revision=initial_policy.revision)
-                self._wait(anchor.end, wait_ms)
+                self._wait(anchor.end, timeout)
                 self._same_policy(initial_policy)
                 before, local_outcome = self._observe("after_wait", token)
                 pre_snapshot = coverage(authority, before, anchor)
@@ -400,7 +647,8 @@ class DirectSession:
                 if captured != "CAPTURED":
                     raise Refusal(captured)
 
-            return self._capture_cycle(request, write_receipt, delivery=delivery)
+            with self._guard():
+                return self._capture_cycle(request, write_receipt, delivery=delivery)
         finally:
             self._lease.release()
 
@@ -413,6 +661,7 @@ class DirectSession:
         if delivery not in ("take", "report"):
             return CaptureResult("UNSUPPORTED")
         commit_sent = committed = write_started = False
+        self._late = False
         try:
             self._idle()
             policy = self._policy()
@@ -451,6 +700,9 @@ class DirectSession:
                 if cursor.statusmessage != "COMMIT":
                     raise Refusal("COMMIT_UNKNOWN")
             committed = True
+            # A cancel at the deadline may have ended COMMIT's wait for a
+            # synchronous standby; the token is still taken, within the grace.
+            self._late = True
             self._phase("committed", request=request, xid=int(xid))
             self._idle()
             if report:
@@ -481,13 +733,19 @@ class DirectSession:
                 raise Refusal("INVALID_TOKEN")
             self._same_policy(policy)
             self._phase("captured", request=request, token=token, xid=anchor.xid)
-            return CaptureResult("EXACT", token)
+            return CaptureResult("EXACT", token, expired=self._expired())
         except (Refusal, TokenError, psycopg2.Error, OSError) as error:
             if write_started:
                 self._original.close()
+            expired = self._expired()
             if committed:
-                return CaptureResult("COMMITTED_NO_TOKEN")
+                return CaptureResult("COMMITTED_NO_TOKEN", expired=expired)
             if commit_sent:
-                return CaptureResult("COMMIT_UNKNOWN")
+                return CaptureResult("COMMIT_UNKNOWN", expired=expired)
+            if expired:
+                # COMMIT was never sent, so nothing committed.
+                return CaptureResult("TIMEOUT", expired=True)
             return CaptureResult(error.outcome if isinstance(error, Refusal) else "WRITE_FAILED")
+        finally:
+            self._late = False
 

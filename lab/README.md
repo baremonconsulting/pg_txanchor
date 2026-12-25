@@ -606,9 +606,10 @@ bystander probes the standby.
 
 The audit reads only the evidence files. It recomputes the seeded schedules
 and replays the gate's event log. It checks the bounds on the gate and on
-the standby, the budget, the release of writer resources, one connection
-per read, every `SATISFIED` read against the receipt in its snapshot, the
-genuine COMMIT and later replay, and the server logs. It checks that
+the standby, that rejections come at once, the budget, the release of
+writer resources, one connection per read, every `SATISFIED` read against
+the receipt in its snapshot, the genuine COMMIT and the standby's replay
+after the snapshot on the standby's own clock, and the server logs. It checks that
 `unbounded` differs from `paused` only in those limits and reports the two
 side by side. Only a run of all six arms can pass; a clean run of fewer
 arms is reported as `PARTIAL`.
@@ -626,8 +627,9 @@ python3 -B lab/scan_server_logs.py --known-issues lab/known_server_log_issues.js
 ```
 
 The result qualifies availability under the laboratory load, not the
-consistency verdict. The gate is laboratory code; a bounded queue and
-concurrency limit in the client is a separate Stage 2 requirement.
+consistency verdict. The gate is laboratory code. The reference client's
+own limits and a deadline that covers capture are qualified in
+[O2-D](#end-to-end-deadline-and-bounded-reads).
 
 ## Timeout cause record (O3)
 
@@ -720,6 +722,117 @@ python3 -B lab/scan_server_logs.py --known-issues lab/known_server_log_issues.js
 
 The result qualifies the laboratory record and its classes. It does not
 cover the end-to-end deadline or the bounded queue of a stable client.
+
+## End-to-end deadline and bounded reads
+
+The reference client can bound one logical request with one deadline and
+limit its waiting protected reads. Both are experimental and belong to the
+laboratory client, not to the extension or the token. The extension is
+unchanged.
+
+The caller starts a `Deadline(seconds)` when the request arrives and
+passes the same object to `open()` for every session of the request, the
+writer's and the reader's. It covers the client's queue, connection setup,
+the write, `COMMIT`, `take_commit_token()`, the `WAIT` and the snapshot.
+At the deadline the client asks the server to cancel the session's
+statement with `pg_cancel_backend()`. It sends the request on a separate
+short connection of the same login and checks the backend's process ID
+and start time. If the statement has not ended one second after the
+deadline, the client shuts the session's socket down and returns. The
+client closes a session whose operation outlasted the deadline, and a
+connection that was made only after the deadline, before using it. The cancel needs one more connection
+of the login at the deadline. Without one, or when the network holds it,
+only the socket shutdown bounds the request.
+
+A capture reports the state of its write, also after the deadline, and
+never guesses it. `TIMEOUT` means that `COMMIT` was never sent and nothing
+committed. A cancelled `COMMIT` that waited for a synchronous standby
+stays committed: PostgreSQL returns a warning, the client takes the token
+and returns `EXACT` marked as expired. The standby may still be behind. A
+`COMMIT` without an acknowledgement gives `COMMIT_UNKNOWN`. A confirmed
+commit without a token gives `COMMITTED_NO_TOKEN`. Establish the outcome of
+an uncertain write before retrying it.
+
+A protected read asks the server for a `WAIT` of the time left before the
+deadline, less a reserve for the checks after it (`read_reserve_s`, 1
+second by default). The read's own `wait_ms` stays the upper limit. A
+result decided after the deadline is `TIMEOUT`, never `SATISFIED`. The
+[timeout cause record](#timeout-cause-record-o3) is written only when the
+server's `WAIT` timed out, not when the deadline ended the read.
+
+`DirectClient(read_limit=..., read_queue=...)` admits at most `read_limit`
+reader sessions at a time and queues at most `read_queue` more in arrival
+order. A read that finds the queue full gets `REJECTED` at once, before it
+opens a connection. Time in the queue counts towards the deadline: a read
+leaves the queue with `TIMEOUT` when only its reserve is left. A read
+without a deadline never queues: it gets `REJECTED` when no session is
+free. The limits count the reads of one client
+object. Other client objects, processes and applications are not counted,
+and writer sessions are not limited.
+
+Cases O1-D and O3-D run on a writer with one synchronous standby and one
+asynchronous standby for the reads. The client reaches the writer through
+a relay, so that the laboratory can cut or hold its connections, the
+cancel connection included. Each case sets up its condition before the
+deadline starts:
+
+| Case | Condition | Expected outcome |
+|---|---|---|
+| `a-commit-cancelled` | the synchronous standby stops receiving WAL; deadline 3 s | `EXACT` marked as expired and the server's warning; the read of the request `TIMEOUT`; a later read with a fresh deadline `SATISFIED` |
+| `b-write-blocked` | a lock makes the armed write wait | `TIMEOUT`; `COMMIT` not sent and nothing committed |
+| `c-connection-lost` | the relay cuts the connection while `COMMIT` waits for the stopped standby | `COMMIT_UNKNOWN` before the deadline; the writer committed |
+| `d-network-held` | the relay holds the replies from `COMMIT` on | `COMMIT_UNKNOWN` marked as expired one second after the deadline; the writer committed |
+| `e-wait-timeout` | replay paused; reserve 1 s | the server's timeout ends the `WAIT`: `TIMEOUT` and one record |
+| `f-closely-spaced` | replay paused; no reserve | the server's timeout or the deadline ends the read: `TIMEOUT`, a record only for the server's timeout |
+| `g-read-blocked` | the standby replays an `ACCESS EXCLUSIVE` lock on the receipt table | the read waits on the lock and is cancelled at the deadline: `TIMEOUT`, no record |
+
+The audit reads only the evidence. For every run it checks the planned
+outcome, that the client returned by the deadline plus one second, and that
+it did not return early where the condition outlasts the deadline. It
+checks the case's condition: the wait that the server showed for `COMMIT`
+or the write, the relay's changes, the paused replay and the replayed lock.
+It requires the cancel warning in the writer's log for case `a`, no
+`COMMIT` for case `b`, and a committed write for cases `a`, `c` and `d`. It
+checks the `WAIT` time taken from the deadline and the number of records.
+Every `SATISFIED` read must end before its deadline, with the receipt of
+its own write in its snapshot, the released receipt and the `COMMIT`
+record of its transaction. The summary counts false `SATISFIED` results.
+
+```bash
+run=$(mktemp -d)
+git ls-files -z | xargs -0 sha256sum > "$run/source.sha256"
+PG_CONFIG="$PG_CONFIG" python3 -B lab/verify_deadline.py --root "$run/deadline" \
+    --port 26400 --repeat 5 --source-manifest "$run/source.sha256"
+python3 -B lab/audit_deadline.py "$run/deadline"
+python3 -B lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json \
+    --pg-ref REL_19_0 "$run/deadline"
+```
+
+Case O2-D repeats the [overload of O2](#waiting-protected-reads-under-overload-o2)
+with the limits in the client. `deadline-paused` and `deadline-slow-over`
+have the arrivals, stall, budget and limits of `paused` and `slow-over`.
+Each arm runs a client of its own with `read_limit` 8 and `read_queue` 16,
+and the deadline starts with the request, so it covers the capture as well.
+The comparison arm `deadline-unbounded` has the same arrivals and deadline
+without the client's limits. The audit replays the client's admissions
+under the request names. Instead of the gate's budget, it checks that each
+deadline started with its request, that every answer came by the deadline
+plus one second, that no `SATISFIED` result was released after its
+deadline, and that every `WAIT` asked for the time left before the reserve. `deadline-unbounded` must exceed the
+limits on the waits and backends of the standby. Only a run of all three
+arms can pass.
+
+```bash
+PG_CONFIG="$PG_CONFIG" python3 -B lab/verify_overload.py --deadline --root "$run/o2d" \
+    --port 25000 --repeat 3 --source-manifest "$run/source.sha256"
+python3 -B lab/audit_overload.py "$run/o2d"
+python3 -B lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json \
+    --pg-ref REL_19_0 "$run/o2d"
+```
+
+The result qualifies the deadline and the limits of the laboratory client
+with direct connections. The client's interface is not stable. A deadline
+does not make an uncertain write certain.
 
 ## Validate TXA-7
 

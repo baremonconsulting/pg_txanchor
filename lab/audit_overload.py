@@ -12,6 +12,12 @@ least one of each, and nothing else: that shows that those checks can fail.  The
 "unbounded" is also the comparison of O2: it must have the arrivals, stall and budget of
 the paused arm of its repetition, and the summary puts the two side by side.
 
+The arms of TXA-57 (O2-D, admission "client") keep the gate in the reference client and
+one deadline per request from its start.  For them the budget check is the client's: every
+answer within the deadline plus HARD_GRACE_S, no SATISFIED released after the deadline, and
+each WAIT asking for the time left before the reserve.  "deadline-unbounded" is their
+comparison arm; a run of the three deadline arms is complete as well.
+
 Exit status: 0 for PASS, 1 for FAIL, 2 when the evidence cannot be read.
 """
 
@@ -21,6 +27,7 @@ import json
 import math
 import random
 import re
+from datetime import datetime
 from pathlib import Path
 
 LINGER_S = 0.5          # a backend may outlive its client's close by this much
@@ -31,16 +38,23 @@ WAKEUP_SLACK_S = 0.5    # replay may cover a target this long before a WAIT time
 RECOVERY_S = 2.0        # after a resume, requests arriving this much later must succeed
 MARK_SLACK_S = 0.5
 CHARGE_SLACK_MS = 2
+HARD_GRACE_S = 1.0      # TXA-57: the client returns within the deadline and this grace
+ANCHOR_SLACK_S = 0.001  # TXA-57: the deadline starts between the request's start and its capture
+REJECT_SLACK_S = 0.25   # a rejection comes at once, without a wait in the queue
+MAX_WAIT_MS = 60000
 BOUNDED_OUTCOMES = {"SATISFIED", "TIMEOUT", "REJECTED", "QUEUE_TIMEOUT", "BUDGET_EXHAUSTED"}
 CONTROL_FAILURES = {
     "no-gate": {"gate-over-limit", "server-waits-over-limit", "server-backends-over-limit",
                 "refused-connections", "bystander", "server-log"},
     "writer-held": {"writer-held", "writer-backend-beyond-capture"},
     "unbounded": {"gate-over-limit", "server-waits-over-limit", "server-backends-over-limit"},
+    # Without the client's limits there is no gate to log: only the servers see the excess.
+    "deadline-unbounded": {"server-waits-over-limit", "server-backends-over-limit"},
 }
 # Every arm of the driver's plan.  Only a run of all of them, the controls included, can PASS;
 # a clean run of a subset is PARTIAL.
 REQUIRED_ARMS = ("paused", "slow-under", "slow-over", "no-gate", "writer-held", "unbounded")
+REQUIRED_DEADLINE_ARMS = ("deadline-paused", "deadline-slow-over", "deadline-unbounded")
 # The comparison of O2: "unbounded" repeats the arrivals, stall and budget of "paused" and may
 # differ from it only in these keys.
 PAIR_MAY_DIFFER = ("name", "role", "limit", "queue_limit")
@@ -75,6 +89,12 @@ def poisson_schedule(rate, duration, seed):
 
 def schedule_sha(schedule):
     return hashlib.sha256(json.dumps(schedule).encode("ascii")).hexdigest()
+
+
+def complete(names):
+    """Whether the arms run make up TXA-27's plan or TXA-57's deadline plan."""
+    names = set(names)
+    return names >= set(REQUIRED_ARMS) or names >= set(REQUIRED_DEADLINE_ARMS)
 
 
 def quantile(values, q):
@@ -118,6 +138,15 @@ class Arm:
         self.findings = []
         self.marks = {mark["event"]: mark for mark in meta.get("marks", [])}
 
+    @property
+    def base(self):
+        """The TXA-27 arm that a TXA-57 arm repeats under the client's deadline and limits."""
+        return (self.arm.get("name") or "").removeprefix("deadline-")
+
+    @property
+    def deadline(self):
+        return self.arm.get("admission") == "client"
+
     def find(self, code, detail):
         self.findings.append((code, detail))
 
@@ -125,8 +154,17 @@ class Arm:
         found = self.commits.get(int(record["xid"]) & 0xFFFFFFFF) if record.get("xid") is not None else None
         return found[1] if found else None
 
-    def replay_after(self, t):
-        """The replay position of the first reader sample taken at or after t."""
+    def replay_after(self, t, stamp=None):
+        """The replay position of the first reader sample taken at or after t.
+
+        With stamp, the standby's clock at the start of a statement on the standby, the
+        first sample that the standby took at or after it.  The sampler stamps its local
+        time only when its query returns, so on a busy host a sample taken before a
+        snapshot can carry a later local time than the snapshot."""
+        if stamp is not None:
+            at = datetime.fromisoformat(stamp)
+            return next((lsn(s["replay"]) for s in self.reader
+                         if datetime.fromisoformat(s["server"]) >= at), None)
         return next((lsn(s["replay"]) for s in self.reader if s["t"] >= t), None)
 
     def first_cover(self, end):
@@ -209,7 +247,7 @@ class Arm:
                 self.find("gate-over-queue", f"{queued} queued > {self.arm['queue_limit']}")
             if bounded and (active, queued) == (self.arm["limit"], self.arm["queue_limit"]):
                 full = True
-        if bounded and self.arm.get("name") in ("paused", "slow-over") and not (rejected and full):
+        if bounded and self.base in ("paused", "slow-over") and not (rejected and full):
             self.find("gate-bound-unreached", f"queue full {full}, rejection {rejected}")
         if active or queued:
             self.find("gate-log", f"{active} active and {queued} queued at the end")
@@ -219,6 +257,9 @@ class Arm:
         for record in self.requests:
             if "gate" in record and (record["gate"] == "admitted") != (record["request"] in admitted):
                 self.find("gate-log", f"{record['request']}: gate {record['gate']} disagrees with the log")
+            if record["outcome"] == "REJECTED" and record["finished"] - record["submitted"] > REJECT_SLACK_S:
+                self.find("gate-late-reject", f"{record['request']} rejected "
+                                              f"{record['finished'] - record['submitted']:.3f} s after it arrived")
 
     # --- C3: what the standby saw ----------------------------------------------------------
     def reader_owner(self, pid, t):
@@ -246,12 +287,15 @@ class Arm:
             self.find("server-waits-unseen", f"at most {seen} waits seen during the pause, limit {self.limit}")
         if self.arm["stall"] == "delay" and not any(s["waiting"] for s in self.reader):
             self.find("server-waits-unseen", "no wait seen while replay was delayed")
-        if self.arm["name"] == "slow-over" and seen < self.limit:
+        if self.base == "slow-over" and seen < self.limit:
             self.find("server-waits-unseen", f"at most {seen} waits seen above capacity, limit {self.limit}")
 
     # --- C4: the budget --------------------------------------------------------------------
     def check_budget(self):
         arm = self.arm
+        if self.deadline:
+            self.check_deadline()
+            return
         for record in self.requests:
             if "submitted" not in record:
                 continue
@@ -263,6 +307,33 @@ class Arm:
                 if abs(record["wait_ms"] - left) > CHARGE_SLACK_MS:
                     self.find("budget-not-charged", f"{record['request']} waited up to {record['wait_ms']} ms, "
                                                     f"{left:.0f} ms of budget were left")
+
+    def check_deadline(self):
+        """TXA-57: the client's deadline bounds every answer and every WAIT."""
+        for record in self.requests:
+            ended = record.get("finished", record.get("writer_closed"))
+            if "deadline_at" not in record or ended is None:
+                self.find("budget-overrun", f"{record['request']}: no deadline or no end")
+                continue
+            begun = record["deadline_at"] - self.arm["budget_s"]
+            if not record["started"] - ANCHOR_SLACK_S <= begun <= record.get("writer_opened", -1) + ANCHOR_SLACK_S:
+                self.find("deadline-start", f"{record['request']}: the deadline started at {begun:.6f}, "
+                                            f"the request at {record['started']}")
+            if ended - record["deadline_at"] > HARD_GRACE_S + BUDGET_SLACK_S:
+                self.find("budget-overrun", f"{record['request']} ended {ended - record['deadline_at']:.3f} s "
+                                            f"after its deadline")
+            if record["outcome"] == "SATISFIED" and record.get("released", ended) > record["deadline_at"]:
+                self.find("satisfied-after-deadline", f"{record['request']} released "
+                                                      f"{record.get('released', ended) - record['deadline_at']:.3f} s "
+                                                      f"after its deadline")
+            for entry in record.get("read_trace") or []:
+                if entry.get("phase") != "wait_started":
+                    continue
+                left = (record["deadline_at"] - self.arm["reserve_s"] - entry["t"]) * 1000
+                if entry["timeout_ms"] > record.get("wait_ms", MAX_WAIT_MS) or \
+                        abs(entry["timeout_ms"] - left) > CHARGE_SLACK_MS:
+                    self.find("budget-not-charged", f"{record['request']} waited up to {entry['timeout_ms']} ms, "
+                                                    f"{left:.0f} ms of its deadline were left")
 
     # --- C5: writer resources --------------------------------------------------------------
     def check_writer(self):
@@ -315,7 +386,7 @@ class Arm:
             if end is None:
                 self.find("false-satisfied", f"{name}: no COMMIT record for XID {record.get('xid')}")
                 continue
-            replay = self.replay_after(snapshot["t"])
+            replay = self.replay_after(snapshot["t"], snapshot.get("stamp"))
             if replay is None:
                 self.find("replay-unsampled", f"{name}: no standby sample after the snapshot")
             elif replay < end:
@@ -389,11 +460,12 @@ class Arm:
                 if record["finished"] - record["captured"] < 0.5 * delay:
                     self.find("stall-not-effective", f"{record['request']} satisfied "
                                                      f"{record['finished'] - record['captured']:.3f} s after its commit")
-            if arm["name"] == "slow-under":
+            if self.base == "slow-under":
                 for record in self.requests:
                     if record["outcome"] != "SATISFIED":
                         self.find("recovery", f"{record['request']} under capacity: {record['outcome']}")
-            elif not any(r["outcome"] in ("REJECTED", "QUEUE_TIMEOUT", "BUDGET_EXHAUSTED") for r in self.requests):
+            elif not any(r["outcome"] in ("REJECTED", "QUEUE_TIMEOUT", "BUDGET_EXHAUSTED") or r.get("gate") == "expired"
+                         for r in self.requests):
                 self.find("overload-not-reached", "no request was turned away above capacity")
 
     # --- C11: waits end when replay covers the target --------------------------------------
@@ -402,6 +474,8 @@ class Arm:
             if record["outcome"] != "TIMEOUT":
                 continue
             finished = phase(record, "wait_finished")
+            if finished is None and self.deadline:
+                continue  # the deadline ended the read in the queue, before its WAIT or during it
             end = self.commit_end(record)
             if finished is None or end is None:
                 self.find("missed-wakeup", f"{record['request']}: no wait or COMMIT record")
@@ -451,6 +525,7 @@ class Arm:
         # The budget starts at the gate; this is the whole time from the arrival to the answer.
         total = [r["finished"] - r["scheduled"] for r in self.requests if "finished" in r]
         captures = [r["captured"] - r["writer_opened"] for r in self.requests if "captured" in r]
+        late = [r["finished"] - r["deadline_at"] for r in self.requests if "finished" in r and "deadline_at" in r]
         satisfied = counts.get("SATISFIED", 0)
         return dict(
             arrivals=len(self.requests), outcomes=counts,
@@ -465,6 +540,8 @@ class Arm:
             gate_to_answer_s=dict(p50=quantile(spent, 0.5), p95=quantile(spent, 0.95), max=max(spent, default=None)),
             capture_s=dict(p50=quantile(captures, 0.5), p99=quantile(captures, 0.99)),
             satisfied_per_s=round(satisfied / self.arm["duration_s"], 3),
+            after_deadline_s=(dict(p50=quantile(late, 0.5), p99=quantile(late, 0.99), max=max(late, default=None))
+                              if self.deadline else None),
             capacity_per_s=(round((self.arm["limit"] + self.arm["queue_limit"]) / (self.arm["delay_ms"] / 1000), 3)
                             if self.arm["stall"] == "delay" and self.arm["limit"] else None),
             bystander=dict(ok=sum(1 for p in self.bystander if p.get("ok")), total=len(self.bystander)),
@@ -515,9 +592,9 @@ def paired_arrivals(metas):
     by_tag = {meta["tag"]: meta for meta in metas}
     problems = []
     for meta in metas:
-        if meta["arm"]["name"] != "unbounded":
+        if meta["arm"]["name"] not in ("unbounded", "deadline-unbounded"):
             continue
-        partner = by_tag.get(f"r{meta['repetition']}-paused")
+        partner = by_tag.get(f"r{meta['repetition']}-{meta['arm']['name'].replace('unbounded', 'paused')}")
         if partner is None:
             problems.append(f"{meta['tag']} has no paused arm to compare with")
             continue
@@ -535,7 +612,7 @@ def comparison(arms):
     pairs = {}
     for tag, summary in arms.items():
         repetition, _, name = tag.partition("-")
-        if name in ("paused", "unbounded"):
+        if name in ("paused", "unbounded", "deadline-paused", "deadline-unbounded"):
             pairs.setdefault(repetition, {})[name] = {key: summary[key] for key in COMPARED if key in summary}
     return pairs
 
@@ -543,8 +620,7 @@ def comparison(arms):
 def audit(path):
     root = Path(path)
     plan = json.loads((root / "o2-plan.json").read_text())
-    reference_limit = next(arm["limit"] for arm in plan["plan"] if arm["name"] == "paused") \
-        if any(arm["name"] == "paused" for arm in plan["plan"]) else 8
+    reference_limit = next((arm["limit"] for arm in plan["plan"] if arm["name"] in ("paused", "deadline-paused")), 8)
     metas = read_jsonl(root / "o2-arms.jsonl") if (root / "o2-arms.jsonl").exists() else []
     gates = {g["tag"]: g["events"] for g in read_jsonl(root / "o2-gate.jsonl")} if metas else {}
     samples = {s["tag"]: s for s in read_jsonl(root / "o2-samples.jsonl")} if metas else {}
@@ -577,8 +653,8 @@ def audit(path):
                                     problems=len(arm_problems))
     problems += paired_arrivals(metas)
     summary["comparison"] = comparison(summary["arms"])
-    complete = {arm["name"] for arm in plan["plan"]} >= set(REQUIRED_ARMS)
-    summary["result"] = "FAIL" if problems or not metas else "PASS" if complete else "PARTIAL"
+    summary["result"] = ("FAIL" if problems or not metas else
+                         "PASS" if complete(arm["name"] for arm in plan["plan"]) else "PARTIAL")
     summary["problems"] = len(problems)
     return summary, problems
 

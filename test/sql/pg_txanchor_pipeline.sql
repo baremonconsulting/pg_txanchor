@@ -966,6 +966,34 @@ SELECT id, v FROM txa_c3 ORDER BY id;
 \c :c3_home
 DROP DATABASE regression_txa_c3 WITH (FORCE);
 
+-- 27. TXA-32: between the end of an armed transaction and take, an idle
+--     backend runs transactions of PostgreSQL's own that no hook sees.  It
+--     delivers a notification to a listening session, and it accepts
+--     invalidation messages when the queue asks it to catch up.  take after
+--     them still returns the outcome: the token after COMMIT, ABORTED after
+--     ROLLBACK.  Controls: a transaction that a message of the client starts
+--     still ends the result when no hook sees it, here an empty query and an
+--     Execute of a cursor held from an earlier transaction, committed by its
+--     Sync.  The catch-up case creates temporary tables in a database of its
+--     own, whose invalidation messages reach this backend too, so that their
+--     catalogue changes leave this database as it was for the later suites.
+\set pl_result `:pl_client notify-before-take`
+SELECT :'pl_result' AS notify_before_take;
+\set pl_result `:pl_client notify-after-rollback-before-take`
+SELECT :'pl_result' AS notify_after_rollback_before_take;
+\set pl_result `:pl_client empty-query-before-take`
+SELECT :'pl_result' AS empty_query_before_take;
+\set pl_result `:pl_client held-execute-before-take`
+SELECT :'pl_result' AS held_execute_before_take;
+SET client_min_messages = warning;
+DROP DATABASE IF EXISTS regression_txa_32;
+RESET client_min_messages;
+CREATE DATABASE regression_txa_32;
+\set pl_result `:pl_client catchup-before-take`
+SELECT :'pl_result' AS catchup_before_take;
+DROP DATABASE regression_txa_32 WITH (FORCE);
+SELECT id, op FROM txa_pl_libpq WHERE id >= 80 ORDER BY id;
+
 SELECT id, op FROM txa_pl ORDER BY id;
 DROP TABLE txa_pl_deferred, txa_pl, txa_pl_libpq;
 DROP SEQUENCE txa_pl_seq;

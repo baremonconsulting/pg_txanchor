@@ -665,24 +665,28 @@ that streams through a relay, with a 1-second wait and three repetitions:
 | `p-no-stall` | no stall | no record; `SATISFIED` |
 
 Capture issues an exact token only after its commit is flushed on the
-writer, so `c1-not-flushed` waits for a numeric LSN instead of a token. The
-other stall cases run with diagnostics through a login with `pg_monitor`,
-through a login without statistics privileges, and off; the outcome must be
-the same in each. Both diagnostic logins are members of
+writer, so `c1-not-flushed` waits for a numeric LSN instead of a token; it
+runs with diagnostics through a login with `pg_monitor` and through a login
+without statistics privileges. The cases from `c2a-detached` to
+`c4-replayed` run with these two logins and with diagnostics off,
+`c5-no-diagnostic-login` runs only with a diagnostic login that fails, and
+`p-no-stall` runs with the `pg_monitor` login and off. The outcome must be
+the same on every arm of a case. Both diagnostic logins are members of
 `txanchor_diagnostics` with `EXECUTE` on `txanchor.validate(text)`, and
 neither is the client's login.
 
-An independent observer samples both servers before each read, at the
-timeout and after the sampler. The audit reads only the evidence directory. It classifies each
-case from the observer's positions and checks the record's class, its
-positions against the observer's samples, its fields and content, and the
-equal outcomes with diagnostics on and off. From the server logs it checks
-that the sampler ran only its own read-only statements on its own backends,
-and never between a capture's `COMMIT` and its take. A case whose condition
-the observer did not see is `BLOCKED`, not a client failure. A read that
-returns without finishing its wait is judged by the samples before and after
-it, and a `SATISFIED` read of a target that the standby had not replayed
-after the read fails.
+An independent observer samples both servers before each protected read, at
+the timeout and after the sampler; in `c1-not-flushed` it samples at the
+timeout and after the sampler. The audit reads only the evidence directory.
+It classifies each case from the observer's positions and checks the
+record's class, its positions against the observer's samples, its fields and
+content, and the equal outcomes with diagnostics on and off. From the server
+logs it checks that the sampler ran only its own read-only statements on its
+own backends, and never between a capture's `COMMIT` and its take. A case
+whose condition the observer did not see is `BLOCKED`, not a client failure.
+A read that returns without finishing its wait is judged by the samples
+before and after it, and a `SATISFIED` read of a target that the standby had
+not replayed after the read fails.
 
 ```bash
 run=$(mktemp -d)

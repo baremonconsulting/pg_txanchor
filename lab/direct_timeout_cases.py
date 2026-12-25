@@ -4,16 +4,19 @@ Laboratory only.  A writer and one asynchronous standby whose replication connec
 passes through a relay (replication_relay.py).  Each case induces one condition, takes
 an exact token through the reference client (or, for the not-flushed case, a numeric
 target), lets a protected read with a short wait time out and keeps the record that the
-diagnostics wrote.  Every case runs with diagnostics that have the privileges of
-pg_read_all_stats ("monitor"), with diagnostics without them ("basic") and without
-diagnostics ("off").  Both diagnostic arms use logins of their own, members of
-txanchor_diagnostics with EXECUTE on txanchor.validate(text), which reads the node
-identity; the documented grants of txanchor_diagnostics stay as they are.
+diagnostics wrote.  The stall cases run with diagnostics that have the privileges of
+pg_read_all_stats ("monitor") and with diagnostics without them ("basic"), and all but
+the not-flushed case also without diagnostics ("off"); the case whose diagnostics cannot
+log in runs only with those ("broken"), and the read without a stall runs with "monitor"
+and "off" (PLAN in audit_timeout_record.py).  Both diagnostic arms use logins of their
+own, members of txanchor_diagnostics with EXECUTE on txanchor.validate(text), which
+reads the node identity; the documented grants of txanchor_diagnostics stay as they are.
 
 An observer on superuser connections samples the writer and the standby before each
-read, at the timeout and after the record; audit_timeout_record.py classifies the cases
-from those samples alone.  Both nodes log every statement so that the audit can check which sessions ran
-what.
+protected read, at the timeout and after the record, and in the not-flushed case at the
+timeout and after the record; audit_timeout_record.py classifies the cases from those
+samples alone.  Both nodes log every statement so that the audit can check which
+sessions ran what.
 
 The not-flushed case cannot occur with an exact token: the capture returns a token only
 after the writer has flushed the commit.  That case therefore uses the numeric baseline:

@@ -21,6 +21,13 @@ the comparison arm: it receives the arrivals of "paused" under the same stall an
 without the limits on active waits and the queue.  "no-gate" also reads without the gate,
 with a longer budget, until the standby runs out of connections.  "writer-held" keeps the
 writer connection until its read ends.
+
+TXA-57 (O2-D) repeats "paused", "slow-over" and "unbounded" with the arrivals, stall and
+budget of TXA-27 (plan_deadline()), but the limits are the reference client's own
+(DirectClient read_limit and read_queue) and one Deadline per request starts when the
+request starts, so the budget covers capture, the client's queue and the read.  The read
+asks for the longest WAIT and the client takes the time left off it.  The client's gate
+logs under each request's name through NamedGate, so the audit replays it as before.
 """
 
 import hashlib
@@ -40,7 +47,7 @@ from audit_overload import audit
 from capture_boundaries import configure
 from capture_oracle import lsn_text, query, require, value
 from direct_authority import Refusal
-from direct_client import DirectClient
+from direct_client import MAX_WAIT_MS, Deadline, DirectClient
 from direct_fixture import PROBE_USER, TracedSession
 from lineage import Observation, parse_lsn
 
@@ -101,6 +108,19 @@ def plan():
         # The comparison of O2: the paused arm's arrivals (same seed), stall and budget, without
         # the limits on active waits and the queue.
         dict(bounded, name="unbounded", role="control", limit=None, queue_limit=0),
+    ]
+
+
+def plan_deadline():
+    """The arms of TXA-57, O2-D: the arrivals, stall, budget and limits of TXA-27's arms,
+    with the limits in the reference client and the budget from the start of the request."""
+    arms = {arm["name"]: arm for arm in plan()}
+    paused = dict(arms["paused"], name="deadline-paused", admission="client")
+    return [
+        paused,
+        dict(arms["slow-over"], name="deadline-slow-over", admission="client"),
+        # The comparison: the same arrivals, stall and deadline, without the client's limits.
+        dict(paused, name="deadline-unbounded", role="control", limit=None, queue_limit=0),
     ]
 
 
@@ -257,6 +277,98 @@ class Runner:
             record["left"] = self._now()
 
 
+class NamedGate:
+    """The reference client's admission gate, logged under each request's name instead of
+    the client's ticket, with the admission of each request (TXA-57, O2-D).  A request
+    names itself in `current` before it opens its reader session."""
+
+    def __init__(self, gate):
+        self.gate = gate
+        self.current = threading.local()
+        self.admissions = {}
+        self._names = {}
+        self._lock = threading.Lock()
+
+    @property
+    def events(self):
+        return self.gate.events
+
+    def state(self):
+        return self.gate.state()
+
+    def enter(self, latest, ticket):
+        name = self.current.request
+        with self._lock:
+            self._names[ticket] = name
+        admission = self.gate.enter(latest, name)
+        with self._lock:
+            self.admissions[name] = admission
+        return admission
+
+    def leave(self, ticket):
+        with self._lock:
+            name = self._names.pop(ticket)
+        self.gate.leave(name)
+
+
+class DeadlineRunner(Runner):
+    """One request under one deadline (TXA-57, O2-D): the deadline starts with the request
+    and covers capture, the client's queue and the read."""
+
+    def _run(self, record):
+        request = record["request"]
+        deadline = Deadline(self.budget_s, clock=self._clock)
+        record["deadline_at"] = round(deadline.at - self.t0, 6)
+        record["writer_opened"] = self._now()
+        try:
+            with self.client.open(writer=True, deadline=deadline) as writer:
+                record["writer_pid"] = writer._identity[2]
+                result = writer.capture(request, f"op-{request}")
+                record["captured"] = self._now()
+                record.update(capture=result.outcome, capture_expired=result.expired, token=result.token,
+                              write_trace=list(writer.trace))
+                record["xid"] = next((phase.get("xid") for phase in writer.trace
+                                      if phase.get("phase") == "before_take"), None)
+                if result.outcome != "EXACT":
+                    record["outcome"] = "NO_TOKEN"
+        except Refusal as error:
+            record["capture"] = error.outcome
+            record["outcome"] = "NO_TOKEN"
+        finally:
+            record["writer_closed"] = self._now()
+        if record["outcome"] is None:
+            self._read_by_deadline(record, record["token"], deadline)
+
+    def _read_by_deadline(self, record, token, deadline):
+        request = record["request"]
+        record["submitted"] = self._now()
+        record["wait_ms"] = MAX_WAIT_MS
+        if self.gate is not None:
+            self.gate.current.request = request
+        try:
+            with self.client.open(self.reader, deadline=deadline) as session:
+                record["opened"] = self._now()
+                record["reader_pid"] = session._identity[2]
+                result = session.protected_read(request, token, wait_ms=MAX_WAIT_MS)
+                record["released"] = record["finished"] = self._now()
+                record["outcome"] = result.outcome
+                record["receipt"] = list(result.receipt) if result.receipt else None
+                record["read_trace"] = list(session.trace)
+            record["closed"] = self._now()
+        except Refusal as error:
+            record["finished"] = self._now()
+            record["outcome"] = error.outcome
+            cause = error.__cause__
+            record["cause"] = " ".join(str(cause).split())[:400] if cause is not None else None
+        finally:
+            record["left"] = self._now()
+            admission = self.gate.admissions.pop(request, None) if self.gate is not None else None
+            if admission is not None:
+                record["gate"] = admission.status
+                record["queued_s"] = round(admission.queued_s, 6)
+                record["decided"] = round(record["submitted"] + admission.queued_s, 6)
+
+
 class Sampler(threading.Thread):
     """Samples both servers, and the bystander's view of the standby, until stopped."""
 
@@ -407,12 +519,22 @@ class O2:
         before = self.settings()
         start_lsn = value(self.watch, "SELECT pg_catalog.pg_current_wal_flush_lsn()::text")
         logs_before = self.log_sizes()
-        gate = AdmissionGate(limit=arm["limit"], queue_limit=arm["queue_limit"])
+        settings = dict(reader=self.reader.name, budget_s=arm["budget_s"], reserve_s=arm["reserve_s"],
+                        hold_writer=arm["hold_writer"])
+        if arm.get("admission") == "client":
+            # TXA-57: the client's own limits, a client of the arm's own.
+            client = TimedClient(self.fixture.client.authority_file, user=PROBE_USER, passfile=self.fixture.passfile,
+                                 read_limit=arm["limit"], read_queue=arm["queue_limit"],
+                                 read_reserve_s=arm["reserve_s"], admission_log=True)
+            gate = NamedGate(client.admission) if client.admission is not None else None
+            client.admission = gate
+            make_runner = DeadlineRunner
+        else:
+            client, gate, make_runner = self.client, AdmissionGate(limit=arm["limit"], queue_limit=arm["queue_limit"]), Runner
         t0 = time.monotonic()
         wall0 = time.time()
-        self.client.t0 = t0
-        runner = Runner(self.client, gate, reader=self.reader.name, budget_s=arm["budget_s"],
-                        reserve_s=arm["reserve_s"], hold_writer=arm["hold_writer"], t0=t0)
+        client.t0 = t0
+        runner = make_runner(client, gate, t0=t0, **settings)
         sampler = Sampler(self, t0)
         sampler.start()
         marks, failures = [], []
@@ -442,7 +564,7 @@ class O2:
             sampler.join(10)
             # The gate keeps monotonic seconds; the evidence keeps them relative to the arm's start.
             self.evidence.save("o2-gate", dict(tag=tag, events=[dict(event, t=round(event["t"] - t0, 6))
-                                                                for event in gate.events]))
+                                                                for event in (gate.events if gate else [])]))
             self.evidence.save("o2-samples", dict(tag=tag, samples=sampler.samples, bystander=sampler.bystander))
             for record in records:
                 self.evidence.save("o2-requests", dict(record, tag=tag))
@@ -460,10 +582,11 @@ class O2:
             name: sum(str(r["outcome"]) == name for r in records) for name in sorted({str(r["outcome"]) for r in records})}))
 
 
-def o2(fixture, *, repeat, arms=None):
-    """Run the chosen arms of the plan repeat times and return the audit of the evidence."""
+def o2(fixture, *, repeat, arms=None, deadline=False):
+    """Run the chosen arms of the plan repeat times and return the audit of the evidence.
+    With deadline, the plan is TXA-57's O2-D (plan_deadline())."""
     writer, reader = topology(fixture)
-    chosen = [arm for arm in plan() if arms is None or arm["name"] in arms]
+    chosen = [arm for arm in (plan_deadline() if deadline else plan()) if arms is None or arm["name"] in arms]
     require(chosen, "no arm chosen")
     settings = dict(repeat=repeat, plan=chosen, monitor_s=MONITOR_S, bystander_s=BYSTANDER_S,
                     max_inflight=MAX_INFLIGHT, standby_settings=STANDBY_SETTINGS,

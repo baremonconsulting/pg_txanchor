@@ -609,6 +609,82 @@ The result qualifies availability under the laboratory load, not the
 consistency verdict. The gate is laboratory code; a bounded queue and
 concurrency limit in the client is a separate Stage 2 requirement.
 
+## Timeout cause record (O3)
+
+When a protected read ends with `TIMEOUT` in its wait, the reference client
+can hand the request to a diagnostics sampler (`lab/timeout_diagnostics.py`).
+The sampler is off unless the client is given one. It starts after the
+outcome is decided and uses its own connections and login, so it cannot
+change the outcome and never runs between `COMMIT` and the first
+`take_commit_token()`. One worker with a bounded queue keeps it off the read
+path; a full queue skips the record and counts it.
+
+The sampler reads the writer first, then the standby: the writer's flush
+position and the walsender of the standby, then the standby's received and
+replayed positions, its WAL receiver and the pause state of replay. It
+writes one JSON Lines record (`lab/timeout_record.py`, schema
+`txa-lab-trace`, kind `timeout_cause`, version 1). This is a laboratory
+format, not a public contract. The record carries the request identifier,
+the phase, timestamps, the target LSN, the node identity and the authority
+generation; the token appears only as a short SHA-256 fingerprint. The
+record names the first hop that the target had not passed when that hop was
+sampled: `NOT_FLUSHED`, `NOT_SENT`, `NOT_RECEIVED` or `NOT_REPLAYED`, or
+`REPLAYED` when replay already covers the target and other checks decided
+the result. A missing sample gives `INCOMPLETE`; a sample from another
+system, role or endpoint gives `INCONSISTENT`.
+
+The two servers are not sampled at the same instant, and one sample does not
+prove the cause. A record never changes the verdict: `INCOMPLETE` is not
+evidence of `DIVERGED` and no reason to repeat a write. The sampler's login
+needs `EXECUTE` on `txanchor.validate(text)` for the node identity. Without
+`pg_read_all_stats`, which `pg_monitor` includes, PostgreSQL 19.0 hides the
+walsender positions and the standby's written and flushed positions. The
+record then gives them as null with the reason `privilege`, and a target
+that the walsender has not sent is classified `NOT_RECEIVED` with the basis
+`sent-unknown`.
+
+The laboratory induces each class on a writer with one asynchronous standby
+that streams through a relay, with a 1-second wait and three repetitions:
+
+| Case | Condition | Expected class |
+|---|---|---|
+| `c1-not-flushed` | numeric target after an asynchronous commit, `wal_writer_delay=10s`, a checkpoint first | `NOT_FLUSHED` |
+| `c2a-detached` | relay cut | `NOT_SENT` |
+| `c2b-sender-blocked` | relay held until the walsender stops sending | `NOT_SENT` with `pg_monitor`, `NOT_RECEIVED` without |
+| `c2c-in-flight` | relay held after the target was sent | `NOT_RECEIVED` |
+| `c3a-replay-paused` | replay paused | `NOT_REPLAYED` |
+| `c3b-apply-delay` | `recovery_min_apply_delay` | `NOT_REPLAYED` |
+| `c4-replayed` | replay resumed after the timeout | `REPLAYED` |
+| `c5-no-diagnostic-login` | the sampler cannot log in | `INCOMPLETE` |
+| `p-no-stall` | no stall | no record; `SATISFIED` |
+
+Capture issues an exact token only after its commit is flushed on the
+writer, so `c1-not-flushed` waits for a numeric LSN instead of a token. The
+other stall cases run with diagnostics through a `pg_monitor` login, through
+the client's own login, and off; the outcome must be the same in each.
+
+An independent observer samples both servers at the timeout and after the
+sampler. The audit reads only the evidence directory. It classifies each
+case from the observer's positions and checks the record's class, its
+positions against the observer's samples, its fields and content, and the
+equal outcomes with diagnostics on and off. From the server logs it checks
+that the sampler ran only its own read-only statements on its own backends,
+and never between a capture's `COMMIT` and its take. A case whose condition
+the observer did not see is `BLOCKED`, not a client failure.
+
+```bash
+run=$(mktemp -d)
+git ls-files -z | xargs -0 sha256sum > "$run/source.sha256"
+PG_CONFIG="$PG_CONFIG" python3 -B lab/verify_timeout_record.py --root "$run/o3" \
+    --port 26200 --repeat 3 --source-manifest "$run/source.sha256"
+python3 -B lab/audit_timeout_record.py "$run/o3"
+python3 -B lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json \
+    --pg-ref REL_19_0 "$run/o3"
+```
+
+The result qualifies the laboratory record and its classes. It does not
+cover the end-to-end deadline or the bounded queue of a stable client.
+
 ## Validate TXA-7
 
 Build PostgreSQL at the pinned `REL_19_0` revision and install the candidate,

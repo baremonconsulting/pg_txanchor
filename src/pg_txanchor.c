@@ -150,6 +150,10 @@ typedef struct TxaCapture
 typedef struct TxaResult
 {
     bool pending;
+    /* The message that ended the transaction has ended. */
+    bool message_ended;
+    /* statement_timestamp() when the transaction ended */
+    TimestampTz statement_start;
     bool token_v2;
     TxaRequest request;
     TxaReason reason;
@@ -1336,6 +1340,9 @@ txa_message_end(void *arg)
     /* The accounting above may have discarded the outcome: publish after it. */
     if (result.pending && result.request.report)
         txa_publish();
+    /* What is left waits for take: see txa_result_survives(). */
+    if (result.pending)
+        result.message_ended = true;
 
     /*
      * A change of identity that a function made and that outlasts the message
@@ -2148,6 +2155,28 @@ txa_commit_result(void)
     result.commit_end = XactLastCommitEnd;
 }
 
+/*
+ * Between two messages of the client, an idle backend runs transactions of
+ * its own that no hook sees: it accepts invalidation messages when the queue
+ * asks it to catch up, and it delivers notifications to a listening session,
+ * also just before ReadyForQuery.  Their end must not discard an outcome that
+ * take has yet to return.  Every message that starts a transaction sets
+ * statement_timestamp() first, and a transaction starts at the statement
+ * timestamp, so a transaction that starts after the message that ended the
+ * armed transaction, at that message's statement timestamp, comes from no
+ * message.  A transaction that a message of the client starts ends the
+ * outcome, even one that no hook sees, such as an empty query's.  Only a
+ * clock that returned the same microsecond for that message could keep the
+ * outcome for take after it, and the outcome would still be the armed
+ * transaction's.
+ */
+static bool
+txa_result_survives(XactEvent event)
+{
+    return event == XACT_EVENT_COMMIT && !capture.armed && result.message_ended &&
+           GetCurrentTransactionStartTimestamp() == result.statement_start;
+}
+
 static void
 txa_xact_callback(XactEvent event, void *arg)
 {
@@ -2166,10 +2195,12 @@ txa_xact_callback(XactEvent event, void *arg)
 #endif
         /* Deferred triggers report their functions while COMMIT runs. */
         message_folded = false;
-        txa_clear_result();
+        if (!txa_result_survives(event))
+            txa_clear_result();
         if (capture.armed)
         {
             result.pending = true;
+            result.statement_start = GetCurrentStatementStartTimestamp();
             result.request = capture.request;
             if (event == XACT_EVENT_ABORT)
                 result.reason = TXA_REASON_ABORTED;

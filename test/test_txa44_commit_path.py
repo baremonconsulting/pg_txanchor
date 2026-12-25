@@ -13,10 +13,11 @@ ROOT = Path(__file__).resolve().parents[1]
 EVENTS = ("XACT_EVENT_COMMIT", "XACT_EVENT_ABORT", "XACT_EVENT_PREPARE")
 ALLOWED = {
     # Extension functions, whose bodies the scan reads too.
-    "txa_clear_result", "txa_commit_result",
+    "txa_clear_result", "txa_commit_result", "txa_result_survives",
     # Server functions that neither allocate nor raise an error.
     "GetFlushRecPtr", "GetSystemIdentifier", "GetCurrentTransactionStopTimestamp",
-    "GetTopFullTransactionIdIfAny",
+    "GetTopFullTransactionIdIfAny", "GetCurrentTransactionStartTimestamp",
+    "GetCurrentStatementStartTimestamp",
     # C library functions and macros.
     "memset", "memcpy", "XLogRecPtrIsValid", "FullTransactionIdEquals", "IS_VALID_TIMESTAMP",
     # The guard of checked builds.
@@ -126,14 +127,14 @@ class CommitPathTests(unittest.TestCase):
                                 r"\s*#endif\s*\}$")
 
     def test_scan_finds_a_disallowed_call_in_the_branch(self):
-        source = self.source.replace("        message_folded = false;\n        txa_clear_result();",
+        source = self.source.replace("        message_folded = false;\n        if (!txa_result_survives(event))",
                                      "        message_folded = false;\n        (void) psprintf(\"x\");"
-                                     "\n        txa_clear_result();", 1)
+                                     "\n        if (!txa_result_survives(event))", 1)
         self.assertNotEqual(source, self.source)
         self.assertEqual(scan(source)[1], {"psprintf"})
 
     def test_scan_reads_the_functions_that_the_branch_calls(self):
-        for name in ("txa_commit_result", "txa_clear_result"):
+        for name in ("txa_commit_result", "txa_clear_result", "txa_result_survives"):
             with self.subTest(name=name):
                 self.assertEqual(scan(insert_after_brace(self.source, name))[1], {"palloc"})
 

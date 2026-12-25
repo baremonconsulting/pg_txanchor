@@ -107,13 +107,20 @@ later statement sent ahead of `BEGIN`, a Bind of any statement other than
 `BEGIN`, even if a Close removes its statement or portal before `BEGIN`, and
 a simple-query `BEGIN` sent after extended-protocol messages that had no Sync.
 A statement whose transaction a `COMMIT` or `ROLLBACK` ends before `BEGIN`
-does not count. The refusal covers only what the extension observes. It misses
-an Execute of a cursor held from an earlier transaction; only the Sync before
-`BEGIN` excludes it. Before `arm`, it also misses C code that a superuser
-installed for a data type, such as the input or typmod function of a base type,
-when parse analysis runs it in the transaction of `arm` for a named Parse after
-`BEGIN`, or for a Describe that analyses a prepared statement again after an
-invalidation. In a database whose encoding is not UTF8, it also misses a
+does not count. Neither does an Execute of a cursor held from an earlier
+transaction, before `BEGIN` or in the armed transaction. It returns rows that
+the earlier transaction stored when it committed, without a snapshot, a
+transaction ID or WAL, so it cannot change what the armed transaction writes.
+A `FETCH` or `MOVE` statement counts like any other statement. In the armed
+transaction, an output function that is not built in, such as that of an
+extension's data type, makes the capture unsupported when the Execute sends
+its rows. The refusal covers only what the extension observes. Before `arm`,
+it misses C code that a superuser installed for a data type, such as the input
+or typmod function of a base type, when parse analysis runs it in the
+transaction of `arm` for a named Parse after `BEGIN`, or for a Describe that
+analyses a prepared statement again after an invalidation, and such an output
+function when an Execute of a held cursor runs it before `BEGIN` in the same
+segment. In a database whose encoding is not UTF8, it also misses a
 default conversion from UTF8 that a superuser installed, when the parser runs
 it for a Unicode escape in the text of an API call.
 
@@ -153,7 +160,11 @@ once to insert an explicit receipt and verify its `CAPTURED` outcome.
 
 The result belongs to that request and physical backend. Consume it once, in
 the first standalone statement after COMMIT. A mismatched request discards
-it. Savepoint rollback, 2PC, an ineligible receipt table and asynchronous
+it. So does any transaction that a message of the client starts before `take`,
+even an empty query or an Execute of a held cursor. Transactions that the
+server runs on its own while the session waits for the client leave it: those
+that deliver a notification to a listening session, and those that accept
+invalidation messages when the queue asks the backend to catch up. Savepoint rollback, 2PC, an ineligible receipt table and asynchronous
 commits are refused. A savepoint rollback between `BEGIN` and `arm`, including
 the one after a failed Bind, makes `arm` return
 `UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS`. Abort and durability outcomes follow

@@ -1,6 +1,9 @@
 """TXA-28, scenario O3: how the laboratory driver induces a target the writer has not
-flushed.  Stand-in connections record the statements; no server is needed."""
+flushed, and when it observes a read.  Stand-in connections and sessions; no server is
+needed."""
 
+import contextlib
+import types
 import unittest
 
 from test_txa28_timeout_diagnostics import load
@@ -67,6 +70,41 @@ class NotFlushedTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "BLOCKED"):
             lab.induce_not_flushed()
         self.assertEqual(3, sum(1 for _, sql in log if sql == "CHECKPOINT"))
+
+
+class ReadTests(unittest.TestCase):
+    def lab(self, waits):
+        """A driver whose read either finishes a wait that times out or returns at once."""
+        lab, labels = cases.O3.__new__(cases.O3), []
+        lab.observe = lambda label: labels.append(label) or dict(label=label)
+        lab.arms, lab.reader, lab.forbidden = dict(off=None), types.SimpleNamespace(name="reader"), list
+        session = types.SimpleNamespace(handler=None, _identity=(1, 5, 4242, None, True))
+
+        def protected_read(request, token, wait_ms):
+            if waits:
+                session.handler(session, "wait_finished", dict(status="timeout"))
+                return types.SimpleNamespace(outcome="TIMEOUT")
+            return types.SimpleNamespace(outcome="SATISFIED")
+
+        session.protected_read = protected_read
+        lab.fixture = types.SimpleNamespace(client=types.SimpleNamespace(
+            diagnostics=None, open=lambda name: contextlib.nullcontext(session)))
+        return lab, labels
+
+    def test_a_read_without_a_wait_is_observed_before_and_after(self):
+        # Without these samples a read that skipped its wait would leave the audit nothing
+        # to judge it by.
+        lab, labels = self.lab(waits=False)
+        entry = lab.read("r1", "token", "off")
+        self.assertEqual(["before_read", "post_sample"], labels)
+        self.assertEqual(["before_read", "post_sample"], [item["label"] for item in entry["observations"]])
+        self.assertIsNone(entry["wait_status"])
+
+    def test_a_read_that_timed_out_is_observed_at_the_timeout(self):
+        lab, labels = self.lab(waits=True)
+        entry = lab.read("r1", "token", "off")
+        self.assertEqual(["before_read", "at_timeout", "post_sample"], labels)
+        self.assertEqual("timeout", entry["wait_status"])
 
 
 if __name__ == "__main__":

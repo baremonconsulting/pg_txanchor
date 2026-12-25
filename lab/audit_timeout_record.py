@@ -8,8 +8,9 @@ server logs, that diagnostics ran only their own read-only statements on their o
 connections and never between a COMMIT and its take.
 
 Incomplete evidence or a condition the lab did not hold is BLOCKED; evidence that
-contradicts the contract is FAIL.  An unexpected outcome counts against the client
-only when the observer saw the planned condition hold.
+contradicts the contract is FAIL.  An unexpected outcome or record class counts against
+the client only when the observer saw the planned condition hold.  A SATISFIED read of a
+target that the standby had not replayed after the read fails whatever the condition.
 """
 
 import json
@@ -175,14 +176,19 @@ class Audit:
         case, arm, label = run["case"], run["arm"], f"{run['case']}/{run['arm']}/{run['rep']}"
         plan = PLAN[case]
         observations = {item["label"]: item for item in run.get("observations", [])}
-        timeout, post = observations.get("at_timeout"), observations.get("post_sample")
-        pre = observations.get("pre_sample", timeout)
-        held = case == "p-no-stall" or self.check_condition(label, plan, run, timeout, pre, post)
+        before, timeout = observations.get("before_read"), observations.get("at_timeout")
+        pre, post = observations.get("pre_sample", timeout), observations.get("post_sample")
+        target = lsn(run["target"]["lsn"])
+        held = case == "p-no-stall" or self.check_condition(label, plan, target, before, timeout, pre, post)
         # Only an outcome under the condition the lab planned says anything about the client.
         status = "FAIL" if held else "BLOCKED"
         expected_outcome = plan.get("outcome", "TIMEOUT")
         if run["outcome"] != expected_outcome:
             self.problem("outcomes", status, f"{label}: outcome {run['outcome']}, expected {expected_outcome}")
+        replayed = lsn(post["replay"]) if post is not None else None
+        if run["outcome"] == "SATISFIED" and replayed is not None and replayed < target:
+            # Replay only grows: the read cannot have seen a commit replayed after it.
+            self.problem("outcomes", "FAIL", f"{label}: SATISFIED, but the standby replayed the target only later")
         if case != "p-no-stall" and run.get("wait_status") != "timeout":
             self.problem("outcomes", status, f"{label}: the wait ended with {run.get('wait_status')!r}")
         if plan.get("target") != "lsn" and held:
@@ -198,7 +204,6 @@ class Audit:
             self.problem("records", "FAIL", f"{label}: diagnostics skipped or failed {stats}")
         if case == "p-no-stall" or timeout is None or post is None:
             return
-        target = lsn(run["target"]["lsn"])
         if run["target"]["kind"] == "exact" and lsn(timeout["flush"]) < target:
             self.problem("exact_target_flushed", "FAIL", f"{label}: a token's commit was not flushed on the writer")
         if not due or len(recs) != 1:
@@ -210,7 +215,7 @@ class Audit:
             return
         expected = plan["expected"][arm]
         if rec["classification"]["class"] != expected:
-            self.problem("record_class", "FAIL",
+            self.problem("record_class", status,
                          f"{label}: recorded {rec['classification']['class']}, expected {expected}")
         if rec["target"]["lsn"] != run["target"]["lsn"] or rec["target"]["kind"] != run["target"]["kind"]:
             self.problem("record_class", "FAIL", f"{label}: record target differs from the run's target")
@@ -221,14 +226,22 @@ class Audit:
             self.problem("privileges", "FAIL", f"{label}: sample privileges {sorted(map(str, privileges))}")
         self.check_bounds(label, run, rec, pre, post)
 
-    def check_condition(self, label, plan, run, timeout, pre, post):
-        """Whether the observer saw the condition the lab induced; reported when not."""
-        if timeout is None or post is None:
+    def check_condition(self, label, plan, target, before, timeout, pre, post):
+        """Whether the observer saw the condition the lab induced; reported when not.
+
+        A read that finished no wait has no sample at the timeout; the samples before and
+        after the read stand in for it.  On one timeline and with one walsender the observed
+        positions only grow, so a stage seen at both ends held throughout the read."""
+        if post is None or (timeout is None and before is None):
             self.problem("condition", "BLOCKED", f"{label}: observer samples missing")
             return False
-        target = lsn(run["target"]["lsn"])
-        induced = (plan.get("at_timeout", plan["design"]), plan["design"], plan["design"])
-        found = (observed_class(timeout, target), observed_class(pre, target), observed_class(post, target))
+        at_timeout = plan.get("at_timeout", plan["design"])
+        if timeout is None:
+            induced = (at_timeout, at_timeout)
+            found = (observed_class(before, target), observed_class(post, target))
+        else:
+            induced = (at_timeout, plan["design"], plan["design"])
+            found = (observed_class(timeout, target), observed_class(pre, target), observed_class(post, target))
         if found != induced:
             self.problem("condition", "BLOCKED", f"{label}: observer classes {found}, the lab induced {induced}")
             return False

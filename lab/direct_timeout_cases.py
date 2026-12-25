@@ -339,14 +339,15 @@ class O3:
         try:
             with self.fixture.client.open(self.reader.name) as session:
                 session.handler = handler
+                # Also a read that never finishes a wait is observed before and after it.
+                observations.append(self.observe("before_read"))
                 result = session.protected_read(request, token, wait_ms=WAIT_MS)
                 pid = session._identity[2]
         finally:
             self.fixture.client.diagnostics = None
         if diagnostics is not None:
             require(diagnostics.drain(30), "BLOCKED: the diagnostics did not finish")
-        if marks:
-            observations.append(self.observe("post_sample"))
+        observations.append(self.observe("post_sample"))
         after = diagnostics.stats() if diagnostics else None
         return dict(outcome=result.outcome, wait_status=marks.get("wait_status"), reader_pid=pid,
                     started=stamp(started), ended=stamp(now()), observations=observations,

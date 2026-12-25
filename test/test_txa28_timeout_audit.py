@@ -122,7 +122,9 @@ class Evidence:
                        token=token, token_sha256=fingerprint, outcome=outcome,
                        wait_status=None if case == "p-no-stall" else "timeout", reader_pid=pid,
                        started=text(start), ended=text(start + timedelta(seconds=2)),
-                       observations=[] if case == "p-no-stall" else observations,
+                       observations=[observation(label, case, "REPLAYED", target, wait_end + timedelta(milliseconds=ms))
+                                     for label, ms in (("before_read", -900), ("post_sample", 90))]
+                       if case == "p-no-stall" else observations,
                        stats=None if arm == "off" else dict(submitted=1, written=1, skipped=0, failed=0),
                        captures=1 if exact else 0, forbidden=["reader.txa4.invalid", "127.0.0.1"])
             self.runs.append(run)
@@ -260,6 +262,51 @@ class AuditTests(unittest.TestCase):
         lose_condition(evidence, "o3-c3a-replay-paused-monitor-1", "SATISFIED")
         summary = self.audit(evidence)
         self.assertEqual({"condition": "BLOCKED", "outcomes": "BLOCKED"}, not_passing(summary))
+
+    def test_a_read_that_skipped_its_wait_under_a_held_condition_fails(self):
+        # A client that returns without waiting gives no sample at the timeout; the samples
+        # before and after the read show that replay stayed paused below the target.
+        evidence = Evidence()
+        run = evidence.run("o3-c3a-replay-paused-monitor-1")
+        target = audit_module.lsn(run["target"]["lsn"])
+        start = audit_module.stamp(run["started"])
+        run.update(outcome="SATISFIED", wait_status=None, stats=dict(submitted=0, written=0, skipped=0, failed=0))
+        run["observations"] = [observation("before_read", run["case"], "NOT_REPLAYED", target, start),
+                               observation("post_sample", run["case"], "NOT_REPLAYED", target,
+                                           start + timedelta(milliseconds=50))]
+        evidence.records.remove(evidence.rec(run["request"]))
+        sampler = {run["reader_pid"] + 2, run["reader_pid"] + 3}
+        for log in (evidence.writer, evidence.reader):
+            log[:] = [line for line in log if not (line[2] == "txa28-diagnostics" and line[1] in sampler)]
+        summary = self.audit(evidence)
+        self.assertCheck(summary, "outcomes")
+        self.assertEqual("FAIL", summary["result"])
+
+    def test_a_satisfied_read_of_a_target_not_yet_replayed_fails(self):
+        # Replay only grows: a read cannot see a commit the standby replays after it.
+        evidence = Evidence()
+        run = evidence.run("o3-p-no-stall-monitor-1")
+        target = audit_module.lsn(run["target"]["lsn"])
+        post = run["observations"][-1]
+        run["observations"][-1] = observation("post_sample", run["case"], "NOT_REPLAYED", target,
+                                              audit_module.stamp(post["started"]))
+        self.assertCheck(self.audit(evidence), "outcomes")
+
+    def test_a_record_that_followed_a_lost_condition_is_blocked(self):
+        # Replay resumed after the wait: the record describes what the sampler saw, which is
+        # not the class the lab planned, and says nothing against the client.
+        evidence = Evidence()
+        run = evidence.run("o3-c3a-replay-paused-monitor-1")
+        target = audit_module.lsn(run["target"]["lsn"])
+        post = run["observations"][-1]
+        run["observations"][-1] = observation("post_sample", run["case"], "REPLAYED", target,
+                                              audit_module.stamp(post["started"]))
+        rec = evidence.rec(run["request"])
+        rec["samples"][1].update(replay_lsn=record.lsn_text(target + 0x100), pause_state="not paused")
+        rec["classification"] = record.reclassify(rec)
+        self.assertEqual("REPLAYED", rec["classification"]["class"])
+        summary = self.audit(evidence)
+        self.assertEqual({"condition": "BLOCKED", "record_class": "BLOCKED"}, not_passing(summary))
 
     def test_a_record_for_a_read_that_did_not_time_out_fails(self):
         evidence = Evidence()

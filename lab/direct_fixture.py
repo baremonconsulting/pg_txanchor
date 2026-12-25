@@ -54,9 +54,9 @@ class TracedClient(DirectClient):
         super().__init__(*args, **kwargs)
         self.dials = []
 
-    def _connect(self, endpoint, declaration):
+    def _connect(self, endpoint, declaration, **options):
         self.dials.append(endpoint.label)
-        return super()._connect(endpoint, declaration)
+        return super()._connect(endpoint, declaration, **options)
 
     def _new_session(self, connection, endpoint, declaration, writer):
         return TracedSession(self.authority_file, connection, endpoint, declaration, writer,

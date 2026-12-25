@@ -175,6 +175,25 @@ class Evidence:
         return next(rec for rec in self.records if rec["request"] == request)
 
 
+def lose_condition(evidence, request, outcome):
+    """The lab lost its condition before the wait ended, so the wait succeeded and no
+    diagnostics ran: the evidence of such a run, from the observer and the logs."""
+    run = evidence.run(request)
+    target = audit_module.lsn(run["target"]["lsn"])
+    run.update(outcome=outcome, wait_status="success", stats=dict(submitted=0, written=0, skipped=0, failed=0))
+    run["observations"] = [observation(item["label"], run["case"], "REPLAYED", target,
+                                       audit_module.stamp(item["started"])) for item in run["observations"]]
+    evidence.records.remove(evidence.rec(request))
+    sampler = {run["reader_pid"] + 2, run["reader_pid"] + 3}
+    for log in (evidence.writer, evidence.reader):
+        log[:] = [line for line in log if not (line[2] == "txa28-diagnostics" and line[1] in sampler)]
+    return run
+
+
+def not_passing(summary):
+    return {name: check["status"] for name, check in summary["checks"].items() if check["status"] != "PASS"}
+
+
 class AuditTests(unittest.TestCase):
     def audit(self, evidence, secrets=()):
         with tempfile.TemporaryDirectory() as root:
@@ -226,6 +245,28 @@ class AuditTests(unittest.TestCase):
         summary = self.audit(evidence)
         self.assertCheck(summary, "outcomes")
         self.assertCheck(summary, "same_outcome")
+
+    def test_an_outcome_under_a_lost_condition_is_blocked(self):
+        # As in a run where a checkpoint flushed the numeric target before the wait
+        # ended: no diagnostics were due, and the outcome says nothing about the client.
+        evidence = Evidence()
+        lose_condition(evidence, "o3-c1-not-flushed-basic-1", "success")
+        summary = self.audit(evidence)
+        self.assertEqual({"condition": "BLOCKED", "outcomes": "BLOCKED"}, not_passing(summary))
+        self.assertEqual("BLOCKED", summary["result"])
+
+    def test_a_lost_condition_is_not_a_different_outcome(self):
+        evidence = Evidence()
+        lose_condition(evidence, "o3-c3a-replay-paused-monitor-1", "SATISFIED")
+        summary = self.audit(evidence)
+        self.assertEqual({"condition": "BLOCKED", "outcomes": "BLOCKED"}, not_passing(summary))
+
+    def test_a_record_for_a_read_that_did_not_time_out_fails(self):
+        evidence = Evidence()
+        run = lose_condition(evidence, "o3-c3b-apply-delay-basic-1", "SATISFIED")
+        evidence.records.append(copy.deepcopy(evidence.rec("o3-c3b-apply-delay-monitor-1")))
+        evidence.records[-1]["request"] = run["request"]
+        self.assertCheck(self.audit(evidence), "records")
 
     def test_a_wait_that_did_not_time_out_fails(self):
         evidence = Evidence()

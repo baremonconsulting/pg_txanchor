@@ -360,9 +360,11 @@ class O3:
             values += [endpoint.host, endpoint.address, str(endpoint.ca)]
         return sorted(set(values))
 
-    def not_flushed(self, request, case, arm, rep):
-        """The numeric baseline: a target the WAL writer has not yet flushed."""
+    def induce_not_flushed(self):
+        """A numeric target the WAL writer has not yet flushed, and the attempts it took."""
         for attempt in range(1, 4):
+            # A checkpoint in progress flushes the WAL when it completes; finish one first.
+            query(self.watch, "CHECKPOINT")
             query(self.asynchronous, "INSERT INTO public.txa28_fill VALUES ('async-a')")
             first = parse_lsn(value(self.asynchronous, "SELECT pg_catalog.pg_current_wal_insert_lsn()::text"))
             # Right after the WAL writer's flush, an asynchronous commit waits for its next one.
@@ -370,9 +372,12 @@ class O3:
             query(self.asynchronous, "INSERT INTO public.txa28_fill VALUES ('async-b')")
             target = parse_lsn(value(self.asynchronous, "SELECT pg_catalog.pg_current_wal_insert_lsn()::text"))
             if self.flush_lsn() < target:
-                break
-        else:
-            raise RuntimeError("BLOCKED: the asynchronous commit was flushed at once")
+                return target, attempt
+        raise RuntimeError("BLOCKED: the asynchronous commit was flushed at once")
+
+    def not_flushed(self, request, case, arm, rep):
+        """The numeric baseline: a target the WAL writer has not yet flushed."""
+        target, attempt = self.induce_not_flushed()
         diagnostics = self.arms[arm]
         before = diagnostics.stats()
         declaration = self.declaration_file.load()
@@ -407,7 +412,7 @@ class O3:
         return dict(case=case, arm=arm, rep=rep, request=request, outcome="TIMEOUT" if status == "timeout" else status,
                     wait_status=status, reader_pid=pid, started=stamp(started), ended=stamp(now()),
                     observations=observations, stats={key: after[key] - before[key] for key in after},
-                    condition=dict(attempts=attempt, wal_writer_delay="10s"), captures=0,
+                    condition=dict(attempts=attempt, checkpoint="before each attempt", wal_writer_delay="10s"), captures=0,
                     target=dict(kind="lsn", lsn=timeout_record.lsn_text(target), timeline=None),
                     token=None, token_sha256=None, forbidden=self.forbidden())
 

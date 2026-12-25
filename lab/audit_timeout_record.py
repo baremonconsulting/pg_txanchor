@@ -8,7 +8,8 @@ server logs, that diagnostics ran only their own read-only statements on their o
 connections and never between a COMMIT and its take.
 
 Incomplete evidence or a condition the lab did not hold is BLOCKED; evidence that
-contradicts the contract is FAIL.
+contradicts the contract is FAIL.  An unexpected outcome counts against the client
+only when the observer saw the planned condition hold.
 """
 
 import json
@@ -173,45 +174,41 @@ class Audit:
     def check_run(self, run, recs, outcomes):
         case, arm, label = run["case"], run["arm"], f"{run['case']}/{run['arm']}/{run['rep']}"
         plan = PLAN[case]
-        expected_outcome = plan.get("outcome", "TIMEOUT")
-        if run["outcome"] != expected_outcome:
-            self.problem("outcomes", "FAIL", f"{label}: outcome {run['outcome']}, expected {expected_outcome}")
-        if case != "p-no-stall" and run.get("wait_status") != "timeout":
-            self.problem("outcomes", "FAIL", f"{label}: the wait ended with {run.get('wait_status')!r}")
-        if plan.get("target") != "lsn":
-            outcomes.setdefault((case, run["rep"]), {})[arm] = run["outcome"]
-        expected = plan["expected"][arm]
-        stats = run.get("stats")
-        if arm == "off" or case == "p-no-stall":
-            if recs:
-                self.problem("records", "FAIL", f"{label}: {len(recs)} record(s) without a timeout to diagnose")
-        elif len(recs) != 1:
-            self.problem("records", "FAIL", f"{label}: {len(recs)} records, expected one")
-        if stats is not None and (stats.get("skipped") or stats.get("failed")):
-            self.problem("records", "FAIL", f"{label}: diagnostics skipped or failed {stats}")
-        if case == "p-no-stall":
-            return
-        target = lsn(run["target"]["lsn"])
         observations = {item["label"]: item for item in run.get("observations", [])}
         timeout, post = observations.get("at_timeout"), observations.get("post_sample")
         pre = observations.get("pre_sample", timeout)
-        if timeout is None or post is None:
-            self.problem("condition", "BLOCKED", f"{label}: observer samples missing")
+        held = case == "p-no-stall" or self.check_condition(label, plan, run, timeout, pre, post)
+        # Only an outcome under the condition the lab planned says anything about the client.
+        status = "FAIL" if held else "BLOCKED"
+        expected_outcome = plan.get("outcome", "TIMEOUT")
+        if run["outcome"] != expected_outcome:
+            self.problem("outcomes", status, f"{label}: outcome {run['outcome']}, expected {expected_outcome}")
+        if case != "p-no-stall" and run.get("wait_status") != "timeout":
+            self.problem("outcomes", status, f"{label}: the wait ended with {run.get('wait_status')!r}")
+        if plan.get("target") != "lsn" and held:
+            outcomes.setdefault((case, run["rep"]), {})[arm] = run["outcome"]
+        # A record is due for a read that timed out with diagnostics on, and for nothing else.
+        due = arm != "off" and case != "p-no-stall" and run["outcome"] == "TIMEOUT"
+        stats = run.get("stats")
+        if not due and recs:
+            self.problem("records", "FAIL", f"{label}: {len(recs)} record(s) without a timeout to diagnose")
+        elif due and len(recs) != 1:
+            self.problem("records", "FAIL", f"{label}: {len(recs)} records, expected one")
+        if stats is not None and (stats.get("skipped") or stats.get("failed")):
+            self.problem("records", "FAIL", f"{label}: diagnostics skipped or failed {stats}")
+        if case == "p-no-stall" or timeout is None or post is None:
             return
-        at_timeout = plan.get("at_timeout", plan["design"])
-        found = (observed_class(timeout, target), observed_class(pre, target), observed_class(post, target))
-        if found != (at_timeout, plan["design"], plan["design"]):
-            self.problem("condition", "BLOCKED", f"{label}: observer classes {found}, the lab induced "
-                                                 f"{(at_timeout, plan['design'], plan['design'])}")
+        target = lsn(run["target"]["lsn"])
         if run["target"]["kind"] == "exact" and lsn(timeout["flush"]) < target:
             self.problem("exact_target_flushed", "FAIL", f"{label}: a token's commit was not flushed on the writer")
-        if arm == "off" or len(recs) != 1:
+        if not due or len(recs) != 1:
             return
         rec = recs[0]
         problems = timeout_record.validate_record(rec)
         if problems:
             self.problem("record_valid", "FAIL", f"{label}: {problems}")
             return
+        expected = plan["expected"][arm]
         if rec["classification"]["class"] != expected:
             self.problem("record_class", "FAIL",
                          f"{label}: recorded {rec['classification']['class']}, expected {expected}")
@@ -223,6 +220,19 @@ class Audit:
         if privileges != {PRIVILEGES[arm]}:
             self.problem("privileges", "FAIL", f"{label}: sample privileges {sorted(map(str, privileges))}")
         self.check_bounds(label, run, rec, pre, post)
+
+    def check_condition(self, label, plan, run, timeout, pre, post):
+        """Whether the observer saw the condition the lab induced; reported when not."""
+        if timeout is None or post is None:
+            self.problem("condition", "BLOCKED", f"{label}: observer samples missing")
+            return False
+        target = lsn(run["target"]["lsn"])
+        induced = (plan.get("at_timeout", plan["design"]), plan["design"], plan["design"])
+        found = (observed_class(timeout, target), observed_class(pre, target), observed_class(post, target))
+        if found != induced:
+            self.problem("condition", "BLOCKED", f"{label}: observer classes {found}, the lab induced {induced}")
+            return False
+        return True
 
     def check_bounds(self, label, run, rec, pre, post):
         def between(name, low, value, high):
@@ -282,7 +292,8 @@ class Audit:
                 inside = [entry for entry in diagnostic if start <= entry["at"] <= end]
                 if run["arm"] == "off" and inside:
                     self.problem("off_silent", "FAIL", f"{run['request']}: diagnostic statement without diagnostics")
-                if run["arm"] in ("monitor", "basic") and run["case"] != "p-no-stall" and not inside:
+                if (run["arm"] in ("monitor", "basic") and run["case"] != "p-no-stall"
+                        and run["outcome"] == "TIMEOUT" and not inside):
                     self.problem("statements", "BLOCKED", f"{run['request']}: no logged diagnostic statement on {node}")
         self.check_commit_take(logs["writer"])
         captures = sum(1 for entry in logs["writer"] if entry["app"] == CLIENT_APPLICATION

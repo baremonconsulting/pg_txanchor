@@ -231,7 +231,7 @@ class RecordTests(unittest.TestCase):
     def test_scan_forbidden_finds_leaked_values(self):
         rec = record.build_record(context(), writer(), standby())
         rec["samples"][0]["leak"] = "reader.txa4.invalid"
-        self.assertEqual(["reader.txa4.invalid"], record.scan_forbidden(rec, ["reader.txa4.invalid", "10.0.0.9"]))
+        self.assertEqual(["reader.txa4.invalid"], record.scan_forbidden(rec, ["reader.txa4.invalid", "192.0.2.9"]))
 
     def test_builder_refuses_free_text_and_unknown_values(self):
         cases = [
@@ -257,7 +257,7 @@ class RecordTests(unittest.TestCase):
         bad_standby = standby(receiver="streaming; DROP")
         with self.assertRaises(ValueError):
             record.build_record(context(), writer(), bad_standby)
-        bad_reason = writer(unavailable=dict(flush_lsn="password=xyz"))
+        bad_reason = writer(unavailable=dict(flush_lsn="free text from a server"))
         with self.assertRaises(ValueError):
             record.build_record(context(), bad_reason, standby())
 

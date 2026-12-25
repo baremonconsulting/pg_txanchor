@@ -109,12 +109,15 @@ a simple-query `BEGIN` sent after extended-protocol messages that had no Sync.
 A statement whose transaction a `COMMIT` or `ROLLBACK` ends before `BEGIN`
 does not count. Neither does an Execute of a cursor held from an earlier
 transaction, before `BEGIN` or in the armed transaction. It returns rows that
-the earlier transaction stored when it committed, without a snapshot, a
-transaction ID or WAL, so it cannot change what the armed transaction writes.
-A `FETCH` or `MOVE` statement counts like any other statement. In the armed
-transaction, an output function that is not built in, such as that of an
-extension's data type, makes the capture unsupported when the Execute sends
-its rows. The refusal covers only what the extension observes. Before `arm`,
+the earlier transaction stored when it committed and takes no transaction
+snapshot or transaction ID, so it cannot change what the armed transaction
+writes. A catalog read for its output can still write WAL, by pruning a page
+or writing a page image for hint bits, and that WAL counts like any other.
+A `FETCH` or `MOVE` statement counts like any other statement. In a
+transaction armed for application DML, an output function that is not built
+in, such as that of an extension's data type, makes the capture unsupported
+when the Execute sends its rows. The refusal covers only what the extension
+observes. Before `arm`,
 it misses C code that a superuser installed for a data type, such as the input
 or typmod function of a base type, when parse analysis runs it in the
 transaction of `arm` for a named Parse after `BEGIN`, or for a Describe that
@@ -160,11 +163,17 @@ once to insert an explicit receipt and verify its `CAPTURED` outcome.
 
 The result belongs to that request and physical backend. Consume it once, in
 the first standalone statement after COMMIT. A mismatched request discards
-it. So does any transaction that a message of the client starts before `take`,
-even an empty query or an Execute of a held cursor. Transactions that the
-server runs on its own while the session waits for the client leave it: those
-that deliver a notification to a listening session, and those that accept
-invalidation messages when the queue asks the backend to catch up. Savepoint rollback, 2PC, an ineligible receipt table and asynchronous
+it. So does any transaction that a message of the client starts and that
+ends before `take`, even an empty query or an Execute of a held cursor. A
+`BEGIN` that discards it makes `arm` in the block that it starts return
+`UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS`. Transactions that the server runs on
+its own between messages of the client leave it: those that read the
+notification queue for a listening session, while the session waits for the
+client or just before ReadyForQuery, and those that accept invalidation
+messages when the queue asks the backend to catch up. Only a clock that gives
+two messages the same microsecond could keep the result after a transaction
+of the client, and it is then still the result of the armed transaction.
+Savepoint rollback, 2PC, an ineligible receipt table and asynchronous
 commits are refused. A savepoint rollback between `BEGIN` and `arm`, including
 the one after a failed Bind, makes `arm` return
 `UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS`. Abort and durability outcomes follow

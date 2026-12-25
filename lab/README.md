@@ -736,9 +736,10 @@ the write, `COMMIT`, `take_commit_token()`, the `WAIT` and the snapshot.
 At the deadline the client asks the server to cancel the session's
 statement with `pg_cancel_backend()`. It sends the request on a separate
 short connection of the same login and checks the backend's process ID
-and start time. If the statement has not ended one second later, the
-client shuts the session's socket down and returns. The client closes a
-session whose operation outlasted the deadline. The cancel needs one more connection
+and start time. If the statement has not ended one second after the
+deadline, the client shuts the session's socket down and returns. The
+client closes a session whose operation outlasted the deadline, and a
+connection that was made only after the deadline, before using it. The cancel needs one more connection
 of the login at the deadline. Without one, or when the network holds it,
 only the socket shutdown bounds the request.
 

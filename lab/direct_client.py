@@ -124,8 +124,9 @@ class Deadline:
         self._clock = clock
         self.at = clock() + seconds
 
-    def remaining(self):
-        return max(0.0, self.at - self._clock())
+    def remaining(self, grace=0.0):
+        """The seconds left until the deadline, or until grace seconds after it."""
+        return max(0.0, self.at + grace - self._clock())
 
     def expired(self):
         return self._clock() >= self.at
@@ -180,7 +181,8 @@ class _Watchdog:
         self.fired = True
         if self._cancel is not None:
             threading.Thread(target=_quietly, args=(self._cancel,), name="txa57-cancel", daemon=True).start()
-        if self._stopped.wait(HARD_GRACE_S):
+        # HARD_GRACE_S after the deadline, also for an operation that started after it.
+        if self._stopped.wait(self._deadline.remaining(HARD_GRACE_S)):
             return
         with self._lock:
             if self._stopped.is_set() or self._socket is None:
@@ -305,6 +307,10 @@ class DirectClient:
         except psycopg2.Error as error:
             raise Refusal("TIMEOUT" if deadline is not None and deadline.expired()
                           else "AUTHORITY_UNKNOWN") from error
+        if deadline is not None and deadline.expired():
+            # The whole seconds of connect_timeout can outlast the deadline.
+            connection.close()
+            raise Refusal("TIMEOUT")
         with closing(connection):
             try:
                 with _watching(deadline, connection, None):

@@ -288,6 +288,23 @@ class WatchdogTests(unittest.TestCase):
             watchdog.stop()
         self.assertTrue(watchdog.fired and watchdog.shut)
 
+    def test_the_socket_shutdown_comes_at_the_deadline_plus_the_grace(self):
+        # A watchdog that starts after the deadline shuts the socket down at the same time as
+        # one started before it, not a whole grace after its own start.
+        connection = self.pair()
+        hung = threading.Event()
+        self.addCleanup(hung.set)
+        deadline = client.Deadline(SHORT)
+        time.sleep(3 * SHORT)
+        start = time.monotonic()
+        with mock.patch.object(client, "HARD_GRACE_S", 4 * SHORT):
+            watchdog = client._Watchdog(deadline, connection, hung.wait)
+            connection.cut()
+            elapsed = time.monotonic() - start
+            watchdog.stop()
+        self.assertTrue(watchdog.fired and watchdog.shut)
+        self.assertLess(elapsed, 3 * SHORT)
+
     def test_a_closed_connection_is_never_touched(self):
         connection = self.pair()
         connection.close()
@@ -530,6 +547,28 @@ class OpenTests(unittest.TestCase):
         direct = self.make(read_limit=1, read_queue=0)
         direct._connect = lambda *args, **kwargs: (_ for _ in ()).throw(psycopg2.OperationalError("refused"))
         self.assertEqual("AUTHORITY_UNKNOWN", self.refusal(direct, deadline=client.Deadline(5)))
+        self.assertEqual((0, 0), direct.admission.state())
+
+    def test_a_connection_made_after_the_deadline_is_closed_unused(self):
+        # libpq counts connect_timeout in whole seconds, so a connect can end after the deadline.
+        clock = Clock()
+        direct = self.make(read_limit=1)
+        connections, sessions = [], []
+
+        def connect(endpoint, declaration, **options):
+            clock.now += 1.4
+            connection = ScriptConnection({})
+            self.addCleanup(connection.dispose)
+            connections.append(connection)
+            return connection
+
+        def new_session(connection, endpoint, declaration, writer):
+            sessions.append(connection)
+            return types.SimpleNamespace(_identity=(SYSTEM, 5, connection.pid, T0, not writer))
+
+        direct._connect, direct._new_session = connect, new_session
+        self.assertEqual("TIMEOUT", self.refusal(direct, deadline=client.Deadline(1, clock=clock)))
+        self.assertEqual(([], 1), (sessions, connections[0].closed))
         self.assertEqual((0, 0), direct.admission.state())
 
     def test_validation_that_hangs_is_cut_at_the_deadline(self):

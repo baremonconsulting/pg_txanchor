@@ -6,12 +6,15 @@ flushed on the writer, flushed but not sent to the standby, sent but not yet rec
 received but not yet replayed, or already replayed when the sample was taken.  The record
 is written after the outcome is fixed and never changes it.
 
-The writer is sampled before the standby.  On one timeline each position only grows, so a
-hop that the target had passed when it was sampled stays passed.  The class names the first
-hop that the target had not passed at that hop's sample time; at the timeout, which came
-earlier, the target had not passed that hop either, and it may not have passed an earlier
-one.  The class is therefore a bound on where the target was, not proof of a cause, and the
-observations of the two nodes are not atomic.
+The writer is sampled before the standby.  On one timeline the flushed, received and
+replayed positions only grow, so a hop that the target had passed when it was sampled stays
+passed.  The sent position belongs to one walsender: a new walsender starts from the
+position the standby requests, so right after a reconnect the class can name the send hop
+for a target the standby already has.  The class names the first hop that the target had
+not passed at that hop's sample time; at the timeout, which came earlier, the target had not
+passed that hop either, and it may not have passed an earlier one.  The class is therefore a
+bound on where the target was, not proof of a cause, and the observations of the two nodes
+are not atomic.  Positions on another timeline than the target's are not compared with it.
 
 The record belongs to the laboratory trace of the protocol.  The phase vocabulary below is
 the one of the structured trace (TXA-47); this module defines the record kind
@@ -43,7 +46,6 @@ CLASSES = ("NOT_FLUSHED", "NOT_SENT", "NOT_RECEIVED", "NOT_REPLAYED", "REPLAYED"
 TARGET_KINDS = ("exact", "lsn")
 PRIVILEGES = ("monitor", "basic")
 SENDER_STATES = ("startup", "catchup", "streaming", "backup", "stopping")
-# pg_stat_wal_receiver.status, or "present"/"absent" when only the pid is visible.
 # pg_stat_wal_receiver.status in PostgreSQL 19, then the two values of a sample
 # without pg_read_all_stats, which sees only whether a receiver process exists.
 RECEIVER_STATES = ("stopped", "starting", "connecting", "streaming", "waiting", "restarting", "stopping",
@@ -62,7 +64,8 @@ MAX_OID = (1 << 32) - 1
 WRITER_FIELDS = ("endpoint", "privileges", "started_at", "ended_at", "identity", "flush_lsn", "timeline",
                  "walsender", "unavailable")
 STANDBY_FIELDS = ("endpoint", "privileges", "started_at", "ended_at", "identity", "receive_lsn",
-                  "written_lsn", "flushed_lsn", "receiver", "replay_lsn", "pause_state", "unavailable")
+                  "written_lsn", "flushed_lsn", "receiver", "replay_lsn", "timeline", "pause_state",
+                  "unavailable")
 SENDER_FIELDS = ("state", "sent_lsn", "write_lsn", "flush_lsn", "replay_lsn")
 RECORD_FIELDS = ("schema", "version", "kind", "request", "side", "phase", "outcome", "phase_result",
                  "started_at", "ended_at", "recorded_at", "node", "authority_generation", "target",
@@ -148,6 +151,10 @@ def _common(sample, fields, node):
                 identity=_identity(sample.get("identity")))
 
 
+def _timeline(value):
+    return None if value is None else _int(value, 1, MAX_OID, "timeline")
+
+
 def _writer_sample(sample):
     out = _common(sample, WRITER_FIELDS, "writer")
     sender = sample.get("walsender")
@@ -155,9 +162,8 @@ def _writer_sample(sample):
         _require(isinstance(sender, dict) and set(sender) <= set(SENDER_FIELDS), "walsender has unknown fields")
         sender = dict(state=_choice(sender.get("state"), SENDER_STATES, "walsender state"),
                       **{name: _lsn(sender.get(name), name) for name in SENDER_FIELDS[1:]})
-    timeline = sample.get("timeline")
     out.update(flush_lsn=_lsn(sample.get("flush_lsn"), "flush_lsn"),
-               timeline=None if timeline is None else _int(timeline, 1, MAX_OID, "timeline"),
+               timeline=_timeline(sample.get("timeline")),
                walsender=sender,
                unavailable=_unavailable(sample.get("unavailable", {}), WRITER_FIELDS))
     return out
@@ -170,13 +176,16 @@ def _standby_sample(sample):
                flushed_lsn=_lsn(sample.get("flushed_lsn"), "flushed_lsn"),
                receiver=_choice(sample.get("receiver"), RECEIVER_STATES, "receiver"),
                replay_lsn=_lsn(sample.get("replay_lsn"), "replay_lsn"),
+               timeline=_timeline(sample.get("timeline")),
                pause_state=_choice(sample.get("pause_state"), PAUSE_STATES, "pause state"),
                unavailable=_unavailable(sample.get("unavailable", {}), STANDBY_FIELDS))
     return out
 
 
-def classify(target, writer, standby, node):
-    """Classify one pair of samples (positions as integers) for the target LSN."""
+def classify(target, writer, standby, node, timeline=None):
+    """Classify one pair of samples (positions as integers) for the target LSN.
+
+    The timeline is the target's, when it is known."""
     def result(name, basis, sample):
         return {"class": name, "basis": basis, "at": sample.get("ended_at") if sample else None}
 
@@ -188,6 +197,8 @@ def classify(target, writer, standby, node):
         return result("INCONSISTENT", ["writer-role"], writer)
     if (identity["system"], identity["database"]) != expected:
         return result("INCONSISTENT", ["writer-system"], writer)
+    if timeline is not None and writer.get("timeline") not in (None, timeline):
+        return result("INCONSISTENT", ["timeline"], writer)
     flush = writer.get("flush_lsn")
     if flush is None:
         return result("INCOMPLETE", ["writer-unknown"], writer)
@@ -208,6 +219,8 @@ def classify(target, writer, standby, node):
         return result("INCONSISTENT", ["standby-system"], standby)
     if standby.get("endpoint") != node["endpoint"]:
         return result("INCONSISTENT", ["standby-endpoint"], standby)
+    if timeline is not None and standby.get("timeline") not in (None, timeline):
+        return result("INCONSISTENT", ["timeline"], standby)
     notes = ["replay-paused"] if standby.get("pause_state") in ("paused", "pause requested") else []
     # Replay first: WAL restored from an archive is replayed without being streamed.
     replay = standby.get("replay_lsn")
@@ -222,7 +235,7 @@ def classify(target, writer, standby, node):
     if sender_reason == "absent":
         return result("NOT_SENT", ["no-walsender", *notes], writer)
     if standby.get("receiver") == "absent":
-        return result("NOT_SENT", ["no-receiver", *notes], standby)
+        return result("NOT_RECEIVED", ["no-receiver", *notes], standby)
     if received is None:
         return result("INCOMPLETE", ["received-unknown", *notes], standby)
     if sent is not None:
@@ -288,7 +301,7 @@ def build_record(context, writer, standby, *, recorded_at=None):
         samples.append(_writer_sample(writer))
     if standby is not None:
         samples.append(_standby_sample(standby))
-    found = classify(target["lsn"], writer, standby, node)
+    found = classify(target["lsn"], writer, standby, node, target["timeline"])
     return dict(schema=SCHEMA, version=VERSION, kind=KIND, request=request, side="read",
                 phase=context["phase"], outcome=context["outcome"], phase_result=context["phase_result"],
                 started_at=_stamp(context.get("started_at")), ended_at=_stamp(context.get("ended_at")),
@@ -316,7 +329,8 @@ def reclassify(rec):
     """Classify a serialised record again from its own samples."""
     samples = {sample["node"]: _internal_sample(sample) for sample in rec["samples"]}
     node = dict(rec["node"], system=int(rec["node"]["system"]))
-    found = classify(parse_lsn(rec["target"]["lsn"]), samples.get("writer"), samples.get("standby"), node)
+    found = classify(parse_lsn(rec["target"]["lsn"]), samples.get("writer"), samples.get("standby"), node,
+                     rec["target"]["timeline"])
     return _serial_classification(found)
 
 

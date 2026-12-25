@@ -32,10 +32,10 @@ def at(ms):
 
 
 def writer(flush=TARGET + 0x100, *, walsender=None, unavailable=None, identity=True, ms=10,
-           privileges="monitor"):
+           privileges="monitor", timeline=1):
     sample = dict(endpoint="writer", privileges=privileges, started_at=at(ms), ended_at=at(ms + 2),
                   identity=dict(system=SYSTEM, database=5, in_recovery=False) if identity else None,
-                  flush_lsn=flush, timeline=1, walsender=walsender, unavailable=dict(unavailable or {}))
+                  flush_lsn=flush, timeline=timeline, walsender=walsender, unavailable=dict(unavailable or {}))
     if identity is not True and identity:
         sample["identity"] = identity
     return sample
@@ -46,11 +46,14 @@ def sender(sent=TARGET + 0x100, state="streaming"):
 
 
 def standby(received=TARGET + 0x100, replay=TARGET + 0x100, *, receiver="streaming", pause="not paused",
-            unavailable=None, identity=True, ms=20, privileges="monitor", written=None, flushed=None):
+            unavailable=None, identity=True, ms=20, privileges="monitor", written=None, flushed=None,
+            timeline=None):
     sample = dict(endpoint="reader", privileges=privileges, started_at=at(ms), ended_at=at(ms + 2),
                   identity=dict(system=SYSTEM, database=5, in_recovery=True) if identity else None,
                   receive_lsn=received, written_lsn=written, flushed_lsn=flushed, receiver=receiver,
                   replay_lsn=replay, pause_state=pause, unavailable=dict(unavailable or {}))
+    if timeline is not None:
+        sample["timeline"] = timeline
     if identity is not True and identity:
         sample["identity"] = identity
     return sample
@@ -123,7 +126,14 @@ class ClassificationTests(unittest.TestCase):
         result = self.classify(writer(unavailable=dict(walsender="privilege"), privileges="basic"),
                                standby(received=TARGET - 8, replay=TARGET - 8, receiver="absent",
                                        privileges="basic"))
-        self.assertClass("NOT_SENT", "no-receiver", result)
+        self.assertClass("NOT_RECEIVED", "no-receiver", result)
+
+    def test_no_wal_receiver_after_the_walsender_sent_the_target(self):
+        # A walsender on a half-open connection can have sent the target while the standby
+        # restarts its WAL receiver: the target was sent but not received.
+        result = self.classify(writer(walsender=sender()),
+                               standby(received=TARGET - 8, replay=TARGET - 8, receiver="absent"))
+        self.assertClass("NOT_RECEIVED", "no-receiver", result)
 
     def test_sent_but_not_received(self):
         result = self.classify(writer(walsender=sender()), standby(received=TARGET - 8, replay=TARGET - 8))
@@ -159,7 +169,7 @@ class ClassificationTests(unittest.TestCase):
         hidden = dict(state=None, sent_lsn=None, write_lsn=None, flush_lsn=None, replay_lsn=None)
         result = self.classify(writer(walsender=hidden, unavailable=dict(walsender="privilege"), privileges="basic"),
                                standby(received=None, replay=TARGET - 8, receiver="absent", privileges="basic"))
-        self.assertClass("NOT_SENT", "no-receiver", result)
+        self.assertClass("NOT_RECEIVED", "no-receiver", result)
 
     def test_failed_writer_connection(self):
         failed = writer(flush=None, identity=False, unavailable=dict(identity="connect-failed"))
@@ -199,6 +209,29 @@ class ClassificationTests(unittest.TestCase):
         other = standby()
         other["endpoint"] = "reader-2"
         self.assertClass("INCONSISTENT", "standby-endpoint", self.classify(writer(), other))
+
+    def test_a_writer_on_another_timeline_cannot_be_compared(self):
+        node = context()["node"]
+        result = record.classify(TARGET, writer(flush=TARGET - 8, timeline=2), standby(), node, timeline=1)
+        self.assertClass("INCONSISTENT", "timeline", result)
+        self.assertEqual(at(12), result["at"])
+
+    def test_a_standby_on_another_timeline_cannot_be_compared(self):
+        node = context()["node"]
+        result = record.classify(TARGET, writer(walsender=sender()), standby(timeline=2), node, timeline=1)
+        self.assertClass("INCONSISTENT", "timeline", result)
+        self.assertEqual(at(22), result["at"])
+
+    def test_timelines_are_compared_only_when_known(self):
+        node = context()["node"]
+        same = record.classify(TARGET, writer(walsender=sender()), standby(replay=TARGET - 8, timeline=1), node,
+                               timeline=1)
+        self.assertClass("NOT_REPLAYED", "replay-behind", same)
+        numeric = record.classify(TARGET, writer(flush=TARGET - 8, timeline=2), standby(timeline=2), node,
+                                  timeline=None)
+        self.assertClass("NOT_FLUSHED", "writer-not-flushed", numeric)
+        unknown = record.classify(TARGET, writer(walsender=sender(), timeline=None), standby(), node, timeline=1)
+        self.assertClass("REPLAYED", "replay-covers", unknown)
 
     def test_ambiguous_walsender_is_not_used(self):
         result = self.classify(writer(unavailable=dict(walsender="ambiguous")),
@@ -295,6 +328,15 @@ class RecordTests(unittest.TestCase):
         rec = record.build_record(context(), writer(), standby())
         rec["version"] = 2
         self.assertIn("unknown schema or version", record.validate_record(rec))
+
+    def test_the_record_compares_the_standby_timeline_with_the_target(self):
+        rec = record.build_record(context(), writer(walsender=sender()), standby(timeline=2))
+        self.assertEqual(2, rec["samples"][1]["timeline"])
+        self.assertEqual(dict(cls="INCONSISTENT", basis=["timeline"]),
+                         dict(cls=rec["classification"]["class"], basis=rec["classification"]["basis"]))
+        self.assertEqual([], record.validate_record(rec))
+        rec = record.build_record(context(), writer(walsender=sender()), standby(timeline=1))
+        self.assertEqual("REPLAYED", rec["classification"]["class"])
 
     def test_classification_from_a_serialised_record(self):
         rec = record.build_record(context(), writer(walsender=sender(sent=TARGET - 8)), standby())

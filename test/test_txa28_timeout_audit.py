@@ -309,7 +309,7 @@ class AuditTests(unittest.TestCase):
         evidence = Evidence()
         run = evidence.run("o3-c2b-sender-blocked-basic-1")
         rec = evidence.rec(run["request"])
-        rec["samples"][1]["receiver"] = "absent"  # recorded as not sent, but basic diagnostics cannot know
+        rec["samples"][0]["unavailable"]["walsender"] = "absent"  # basic diagnostics saw a walsender
         rec["classification"] = record.reclassify(rec)
         self.assertEqual("NOT_SENT", rec["classification"]["class"])
         self.assertCheck(self.audit(evidence), "record_class")

@@ -16,7 +16,7 @@ checked against PLAN, which the driver imports from here:
   TIMEOUT only when COMMIT was never sent and nothing committed, COMMIT_UNKNOWN when
   the connection was lost or held, while the writer committed;
 - the condition of each case held: the wait the server showed before the deadline, the
-  relay's mode changes, the paused replay;
+  relay's mode changes, the paused replay, the replayed lock;
 - a WAIT that the server ended with its own timeout left exactly one TXA-28 record, and
   a read that the deadline ended left none; a read statement that waits past the
   deadline is cancelled by the client and is TIMEOUT.

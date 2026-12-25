@@ -12,7 +12,8 @@ a TCP user timeout so that a lost peer ends a sample.  A timeout that finds the 
 is counted as skipped and gets no record.  A timeout of another authority generation than
 the declared one is not sampled: the declared nodes need not be those the read used.
 
-The diagnostic login is configured separately from the client login.  With the
+The diagnostic login is configured separately from the client login and needs
+EXECUTE on txanchor.validate(text), which reads the node identity.  With the
 privileges of pg_read_all_stats (for example through pg_monitor) a sample has the
 walsender positions and the standby's written and flushed positions.  Without them it
 has the writer's flushed position, the standby's received and replayed positions, the

@@ -617,7 +617,8 @@ The sampler is off unless the client is given one. It starts after the
 outcome is decided and uses its own connections and login, so it cannot
 change the outcome and never runs between `COMMIT` and the first
 `take_commit_token()`. One worker with a bounded queue keeps it off the read
-path; a full queue skips the record and counts it.
+path; a full queue skips the record and counts it. Connect, statement and TCP
+user timeouts and keepalives bound each sample, also on a lost peer.
 
 The sampler reads the writer first, then the standby: the writer's flush
 position and the walsender of the standby, then the standby's received and
@@ -630,13 +631,18 @@ generation; the token appears only as a short SHA-256 fingerprint. The
 record names the first hop that the target had not passed when that hop was
 sampled: `NOT_FLUSHED`, `NOT_SENT`, `NOT_RECEIVED` or `NOT_REPLAYED`, or
 `REPLAYED` when replay already covers the target and other checks decided
-the result. A missing sample gives `INCOMPLETE`; a sample from another
-system, role or endpoint gives `INCONSISTENT`.
+the result. A missing WAL receiver means that the standby has not received
+the target. A missing sample gives `INCOMPLETE`; a sample from another
+system, role, endpoint or timeline than the target's gives `INCONSISTENT`. A
+timeout of another authority generation than the declared one is not
+sampled: its record is `INCOMPLETE` with the basis `authority-changed`.
 
 The two servers are not sampled at the same instant, and one sample does not
 prove the cause. A record never changes the verdict: `INCOMPLETE` is not
 evidence of `DIVERGED` and no reason to repeat a write. The sampler's login
-needs `EXECUTE` on `txanchor.validate(text)` for the node identity. Without
+needs `EXECUTE` on `txanchor.validate(text)` for the node identity. Grant it
+to that login: the `txanchor_diagnostics` role keeps the grants of the
+[direct read candidate](#direct-read-candidate). Without
 `pg_read_all_stats`, which `pg_monitor` includes, PostgreSQL 19.0 hides the
 walsender positions and the standby's written and flushed positions. The
 record then gives them as null with the reason `privilege`, and a target
@@ -660,17 +666,23 @@ that streams through a relay, with a 1-second wait and three repetitions:
 
 Capture issues an exact token only after its commit is flushed on the
 writer, so `c1-not-flushed` waits for a numeric LSN instead of a token. The
-other stall cases run with diagnostics through a `pg_monitor` login, through
-the client's own login, and off; the outcome must be the same in each.
+other stall cases run with diagnostics through a login with `pg_monitor`,
+through a login without statistics privileges, and off; the outcome must be
+the same in each. Both diagnostic logins are members of
+`txanchor_diagnostics` with `EXECUTE` on `txanchor.validate(text)`, and
+neither is the client's login.
 
-An independent observer samples both servers at the timeout and after the
-sampler. The audit reads only the evidence directory. It classifies each
+An independent observer samples both servers before each read, at the
+timeout and after the sampler. The audit reads only the evidence directory. It classifies each
 case from the observer's positions and checks the record's class, its
 positions against the observer's samples, its fields and content, and the
 equal outcomes with diagnostics on and off. From the server logs it checks
 that the sampler ran only its own read-only statements on its own backends,
 and never between a capture's `COMMIT` and its take. A case whose condition
-the observer did not see is `BLOCKED`, not a client failure.
+the observer did not see is `BLOCKED`, not a client failure. A read that
+returns without finishing its wait is judged by the samples before and after
+it, and a `SATISFIED` read of a target that the standby had not replayed
+after the read fails.
 
 ```bash
 run=$(mktemp -d)

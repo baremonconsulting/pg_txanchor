@@ -3,8 +3,11 @@ flushed, and when it observes a read.  Stand-in connections and sessions; no ser
 needed."""
 
 import contextlib
+import pathlib
+import tempfile
 import types
 import unittest
+from unittest import mock
 
 from test_txa28_timeout_diagnostics import load
 
@@ -105,6 +108,61 @@ class ReadTests(unittest.TestCase):
         entry = lab.read("r1", "token", "off")
         self.assertEqual(["before_read", "at_timeout", "post_sample"], labels)
         self.assertEqual("timeout", entry["wait_status"])
+
+
+class LoginTests(unittest.TestCase):
+    """The diagnostics run on logins of their own; the documented roles keep their grants."""
+
+    def statements(self):
+        log = []
+        node = types.SimpleNamespace(connection=lambda: contextlib.nullcontext(Connection("writer", log, [])))
+        fixture = cases.TimeoutFixture.__new__(cases.TimeoutFixture)
+        fixture.diag_password = fixture.basic_password = "x"
+        with mock.patch.object(cases.ProtocolFixture, "init_writer", lambda self, name: node):
+            cases.TimeoutFixture.init_writer(fixture, "writer")
+        return [" ".join(sql.split()) for _, sql in log]
+
+    def test_the_diagnostics_role_keeps_its_documented_grants(self):
+        # The sampler reads node identity with txanchor.validate(NULL); the documented
+        # txanchor_diagnostics role grants only the history.
+        statements = self.statements()
+        self.assertFalse([sql for sql in statements if "TO txanchor_diagnostics" in sql], statements)
+        self.assertIn("GRANT EXECUTE ON FUNCTION txanchor.validate(text) TO txa28_diag, txa28_basic", statements)
+
+    def test_the_basic_login_has_no_statistics_and_no_client_rights(self):
+        grants = [sql for sql in self.statements() if sql.startswith("GRANT") and "txa28_basic" in sql]
+        self.assertEqual(["GRANT txanchor_diagnostics TO txa28_diag, txa28_basic",
+                          "GRANT EXECUTE ON FUNCTION txanchor.validate(text) TO txa28_diag, txa28_basic"], grants)
+
+    def test_both_logins_must_use_tls(self):
+        with tempfile.TemporaryDirectory() as root:
+            data = pathlib.Path(root)
+            (data / "pg_hba.conf").write_text("host all all 127.0.0.1/32 reject\n")
+            fixture = cases.TimeoutFixture.__new__(cases.TimeoutFixture)
+            with mock.patch.object(cases.ProtocolFixture, "start", lambda self, node: None):
+                cases.TimeoutFixture.start(fixture, types.SimpleNamespace(data=data))
+            rules = (data / "pg_hba.conf").read_text().splitlines()
+        for user in ("txa28_diag", "txa28_basic"):
+            self.assertIn(f"hostssl all {user} 127.0.0.1/32 scram-sha-256", rules)
+            self.assertIn(f"hostnossl all {user} 127.0.0.1/32 reject", rules)
+
+    def test_each_arm_uses_its_own_login(self):
+        with tempfile.TemporaryDirectory() as root:
+            fixture = types.SimpleNamespace(
+                evidence=types.SimpleNamespace(path=pathlib.Path(root)),
+                client=types.SimpleNamespace(authority_file=None), passfile=pathlib.Path("/run/client.pass"),
+                diag_passfile=pathlib.Path("/run/diag.pass"), basic_passfile=pathlib.Path("/run/basic.pass"),
+                broken_passfile=pathlib.Path("/run/broken.pass"))
+            lab = cases.O3(fixture, None, types.SimpleNamespace(name="reader"), None)
+            try:
+                logins = {arm: (diag._user, diag._passfile) for arm, diag in lab.arms.items() if diag}
+            finally:
+                for diag in lab.arms.values():
+                    if diag:
+                        diag.close()
+                lab.records.close()
+        self.assertEqual(dict(monitor=("txa28_diag", "/run/diag.pass"), basic=("txa28_basic", "/run/basic.pass"),
+                              broken=("txa28_diag", "/run/broken.pass")), logins)
 
 
 if __name__ == "__main__":

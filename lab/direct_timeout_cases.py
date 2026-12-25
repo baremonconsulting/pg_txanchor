@@ -5,12 +5,14 @@ passes through a relay (replication_relay.py).  Each case induces one condition,
 an exact token through the reference client (or, for the not-flushed case, a numeric
 target), lets a protected read with a short wait time out and keeps the record that the
 diagnostics wrote.  Every case runs with diagnostics that have the privileges of
-pg_read_all_stats ("monitor"), with diagnostics on the client's own login ("basic") and
-without diagnostics ("off").
+pg_read_all_stats ("monitor"), with diagnostics without them ("basic") and without
+diagnostics ("off").  Both diagnostic arms use logins of their own, members of
+txanchor_diagnostics with EXECUTE on txanchor.validate(text), which reads the node
+identity; the documented grants of txanchor_diagnostics stay as they are.
 
-An observer on superuser connections samples the writer and the standby at the timeout
-and after the record; audit_timeout_record.py classifies the cases from those samples
-alone.  Both nodes log every statement so that the audit can check which sessions ran
+An observer on superuser connections samples the writer and the standby before each
+read, at the timeout and after the record; audit_timeout_record.py classifies the cases
+from those samples alone.  Both nodes log every statement so that the audit can check which sessions ran
 what.
 
 The not-flushed case cannot occur with an exact token: the capture returns a token only
@@ -37,6 +39,7 @@ import timeout_diagnostics
 import timeout_record
 
 DIAG_USER = "txa28_diag"
+BASIC_USER = "txa28_basic"
 STREAM = "txa3-stream"
 WAIT_MS = 1000
 APPLY_DELAY_MS = 5000
@@ -84,20 +87,23 @@ def _secret_file(path, line):
 
 
 class TimeoutFixture(ProtocolFixture):
-    """The protocol fixture with a separate diagnostic login."""
+    """The protocol fixture with diagnostic logins of their own."""
 
     def __init__(self, path, evidence, port):
         super().__init__(path, evidence, port)
         self.diag_password = secrets.token_hex(24)
         self.diag_passfile = self.path / "diag.passfile"
         _secret_file(self.diag_passfile, f"*:*:*:{DIAG_USER}:{self.diag_password}\n")
+        self.basic_password = secrets.token_hex(24)
+        self.basic_passfile = self.path / "basic.passfile"
+        _secret_file(self.basic_passfile, f"*:*:*:{BASIC_USER}:{self.basic_password}\n")
         self.broken_passfile = self.path / "broken.passfile"
         _secret_file(self.broken_passfile, f"*:*:*:{DIAG_USER}:{secrets.token_hex(24)}\n")
 
     def start(self, node):
         auth = node.data / "pg_hba.conf"
-        rules = (f"hostssl all {DIAG_USER} 127.0.0.1/32 scram-sha-256\n"
-                 f"hostnossl all {DIAG_USER} 127.0.0.1/32 reject\n")
+        rules = "".join(f"hostssl all {user} 127.0.0.1/32 scram-sha-256\n"
+                        f"hostnossl all {user} 127.0.0.1/32 reject\n" for user in (DIAG_USER, BASIC_USER))
         if rules not in auth.read_text():
             auth.write_text(rules + auth.read_text())
         super().start(node)
@@ -106,8 +112,12 @@ class TimeoutFixture(ProtocolFixture):
         node = super().init_writer(name)
         with node.connection() as conn:
             query(conn, f"CREATE ROLE {DIAG_USER} LOGIN PASSWORD %s", self.diag_password)
-            query(conn, f"GRANT pg_monitor, txanchor_diagnostics TO {DIAG_USER}")
-            query(conn, "GRANT EXECUTE ON FUNCTION txanchor.validate(text) TO txanchor_diagnostics")
+            query(conn, f"CREATE ROLE {BASIC_USER} LOGIN PASSWORD %s", self.basic_password)
+            query(conn, f"GRANT txanchor_diagnostics TO {DIAG_USER}, {BASIC_USER}")
+            # The node identity comes from txanchor.validate(NULL), which the documented
+            # txanchor_diagnostics role does not grant: grant it to the logins alone.
+            query(conn, f"GRANT EXECUTE ON FUNCTION txanchor.validate(text) TO {DIAG_USER}, {BASIC_USER}")
+            query(conn, f"GRANT pg_monitor TO {DIAG_USER}")
             query(conn, "CREATE TABLE public.txa28_fill (payload text)")
         return node
 
@@ -146,7 +156,7 @@ class O3:
                                                           sink=sink, walsender_names=names)
 
         self.arms = dict(monitor=diagnostics(DIAG_USER, fixture.diag_passfile),
-                         basic=diagnostics(PROBE_USER, fixture.passfile),
+                         basic=diagnostics(BASIC_USER, fixture.basic_passfile),
                          broken=diagnostics(DIAG_USER, fixture.broken_passfile), off=None)
 
     def __enter__(self):
@@ -235,7 +245,7 @@ class O3:
         target = self.flush_lsn()
         self.await_state(lambda: self.reader_lsn("pg_last_wal_replay_lsn") >= target, "the writer's flushed WAL")
         for conn in (self.watch, self.control):
-            self.await_state(lambda: value(conn, CLIENT_BACKENDS_SQL, [PROBE_USER, DIAG_USER]) == 0,
+            self.await_state(lambda: value(conn, CLIENT_BACKENDS_SQL, [PROBE_USER, DIAG_USER, BASIC_USER]) == 0,
                              "no client or diagnostic sessions")
 
     # The conditions.
@@ -356,7 +366,8 @@ class O3:
 
     def forbidden(self):
         declaration = self.declaration_file.load()
-        values = [str(self.fixture.path), str(self.fixture.passfile), str(self.fixture.diag_passfile)]
+        values = [str(self.fixture.path), str(self.fixture.passfile), str(self.fixture.diag_passfile),
+                  str(self.fixture.basic_passfile)]
         for endpoint in declaration.endpoints.values():
             values += [endpoint.host, endpoint.address, str(endpoint.ca)]
         return sorted(set(values))

@@ -106,17 +106,18 @@ def provide(fixture, provider, first, second):
     that when a writer is first designated.  The two other operators are those that
     the rule excludes.  One repeats the incarnation of the first writer.  The other
     computes it from the system identifier, the timeline and the fork point, which
-    the two writers share.
+    the two writers share.  They are read from the second writer: the first one may
+    have been stopped, and the two histories were required to be equal.
     """
-    authority = fixture.authority(first, [])
+    if provider not in ("repeated", "derived"):
+        return
+    authority = fixture.authority(second, [])
     timeline = authority.history.tli
     if provider == "repeated":
         shared = fixture.incarnations.setdefault((first.name, timeline), secrets.token_hex(16))
-    elif provider == "derived":
+    else:
         shared = derived_incarnation(authority.system, timeline, authority.history.forks[-1][1])
         fixture.incarnations[first.name, timeline] = shared
-    else:
-        return
     fixture.incarnations[second.name, timeline] = shared
 
 

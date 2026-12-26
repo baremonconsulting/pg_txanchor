@@ -669,9 +669,17 @@ class ProviderTests(unittest.TestCase):
     """How the operator of a group gives two writers with one history their incarnations."""
 
     def setUp(self):
-        self.fixture = SimpleNamespace(incarnations={}, authority=lambda writer, readers: SimpleNamespace(
-            system=7, history=SimpleNamespace(tli=2, forks=((1, 0x2000000), (1, END)))))
+        self.asked = []
+        self.fixture = SimpleNamespace(incarnations={}, authority=lambda writer, readers: (
+            self.asked.append(writer.name),
+            SimpleNamespace(system=7, history=SimpleNamespace(tli=2, forks=((1, 0x2000000), (1, END)))))[1])
         self.first, self.second = Node("designated"), Node("other-branch")
+
+    def test_the_shared_identity_is_read_from_the_second_writer(self):
+        # After a restore the first writer is stopped; the two histories were required to be equal.
+        for provider in ("repeated", "derived"):
+            cases.provide(self.fixture, provider, self.first, self.second)
+        self.assertEqual(self.asked, ["other-branch"] * 2)
 
     def test_an_operator_who_keeps_the_rule_leaves_each_branch_to_receive_its_own(self):
         for provider in (None, "generated"):

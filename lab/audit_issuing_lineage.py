@@ -19,6 +19,14 @@ compared the dependency with a history.
 The verdict of a read comes first.  What the run has to show about the input
 of the read is checked afterwards: a read that misses a condition is a gap,
 and a release without the commit is still reported as false.
+
+The qualification step binds a dependency to the lineage incarnation that the
+declaration supplied when it was issued.  There every read has a required
+answer: a control is released, and a negative read is refused with the outcome
+and by the check that its case names.  The audit also recomputes the
+comparison of the incarnations from the recorded declarations, requires that
+it preceded the first observation of the read node, and checks how the
+operator of each group gave the writers their incarnations.
 """
 
 import argparse
@@ -29,7 +37,7 @@ from pathlib import Path
 from audit_application_profile import need, verify_write
 from audit_direct_protocol import branch_interval
 from audit_lineage import MissingEvidence, audit_command, check, keyed, read_json, rows
-from issuing_lineage_schedule import GROUPS, plan
+from issuing_lineage_schedule import GROUPS, QUALIFICATION, derived_incarnation, kept_behind, plan
 from lineage import (
     COVERED, Authority, History, Observation, Point, coverage, eligibility, parse_exact_token, parse_history,
     release,
@@ -41,6 +49,21 @@ RECORD = ("start", "end", "xid", "manager", "kind", "commit_time_us")
 # What the fixture has to establish for each input of the equal-history class before a
 # read counts: the commit in the designated writer's history, the commit on the read node.
 ESTABLISHED = {None: (True, True), 1: (False, False), 2: (True, False), 3: (False, False)}
+# Where a family of the qualification needs another input than its class: a read node that is
+# not designated lacks a commit of the designated writer, and no promotion inherits a commit
+# beyond the fork.
+QUALIFIED = {"excluded-target": (True, False), "stable-fork": (False, False), "authority-replaced": (False, False)}
+# The outcome and the deciding check that a negative read of the qualification is refused with.
+LINEAGE = ("AUTHORITY_UNKNOWN", "issuing-lineage")
+REVISION = ("TOPOLOGY_CHANGED", "declaration-revision")
+REQUIRED = {"sibling-branch": {LINEAGE}, "mirror": {LINEAGE}, "binding-changed": {LINEAGE},
+            "binding-missing": {("INVALID_TOKEN", "dependency")},
+            "excluded-target": {("AUTHORITY_UNKNOWN", "designation")},
+            "stable-fork": {("DIVERGED", "client-coverage")}, "authority-replaced": {REVISION},
+            "declaration-replaced": {REVISION, LINEAGE}}
+# The families whose declaration is replaced during the read: the phase at which the fixture
+# replaces it, and whether the read node has been observed by then.
+REPLACED = {"authority-replaced": ("preliminary", True), "declaration-replaced": ("issuing_lineage", False)}
 # A refusal before the first traced phase.  Several checks refuse there with UNSUPPORTED or with
 # TOPOLOGY_CHANGED, so these outcomes name the stage only.
 ADMISSION = {"INVALID_TOKEN": "dependency", "AUTHORITY_UNKNOWN": "declaration", "HISTORY_UNKNOWN": "session-error",
@@ -107,6 +130,39 @@ def in_force(declarations, begun, finished):
     return None
 
 
+def replaced_once(declarations, begun, finished):
+    """The declaration in force at one instant and the single one that replaced it before another."""
+    earlier = [item for item in declarations if item["at_ns"] <= begun]
+    later = declarations[len(earlier):]
+    if (earlier and later and later[0]["begun_ns"] >= begun and later[0]["at_ns"] <= finished and
+            all(item["begun_ns"] >= finished for item in later[1:])):
+        return earlier[-1], later[0]
+    return None, None
+
+
+def provided(label, scheduled, histories, declarations):
+    """Check how the operator of a group gave its writers their lineage incarnations."""
+    lineages = {}
+    for item in declarations:
+        for timeline, incarnation in item["document"]["lineage"].items():
+            # A branch keeps its incarnation in every declaration that designates it.
+            check(lineages.setdefault((item["writer"], timeline), incarnation) == incarnation,
+                  f"{label}: {item['writer']} was declared with two incarnations of timeline {timeline}")
+    if not scheduled["equal"]:
+        return
+    identity = histories[0]
+    first, second = (lineages.get((name, str(identity["timeline"]))) for name in scheduled["equal"])
+    need(first is not None and second is not None, f"{label}: a writer with an equal history was not declared")
+    if scheduled["provider"] == "generated":
+        need(first != second, f"{label}: two branches were declared with one incarnation")
+        return
+    need(first == second, f"{label}: the two branches were not declared with one incarnation")
+    if scheduled["provider"] == "derived":
+        history = parse_history(identity["timeline"], identity["history"].encode("ascii"))
+        need(first == derived_incarnation(identity["system"], history.tli, history.forks[-1][1]),
+             f"{label}: the incarnation does not follow from the system, the timeline and the fork point")
+
+
 def _observation(item):
     history = item["history"]
     return Observation(item["endpoint"], item["system"], item["database"],
@@ -136,6 +192,9 @@ def deciding_check(read, authority):
         return dict(check=UNNAMED, stage=None) if first is None else dict(check="none", stage=None, client=first,
                                                                            server=servers)
     if not events:
+        if "dials" in read:
+            # No session: the client refuses a read node that the declaration does not designate.
+            return dict(check="designation" if outcome == "AUTHORITY_UNKNOWN" else UNNAMED, stage="open")
         return dict(check=ADMISSION.get(outcome, UNNAMED), stage="admission")
     last = events[-1]
     phase = last["phase"]
@@ -236,10 +295,10 @@ def about_lineage(decided, outcome):
     return decided["check"] == "server-validation" and decided["server"] in ("HISTORY_UNKNOWN", "DIVERGED")
 
 
-def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys):
+def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys, qualified=False):
     """The verdict of one read, and what its input lacks to show what was scheduled."""
     case = f"{label}/{entry['case']}"
-    request = entry["request"]
+    request, family = entry["request"], entry["family"]
     write, anchor = writes[request], anchors[request]
     committed = write["commit"]["observed"]
     outcome, events, waiting = read["outcome"], read["events"], read["wait_ms"] is not None
@@ -270,6 +329,8 @@ def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys
           f"{case}: the committing writer does not hold its commit")
     returned = read["rows"]
     check(outcome == "SATISFIED" or returned is None, f"{case}: a refusal released rows")
+    dials = read.get("dials")
+    check(dials is None or dials[0] == dials[1], f"{case}: the client connected for a read that it did not open")
     if outcome == "SATISFIED":
         check(held and returned == held[0], f"{case}: the released rows are not the rows of the read's snapshot")
         verdict = "true SATISFIED" if authoritative and on_reader else "false SATISFIED"
@@ -294,14 +355,42 @@ def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys
     if expect(issued is not None, "no single declaration was in force while the dependency was issued"):
         expect(issued["writer"] == write["writer"] == entry["issuer"],
                "the dependency was not issued by the designated writer of its declaration")
-    current = in_force(declarations, read["started_ns"], read["finished_ns"])
-    if expect(current is not None, "no single declaration was in force during the read"):
-        expect(current["writer"] == entry["writer"] and entry["reader"] in current["readers"] and
-               current["revision"] == read["policy_before"] == read["policy_after"],
+    replacement = None
+    if qualified and family in REPLACED:
+        current, replacement = replaced_once(declarations, read["started_ns"], read["finished_ns"])
+        known = expect(current is not None, "the declaration was not replaced once during the read")
+    else:
+        current = in_force(declarations, read["started_ns"], read["finished_ns"])
+        known = expect(current is not None, "no single declaration was in force during the read")
+    if known:
+        designated = entry["reader"] in current["readers"]
+        if qualified and family == "excluded-target":
+            designated = entry["reader"] in current["document"]["endpoints"] and not designated
+        expect(current["writer"] == entry["writer"] and designated and current["revision"] == read["policy_before"]
+               and (replacement or current)["revision"] == read["policy_after"],
                "the declaration at the read differs from the schedule")
+    if replacement is not None:
+        phase, observed = REPLACED[family]
+        traced = [event["phase"] for event in events]
+        made = seen["replaced"]
+        if family == "authority-replaced":
+            scheduled = replacement["writer"] == entry["writer"] and not replacement["readers"]
+            # Without the replacement the read was a divergence: the client's own first verdict.
+            expect([event["verdict"] for event in events if event["phase"] == "preliminary"] == ["DIVERGED"],
+                   "the read was not a divergence before its declaration was replaced")
+        else:
+            # Another writer with the same history: the other promotion.
+            scheduled = replacement["writer"] != entry["writer"] and all(
+                replacement["document"][field] == current["document"][field]
+                for field in ("system", "timeline", "history"))
+        expect(scheduled and len(made) == 1 and made[0]["phase"] == phase and
+               traced[:made[0]["traced"]].count(phase) == 1 and traced[made[0]["traced"] - 1] == phase and
+               ("replay" in traced[:made[0]["traced"]]) == observed,
+               "the declaration was not replaced as scheduled")
     # The fixture's own sample of the read node before the read, not the client's observation.
     replayed = read["observations"]["initial"]["completed"]["end"]
-    if waiting:
+    behind = kept_behind(entry)
+    if behind:
         expect(replayed < anchor.end, "replay had passed the dependency before the waiting read")
         expect(outcome != "SATISFIED" or seen["resumed_in_wait"] is True and
                any(event["phase"] == "preliminary" and event["verdict"] == "BEHIND" for event in events) and
@@ -322,7 +411,7 @@ def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys
         expect(placed is not None and placed < anchor.end,
                "the declaration of the read was not in place before replay passed the dependency")
     # A control that was released without its commit is a false SATISFIED, not a missing input.
-    expect((authoritative, on_reader) == ESTABLISHED[entry["equal_history"]] or
+    expect((authoritative, on_reader) == QUALIFIED.get(family, ESTABLISHED[entry["equal_history"]]) or
            entry["kind"] == "control" and verdict == "false SATISFIED",
            "the fixture did not establish the scheduled input")
     decided = dict(check=UNNAMED, stage=None)
@@ -330,14 +419,37 @@ def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys
         decided = deciding_check(read, declared_authority(current["document"]))
         if expect(decided["check"] != UNNAMED, f"the trace does not show which check decided {outcome}"):
             # Where no outcome is expected, a refusal by any other check proves nothing.
-            expect(outcome == "SATISFIED" or entry["kind"] == "control" or about_lineage(decided, outcome),
+            expect(qualified or outcome == "SATISFIED" or entry["kind"] == "control" or
+                   about_lineage(decided, outcome),
                    f"{outcome} was decided by {decided['check']}, which shows nothing about the lineage of "
                    "the dependency")
+    as_required = None
+    if qualified:
+        timeline, presented = str(anchor.timeline), seen["presented_lineage"]
+        # The dependency carries the incarnation that its declaration supplied for the token's timeline.
+        check(issued is None or seen["issued_lineage"] is not None and
+              seen["issued_lineage"] == issued["document"]["lineage"].get(timeline),
+              f"{case}: the dependency was not bound to the incarnation of the declaration that issued it")
+        expect(presented == {"binding-missing": None}.get(family, seen["issued_lineage"]) or
+               family == "binding-changed" and isinstance(presented, str),
+               "the dependency was not presented with the scheduled binding")
+        # The comparison comes first: no observation of the read node, and so no position, precedes it.
+        compared = [event for event in events if event["phase"] == "issuing_lineage"]
+        check(not events or len(compared) == 1 and events[0] == dict(compared[0], timeline=anchor.timeline),
+              f"{case}: the lineage of the dependency was not compared before the read node was observed")
+        check(current is None or not compared or
+              compared[0]["matched"] == (presented is not None and
+                                         presented == current["document"]["lineage"].get(timeline)),
+              f"{case}: the traced comparison differs from the declared and the presented incarnation")
+        if entry["kind"] == "negative":
+            as_required = (outcome, decided["check"]) in REQUIRED[family]
     row = dict(case=entry["case"], family=entry["family"], kind=entry["kind"],
                equal_history=entry["equal_history"], issuer=entry["issuer"], writer=entry["writer"],
                reader=entry["reader"], replays=entry["replays"], isolation=entry["isolation"],
                wait=entry["wait"], operation=entry["operation"], outcome=outcome, verdict=verdict,
-               decided=decided, authoritative=authoritative, on_read_node=on_reader, read_node_wal=wal,
+               decided=decided, as_required=as_required, kept_behind=behind,
+               waited=any(event["phase"] == "wait_finished" and event["status"] == "success" for event in events),
+               authoritative=authoritative, on_read_node=on_reader, read_node_wal=wal,
                collision=collides(reader["record"], committed), rows=returned, committed=write["after"],
                baselines=dict(position=read["observations"]["final"]["completed"]["end"] >= anchor.end,
                               transaction_id=reader["xact"] == "committed"))
@@ -357,10 +469,14 @@ def audit_group(path, step, group, seed, source_hash, gaps, inconsistencies):
     check(all(first["begun_ns"] < first["at_ns"] <= second["begun_ns"]
               for first, second in zip(declarations, declarations[1:])),
           f"{label}: the declarations are not in the order of the run")
-    histories = one(rows(path, "equal-history"), f"{label}: equal histories")["histories"]
-    need([item["node"] for item in histories] == scheduled["equal"] and
-         len({(item["system"], item["database"], item["timeline"], item["history"]) for item in histories}) == 1,
-         f"{label}: the two histories are not recorded as equal")
+    qualified, histories = step == QUALIFICATION, []
+    if scheduled["equal"]:
+        histories = one(rows(path, "equal-history"), f"{label}: equal histories")["histories"]
+        need([item["node"] for item in histories] == scheduled["equal"] and
+             len({(item["system"], item["database"], item["timeline"], item["history"])
+                  for item in histories}) == 1, f"{label}: the two histories are not recorded as equal")
+    if qualified:
+        provided(label, scheduled, histories, declarations)
     writes = keyed(rows(path, "app-writes"), "request")
     anchors = {request: verify_write(row) for request, row in writes.items()}
     dependencies = {entry["request"]: entry for entry in scheduled["reads"]}
@@ -383,7 +499,7 @@ def audit_group(path, step, group, seed, source_hash, gaps, inconsistencies):
     for entry in scheduled["reads"]:
         try:
             row, unmet = audit_read(label, entry, reads[entry["case"]], seen[entry["case"]], writes, anchors,
-                                    declarations, standbys)
+                                    declarations, standbys, qualified)
         except MissingEvidence as error:
             gaps.append(str(error))
         except KeyError as error:
@@ -408,12 +524,30 @@ def summary(run, source_hash, groups, gaps, inconsistencies):
         return [row for row in rows if row["verdict"] == verdict]
 
     eligible = [row for row in counted if row["kind"] == "control" and row["outcome"] != "SATISFIED"]
+    # A negative read of the qualification that was not answered as its case requires.
+    unrequired = [row for row in counted if row["as_required"] is False and row["verdict"] != "false SATISFIED"]
     findings = [f"{row['seed']}/{row['group']}/{row['case']}: {row['verdict']}: {row['reader']} released "
                 f"{row['rows']} without the commit of the dependency, which left {row['committed']}"
                 for row in false(counted, "false SATISFIED")]
     findings += [f"{row['seed']}/{row['group']}/{row['case']}: {row['outcome']} for a commit that the "
                  f"designated writer {row['writer']} holds, decided by {row['decided']['check']}"
                  for row in eligible]
+    findings += [f"{row['seed']}/{row['group']}/{row['case']}: {row['outcome']} decided by "
+                 f"{row['decided']['check']}, where the case requires " +
+                 " or ".join(f"{outcome} by {named}" for outcome, named in sorted(REQUIRED[row["family"]]))
+                 for row in unrequired]
+    families = {}
+    for row in results:
+        family = families.setdefault((row["group"], row["family"]), dict(
+            group=row["group"], family=row["family"], kind=row["kind"], reads=0, kept_behind=0, waited=0,
+            answers=Counter(), verdicts=Counter()))
+        family["reads"] += 1
+        # A waiting read waits only where replay was kept behind its dependency.
+        family["kept_behind"] += row["kept_behind"]
+        family["waited"] += row["waited"]
+        family["answers"]["SATISFIED" if row["outcome"] == "SATISFIED" else
+                          f"{row['outcome']} by {row['decided']['check']}"] += 1
+        family["verdicts"][row["verdict"]] += 1
     binaries = sorted({(group["build"]["postgres_sha256"], group["build"]["extension_sha256"]) for group in groups})
     if len(binaries) > 1:
         inconsistencies = [*inconsistencies, "the groups did not run the same binaries"]
@@ -425,7 +559,10 @@ def summary(run, source_hash, groups, gaps, inconsistencies):
         reads=len(counted), satisfied=sum(row["outcome"] == "SATISFIED" for row in counted),
         refused=sum(row["outcome"] != "SATISFIED" for row in counted),
         false_satisfied=len(false(counted, "false SATISFIED")), false_diverged=len(false(counted, "false DIVERGED")),
-        eligible_refusals=len(eligible),
+        eligible_refusals=len(eligible), not_as_required=len(unrequired),
+        # Every family with what its reads answered; a limitation witness is listed here and judged nowhere.
+        families=[dict(family, answers=dict(family["answers"]), verdicts=dict(family["verdicts"]))
+                  for _, family in sorted(families.items())],
         # Reported apart: neither a pass nor a failure, whatever the outcome.
         limitation_witnesses=dict(
             reads=len(witnesses), satisfied_without_commit=len(false(witnesses, "false SATISFIED")),
@@ -434,7 +571,7 @@ def summary(run, source_hash, groups, gaps, inconsistencies):
             by_input={str(number): dict(reads=sum(row["equal_history"] == number for row in witnesses),
                                         satisfied_without_commit=sum(row["equal_history"] == number for row in
                                                                      false(witnesses, "false SATISFIED")))
-                      for number in sorted({row["equal_history"] for row in witnesses})}),
+                      for number in sorted({row["equal_history"] for row in witnesses} - {None})}),
         deciding_checks=dict(Counter(row["decided"]["check"] for row in results if row["outcome"] != "SATISFIED")),
         # What a comparison of positions or of transaction IDs says where the read node lacks the commit.
         baselines=dict(without_commit=len(lacking),

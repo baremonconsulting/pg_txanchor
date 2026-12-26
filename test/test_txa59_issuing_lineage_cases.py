@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -24,12 +25,24 @@ from test_txa27_overload import load_driver  # noqa: E402  (the psycopg2 stand-i
 from test_txa59_issuing_lineage_audit import Group, audit  # noqa: E402  (the model of a run's evidence)
 from test_txa59_recorded_read import Answer, Evidence, Node, token  # noqa: E402
 
-from issuing_lineage_schedule import GROUPS, SEEDS, SENSITIVITY, plan  # noqa: E402
+from issuing_lineage_schedule import (  # noqa: E402
+    GROUPS, QUALIFICATION, SEEDS, SENSITIVITY, derived_incarnation, plan,
+)
 
 cases = load_driver("issuing_lineage_cases")
 driver = load_driver("verify_issuing_lineage")
 
 END = 0x3001070
+INCARNATION = "ab" * 16
+
+
+@dataclass(frozen=True)
+class Dependency:
+    """What the application profile hands out for a write, as far as the driver reads it."""
+
+    token: str
+    issuer: object
+    lineage: str = INCARNATION
 
 
 class Fixture:
@@ -39,9 +52,10 @@ class Fixture:
         self.log, self.evidence, self.running = [], Evidence(), {}
         self.revisions = iter(range(1, 100))
         self.revision = None
-        self.app_client = SimpleNamespace(_issuer=object(), _reader=SimpleNamespace(
-            authority_file=SimpleNamespace(load=lambda: SimpleNamespace(revision=(self.revision, "digest")))))
+        self.app_client = SimpleNamespace(_issuer=object(), _reader=SimpleNamespace(dials=[], authority_file=(
+            SimpleNamespace(load=lambda: SimpleNamespace(revision=(self.revision, "digest"))))))
         self.issuer = self.app_client._issuer
+        self.incarnations = {}
 
     def node(self, name):
         self.running[name] = Node(name)
@@ -56,14 +70,18 @@ class Fixture:
     def authority(self, writer, readers):
         return SimpleNamespace(writer=writer.name)
 
-    def declare(self, authority, writer, readers):
+    def endpoint(self, node):
+        return dict(port=node.name)
+
+    def declare(self, authority, writer, readers, *, other=()):
         self.revision = next(self.revisions)
-        self.log.append(("declare", writer.name, [node.name for node in readers]))
+        listed = [dict(other)] if other else []
+        self.log.append(("declare", writer.name, [node.name for node in readers], *listed))
         return dict(writer=authority.writer, readers=[node.name for node in readers])
 
     def capture_app(self, writer, request, operation, key, amount=None):
         self.log.append(("capture", writer.name, request, operation, key, amount))
-        return SimpleNamespace(token=token(request), issuer=self.issuer)
+        return Dependency(token(request), self.issuer)
 
     def await_replay(self, node, end, tli=None):
         self.log.append(("replay", node.name, end))
@@ -71,6 +89,7 @@ class Fixture:
 
 def entry(family, case, *, wait=False, issuer="designated", writer="designated", reader="reader",
           replays="designated", request=None):
+    """A scheduled read.  The family alone says whether a waiting read is kept behind its dependency."""
     return dict(case=case, family=family, kind="control", equal_history=None, issuer=issuer, writer=writer,
                 reader=reader, replays=replays, isolation="repeatable read", wait=wait, request=request or case,
                 operation="update", key=4711, value=815)
@@ -88,13 +107,21 @@ class ScheduledReadTests(unittest.TestCase):
         @contextlib.contextmanager
         def resumed_in_wait(fixture, reader):
             log.append(("watch", reader.name))
-            yield "handler", [1]
+            yield self.watch, [1]
             log.append(("resume", reader.name))
 
         def read_case(fixture, writer, reader, case, dependency, key, expected, **options):
             log.append(("read", writer.name, reader.name, case, dependency.token, key, expected, options))
+            self.presented.append(dependency)
+            for phase in self.phases:
+                options["handler"](SimpleNamespace(trace=self.phases[:self.phases.index(phase) + 1]), phase, {})
 
+        def unopened(fixture, writer, reader, scheduled, dependency, wait_ms):
+            log.append(("unopened", writer.name, reader.name, scheduled["case"], dependency.token, wait_ms))
+
+        self.presented, self.phases, self.watch = [], [], "handler"
         patches = dict(
+            unopened=unopened,
             replayed=lambda node: log.append(("sample", node.name)) or END - 0x20,
             advance=lambda node, end: log.append(("advance", node.name, end)),
             flushed=lambda node: {"designated": 0x5000000, "other-branch": 0x7000000}[node.name],
@@ -184,7 +211,7 @@ class ScheduledReadTests(unittest.TestCase):
             ("replay", "sibling-reader", END)])
 
     def test_a_dependency_that_was_issued_before_is_read_again_without_a_new_write(self):
-        self.lineages.dependencies["common"] = SimpleNamespace(token=token("common"), issuer=self.fixture.issuer)
+        self.lineages.dependencies["common"] = Dependency(token("common"), self.fixture.issuer)
         self.lineages.designate("designated")
         self.fixture.log.clear()
         for case in ("inherited-rc", "inherited-rr"):
@@ -209,7 +236,7 @@ class ScheduledReadTests(unittest.TestCase):
         self.assertIsInstance(row["at_ns"], int)
 
     def test_a_dependency_of_another_client_object_is_recorded_as_such(self):
-        self.lineages.dependencies["foreign"] = SimpleNamespace(token=token("foreign"), issuer=object())
+        self.lineages.dependencies["foreign"] = Dependency(token("foreign"), object())
         self.run_read("new-branch", "case", request="foreign")
         row, = self.fixture.evidence.saved["lineage-observations"]
         self.assertIs(row["same_issuer"], False)
@@ -218,6 +245,105 @@ class ScheduledReadTests(unittest.TestCase):
         self.run_read("new-branch", "new-branch-rr-wait", wait=True)
         row, = self.fixture.evidence.saved["lineage-observations"]
         self.assertIs(row["resumed_in_wait"], True)
+
+    def test_a_waiting_read_of_a_dependency_that_the_node_has_passed_is_given_the_time_only(self):
+        self.lineages.dependencies["common"] = Dependency(token("common"), self.fixture.issuer)
+        self.lineages.designate("designated")
+        self.fixture.log.clear()
+        _, log = self.run_read("inherited", "inherited-rr-wait", wait=True, issuer="original", request="common")
+        self.assertEqual(log, [
+            ("sample", "reader"),
+            ("advance", "designated", END),
+            ("replay", "reader", END),
+            ("read", "designated", "reader", "inherited-rr-wait", token("common"), 4711, None,
+             dict(isolation="repeatable read", wait_ms=15000)),
+            ("replay", "reader", END)])
+        row, = self.fixture.evidence.saved["lineage-observations"]
+        self.assertIs(row["resumed_in_wait"], False)
+
+    def test_a_dependency_is_issued_before_its_read_node_is_declared(self):
+        _, log = self.run_read("reader-added", "reader-added-rr")
+        self.assertEqual(log[:3], [
+            ("declare", "designated", []),
+            ("capture", "designated", "reader-added-rr", "update", 4711, 815),
+            ("declare", "designated", ["reader"])])
+        self.assertEqual([step[0] for step in log[3:]], ["sample", "replay", "read", "replay"])
+
+    def test_a_read_is_addressed_to_a_node_that_the_declaration_lists_without_designating_it(self):
+        for wait in (False, True):
+            self.fixture.log.clear()
+            self.lineages.dependencies.clear()
+            _, log = self.run_read("excluded-target", "excluded-target-rr", wait=wait, reader="sibling-reader",
+                                   replays="other-branch")
+            self.assertEqual(log, [
+                ("advance", "designated", 0x7000000),
+                ("declare", "designated", ["reader"]),
+                ("capture", "designated", "excluded-target-rr", "update", 4711, 815),
+                ("declare", "designated", ["reader"], {"sibling-reader": dict(port="sibling-reader")}),
+                ("sample", "sibling-reader"),
+                ("advance", "other-branch", END),
+                ("replay", "sibling-reader", END),
+                ("unopened", "designated", "sibling-reader", "excluded-target-rr", token("excluded-target-rr"),
+                 15000 if wait else None),
+                ("replay", "sibling-reader", END)])
+
+    def test_the_binding_of_a_dependency_is_removed_or_changed_before_it_is_presented(self):
+        for family, presented in (("binding-missing", None), ("binding-changed", INCARNATION[:-1] + "0"),
+                                  ("new-branch", INCARNATION)):
+            with self.subTest(family=family):
+                self.fixture.evidence.saved.clear()
+                self.run_read(family, family)
+                dependency = self.presented[-1]
+                self.assertEqual((dependency.token, dependency.lineage), (token(family), presented))
+                self.assertIs(dependency.issuer, self.fixture.issuer)
+                row, = self.fixture.evidence.saved["lineage-observations"]
+                self.assertEqual((row["issued_lineage"], row["presented_lineage"], row["same_issuer"]),
+                                 (INCARNATION, presented, True))
+        # The dependency that was issued is kept as it was.
+        self.assertEqual(self.lineages.dependencies["binding-missing"].lineage, INCARNATION)
+
+    def test_another_incarnation_differs_in_one_digit(self):
+        for incarnation in ("ab" * 16, "0" * 32, "f" * 31 + "1"):
+            changed = cases.another(incarnation)
+            self.assertEqual((changed[:-1], len(changed)), (incarnation[:-1], 32))
+            self.assertNotEqual(changed, incarnation)
+            self.assertRegex(changed, r"\A[0-9a-f]{32}\Z")
+
+    def test_the_declaration_is_replaced_once_at_the_scheduled_phase_of_the_read(self):
+        self.phases = ["issuing_lineage", "before_history", "replay", "preliminary", "preliminary", "pre_snapshot"]
+        for family, traced, replacement in (
+                ("authority-replaced", 4, ("declare", "designated", [])),
+                ("declaration-replaced", 1, ("declare", "other-branch", ["sibling-reader"]))):
+            with self.subTest(family=family):
+                self.fixture.log.clear()
+                self.fixture.evidence.saved.clear()
+                _, log = self.run_read(family, family)
+                read = next(index for index, step in enumerate(log) if step[0] == "read")
+                self.assertEqual(log[read + 1:], [replacement, ("replay", "reader", END)])
+                self.assertEqual(log[read - 4], ("declare", "designated", ["reader"]))
+                row, = self.fixture.evidence.saved["lineage-observations"]
+                self.assertEqual(row["replaced"], [dict(phase=self.phases[traced - 1], traced=traced)])
+                self.assertEqual(len(self.fixture.evidence.saved["declarations"]), 2)
+        # The next read finds the declaration replaced and declares its own again.
+        self.fixture.log.clear()
+        self.phases = []
+        _, log = self.run_read("new-branch", "next")
+        self.assertEqual(log[0], ("declare", "designated", ["reader"]))
+
+    def test_a_waiting_read_whose_declaration_is_replaced_is_also_watched_for_its_wait(self):
+        self.phases, watched = ["issuing_lineage"], []
+        self.watch = lambda session, phase, details: watched.append(phase)
+        _, log = self.run_read("declaration-replaced", "declaration-replaced-rr-wait", wait=True)
+        self.assertEqual(watched, ["issuing_lineage"])
+        self.assertEqual([step[0] for step in log], ["pause", "declare", "capture", "sample", "behind", "watch",
+                                                     "read", "declare", "resume", "replay"])
+        row, = self.fixture.evidence.saved["lineage-observations"]
+        self.assertEqual(row["replaced"], [dict(phase="issuing_lineage", traced=1)])
+
+    def test_a_read_without_a_scheduled_replacement_records_none(self):
+        self.run_read("new-branch", "new-branch-rr")
+        row, = self.fixture.evidence.saved["lineage-observations"]
+        self.assertEqual(row["replaced"], [])
 
 
 class DeclarationTests(unittest.TestCase):
@@ -384,6 +510,15 @@ class Lab(Fixture):
     def copy_node(self, base, name):
         return self.started("copy", name, base.name)
 
+    def promote(self, node):
+        self.log.append(("promote-standby", node.name))
+
+    def authority(self, writer, readers):
+        return SimpleNamespace(writer=writer.name, system=7, history=SimpleNamespace(tli=2, forks=((1, END),)))
+
+    def await_replay(self, node, end, tli=None):
+        self.log.append(("replay", node.name, end, *([] if tli is None else [tli])))
+
 
 class ScenarioOrderTests(unittest.TestCase):
     """A scenario builds the two equal histories before it follows its schedule."""
@@ -399,13 +534,17 @@ class ScenarioOrderTests(unittest.TestCase):
             preload=lambda writer, schedule: log.append(("preload", writer.name)),
             identity=lambda fixture, writer: writer.name,
             equal_histories=equal_histories,
+            provide=lambda fixture, provider, first, second: log.append(("provide", provider, first.name,
+                                                                         second.name)),
             flushed=lambda node: 0x5000000,
             advance=lambda node, end: log.append(("advance", node.name, end)))
         for name, replacement in patches.items():
             patcher = mock.patch.object(cases, name, replacement)
             patcher.start()
             self.addCleanup(patcher.stop)
-        patcher = mock.patch.object(cases.Lineages, "follow", lambda lineages, schedule: log.append(("follow",)))
+        self.followed = []
+        patcher = mock.patch.object(cases.Lineages, "follow", lambda lineages, schedule: (
+            log.append(("follow",)), self.followed.append(lineages)))
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -424,6 +563,7 @@ class ScenarioOrderTests(unittest.TestCase):
             ("promote", "designated", "base", "prefix", END),
             ("promote", "other-branch", "base", "prefix", END),
             ("equal", "designated", "other-branch"),
+            ("provide", None, "designated", "other-branch"),
             ("backup", "designated", "reader-base"),
             ("standby", "reader", "reader-base", "designated", True),
             ("ready", "reader"),
@@ -457,9 +597,146 @@ class ScenarioOrderTests(unittest.TestCase):
             ("stop", "designated"),
             ("start", "restored"),
             ("equal", "designated", "restored"),
+            ("provide", None, "designated", "restored"),
             ("start", "restored-reader"),
             ("ready", "restored-reader"),
             ("follow",)])
+
+    def test_a_commit_beyond_the_fork_is_issued_before_the_two_promotions(self):
+        schedule = plan(QUALIFICATION, "siblings", 7)
+        shared, lost = schedule["shared"], schedule["lost"]
+        cases.siblings(self.fixture, schedule)
+        log = self.fixture.log
+        sealed = log.index(("seal", "original", "prefix", 1, END))
+        self.assertEqual(log[sealed - 1:sealed + 4], [
+            ("capture", "original", "common", "insert", shared["key"], shared["value"]),
+            ("seal", "original", "prefix", 1, END),
+            # Neither promotion replays this commit: the archive ends at the shared one.
+            ("capture", "original", "lost", "insert", lost["key"], lost["value"]),
+            ("stop", "original"),
+            ("promote", "designated", "base", "prefix", END)])
+        self.assertEqual([step for step in log if step[0] == "declare"], [("declare", "original", [])])
+
+    def test_the_operator_of_a_group_provides_for_the_second_writer_once_the_histories_are_equal(self):
+        for group, scenario, provider, pair in (
+                ("siblings", cases.siblings, "generated", ("designated", "other-branch")),
+                ("siblings-repeated", cases.siblings, "repeated", ("designated", "other-branch")),
+                ("siblings-derived", cases.siblings, "derived", ("designated", "other-branch")),
+                ("restore", cases.restore, "generated", ("designated", "restored")),
+                ("restore-unchanged", cases.restore, "repeated", ("designated", "restored"))):
+            with self.subTest(group=group):
+                self.fixture.log.clear()
+                self.assertIs(cases.SCENARIOS[group], scenario)
+                scenario(self.fixture, plan(QUALIFICATION, group, 7))
+                log = self.fixture.log
+                equal = log.index(("equal", *pair))
+                self.assertEqual(log[equal + 1], ("provide", provider, *pair))
+                self.assertEqual(log[-1], ("follow",))
+                # No declaration of either writer precedes the operator's choice for the second.
+                self.assertEqual({step[1] for step in log if step[0] == "declare"}, {log[0][1]})
+
+    def test_a_planned_switchover_after_every_dependency_was_issued(self):
+        schedule = plan(QUALIFICATION, "switchover", 7)
+        cases.switchover(self.fixture, schedule)
+        self.assertEqual(self.fixture.log, [
+            ("init", "original"),
+            ("backup", "original", "base"),
+            ("standby", "successor", "base", "original", True),
+            ("ready", "successor"),
+            # The read node replays the standby that is promoted.
+            ("standby", "reader", "base", "successor", True),
+            ("ready", "reader"),
+            ("preload", "original"),
+            ("declare", "original", ["reader"]),
+            *(("capture", "original", entry["request"], entry["operation"], entry["key"], entry["value"])
+              for entry in schedule["reads"]),
+            ("replay", "successor", END),
+            ("replay", "reader", END),
+            ("stop", "original"),
+            ("promote-standby", "successor"),
+            ("advance", "successor", 0x5000000),
+            # The read node has followed the promoted writer to its timeline.
+            ("replay", "reader", END, 2),
+            ("follow",)])
+        lineages, = self.followed
+        self.assertEqual({writer: [node.name for node in nodes] for writer, nodes in lineages.standbys.items()},
+                         {"successor": ["reader"]})
+        self.assertEqual(sorted(lineages.dependencies), sorted(entry["request"] for entry in schedule["reads"]))
+        self.assertIs(cases.SCENARIOS["switchover"], cases.switchover)
+
+
+class ProviderTests(unittest.TestCase):
+    """How the operator of a group gives two writers with one history their incarnations."""
+
+    def setUp(self):
+        self.fixture = SimpleNamespace(incarnations={}, authority=lambda writer, readers: SimpleNamespace(
+            system=7, history=SimpleNamespace(tli=2, forks=((1, 0x2000000), (1, END)))))
+        self.first, self.second = Node("designated"), Node("other-branch")
+
+    def test_an_operator_who_keeps_the_rule_leaves_each_branch_to_receive_its_own(self):
+        for provider in (None, "generated"):
+            cases.provide(self.fixture, provider, self.first, self.second)
+        self.assertEqual(self.fixture.incarnations, {})
+
+    def test_a_repeated_incarnation_is_the_one_of_the_first_writer(self):
+        cases.provide(self.fixture, "repeated", self.first, self.second)
+        generated = self.fixture.incarnations["designated", 2]
+        self.assertRegex(generated, r"\A[0-9a-f]{32}\Z")
+        self.assertEqual(self.fixture.incarnations, {("designated", 2): generated, ("other-branch", 2): generated})
+        self.fixture.incarnations = {("designated", 2): "cd" * 16, ("designated", 1): "ef" * 16}
+        cases.provide(self.fixture, "repeated", self.first, self.second)
+        self.assertEqual(self.fixture.incarnations, {("designated", 2): "cd" * 16, ("designated", 1): "ef" * 16,
+                                                     ("other-branch", 2): "cd" * 16})
+
+    def test_a_derived_incarnation_follows_from_the_system_the_timeline_and_the_fork_point(self):
+        self.fixture.incarnations = {("designated", 2): "cd" * 16}
+        cases.provide(self.fixture, "derived", self.first, self.second)
+        derived = derived_incarnation(7, 2, END)
+        self.assertEqual(self.fixture.incarnations, {("designated", 2): derived, ("other-branch", 2): derived})
+
+
+class UnopenedReadTests(unittest.TestCase):
+    """A read that the client refuses before it connects is recorded by the fixture."""
+
+    def attempt(self, *, opened=False, wait_ms=None):
+        evidence, dials, revisions = Evidence(), ["designated"], iter([(1, "digest"), (2, "digest")])
+
+        @contextlib.contextmanager
+        def open_session(label):
+            self.addressed.append(label)
+            if not opened:
+                raise cases.Refusal("AUTHORITY_UNKNOWN")
+            dials.append(label)
+            yield object()
+
+        self.addressed = []
+        fixture = SimpleNamespace(evidence=evidence, app_client=SimpleNamespace(open=open_session, _reader=(
+            SimpleNamespace(dials=dials, authority_file=SimpleNamespace(
+                load=lambda: SimpleNamespace(revision=next(revisions)))))))
+        samples = iter([dict(completed=dict(end=END)), dict(completed=dict(end=END + 8))])
+        with mock.patch.object(cases, "sample", lambda node: dict(next(samples), node=node.name)):
+            cases.unopened(fixture, Node("designated"), Node("sibling-reader", 27004),
+                           entry("excluded-target", "excluded-target-rr", reader="sibling-reader"),
+                           Dependency(token("excluded-target-rr"), object()), wait_ms)
+        return evidence.saved
+
+    def test_the_refusal_is_recorded_with_the_connections_that_the_client_had_dialed(self):
+        for wait_ms in (None, 15000):
+            row, = self.attempt(wait_ms=wait_ms)["app-reads"]
+            self.assertEqual(self.addressed, ["sibling-reader"])
+            self.assertLess(row.pop("started_ns"), row.pop("finished_ns"))
+            self.assertEqual(row, dict(
+                case="excluded-target-rr", token=token("excluded-target-rr"), request="excluded-target-rr", key=4711,
+                expected=None, isolation="repeatable read", wait_ms=wait_ms, reader="sibling-reader",
+                reader_port=27004, backend=None, authority=dict(writer="designated"), policy_before=(1, "digest"),
+                policy_after=(2, "digest"),
+                observations=dict(initial=dict(completed=dict(end=END), node="sibling-reader"),
+                                  final=dict(completed=dict(end=END + 8), node="sibling-reader")),
+                record_checks={}, events=[], dials=[1, 1], outcome="AUTHORITY_UNKNOWN", rows=None))
+
+    def test_a_session_on_a_node_that_is_not_designated_fails_the_run(self):
+        with self.assertRaisesRegex(RuntimeError, "excluded-target-rr: a session was opened"):
+            self.attempt(opened=True)
 
 
 class ObservationTests(unittest.TestCase):
@@ -575,7 +852,7 @@ class DriverTests(unittest.TestCase):
         def run(fixture, step, group, seed):
             if scenario is not None:
                 scenario(group, seed)
-            Group(group, seed, fixture.source_hash).write(fixture.root)
+            Group(group, seed, fixture.source_hash, step=step).write(fixture.root)
 
         with tempfile.TemporaryDirectory() as directory:
             manifest = Path(directory) / "source.sha256"
@@ -596,21 +873,26 @@ class DriverTests(unittest.TestCase):
     def test_a_complete_run_is_audited(self):
         status, result, launched, (verdict, report), _ = self.run_driver()
         self.assertEqual((status, result["result"], result["step"], result["seeds"]),
-                         (0, "COMPLETE", SENSITIVITY, list(SEEDS)))
+                         (0, "COMPLETE", QUALIFICATION, list(SEEDS)))
         self.assertEqual(result["groups"], [dict(seed=seed, group=group, cleanup="complete")
-                                            for seed in SEEDS for group in GROUPS[SENSITIVITY]])
+                                            for seed in SEEDS for group in GROUPS[QUALIFICATION]])
         self.assertEqual([(root.parent.name, root.name, port, barrier) for root, port, barrier in launched],
-                         [(str(seed), group, 27000, False) for seed in SEEDS for group in GROUPS[SENSITIVITY]])
-        # The model answers as today's client does: the audit runs and reports the false SATISFIED.
-        self.assertEqual((verdict, report["result"], report["false_satisfied"]), (1, "FAIL", 4 * len(SEEDS)))
-        self.assertEqual(report["gaps"], [])
+                         [(str(seed), group, 27000, False) for seed in SEEDS for group in GROUPS[QUALIFICATION]])
+        # The model answers as the client with the binding does: the audit runs and passes.
+        self.assertEqual((verdict, report["result"], report["step"]), (0, "PASS", QUALIFICATION))
+        self.assertEqual((report["false_satisfied"], report["gaps"]), (0, []))
 
-    def test_the_seeds_and_the_step_are_those_of_the_command_line(self):
-        status, result, launched, (verdict, report), _ = self.run_driver("--seed", "7", "--seed", "9",
-                                                                         "--step", SENSITIVITY)
+    def test_the_seeds_are_those_of_the_command_line(self):
+        status, result, launched, (verdict, report), _ = self.run_driver("--seed", "7", "--seed", "9")
         self.assertEqual((status, result["seeds"], report["seeds"]), (0, [7, 9], [7, 9]))
-        self.assertEqual(report["false_satisfied"], 8)
-        self.assertEqual(len(launched), 2 * len(GROUPS[SENSITIVITY]))
+        self.assertEqual((verdict, report["reads"]), (0, 2 * 76))
+        self.assertEqual(len(launched), 2 * len(GROUPS[QUALIFICATION]))
+
+    def test_the_step_that_ran_before_the_binding_is_not_offered(self):
+        # Its plans are kept for the audit of its recorded run; the driver runs the qualification only.
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            driver.main(["--root", "/nonexistent/run", "--port", "27000", "--source-manifest", "/nonexistent",
+                         "--step", SENSITIVITY])
 
     def test_a_failed_group_ends_the_run_and_the_audit_blocks(self):
         def scenario(group, seed):
@@ -618,7 +900,7 @@ class DriverTests(unittest.TestCase):
                 raise RuntimeError("sibling-branch-rc: refusal released data")
 
         status, result, launched, (verdict, report), output = self.run_driver(scenario=scenario)
-        self.assertEqual((status, result["result"], len(launched)), (1, "FAIL", 2))
+        self.assertEqual((status, result["result"], len(launched)), (1, "FAIL", 3))
         self.assertIn("refusal released data", output)
         self.assertEqual((verdict, report["result"]), (2, "BLOCKED"))
 

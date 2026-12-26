@@ -1460,7 +1460,12 @@ class QualificationEvidenceTests(unittest.TestCase):
             read, replacement = self.replacement(group, "authority-replaced")
             read["started_ns"] = replacement["at_ns"]
 
-        for change in (kept, twice, before):
+        def begun_before(group):
+            # The write of the replacement had begun when the read started: what the read began with is open.
+            read, replacement = self.replacement(group, "declaration-replaced")
+            replacement["begun_ns"] = read["started_ns"] - 1
+
+        for change in (kept, twice, before, begun_before):
             with self.subTest(change=change.__name__):
                 self.blocked(change, "the declaration was not replaced once during the read")
 
@@ -1506,7 +1511,14 @@ class QualificationEvidenceTests(unittest.TestCase):
             group.observation(group.cases("authority-replaced")[0])["replaced"] = [dict(phase="preliminary",
                                                                                         traced=1)]
 
-        for change in (unrecorded, later, another_phase, before_the_verdict):
+        def at(traced):
+            # Recorded where the read had traced nothing yet, or more than it traced at all.
+            def change(group):
+                group.observation(group.cases("authority-replaced")[0])["replaced"] = [dict(phase="preliminary",
+                                                                                            traced=traced)]
+            return change
+
+        for change in (unrecorded, later, another_phase, before_the_verdict, at(0), at(99)):
             with self.subTest(change=change.__name__):
                 self.blocked(change, "the declaration was not replaced as scheduled")
 

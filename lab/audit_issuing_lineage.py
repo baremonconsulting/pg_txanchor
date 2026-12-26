@@ -61,9 +61,8 @@ REQUIRED = {"sibling-branch": {LINEAGE}, "mirror": {LINEAGE}, "binding-changed":
             "excluded-target": {("AUTHORITY_UNKNOWN", "designation")},
             "stable-fork": {("DIVERGED", "client-coverage")}, "authority-replaced": {REVISION},
             "declaration-replaced": {REVISION, LINEAGE}}
-# The families whose declaration is replaced during the read: the phase at which the fixture
-# replaces it, and whether the read node has been observed by then.
-REPLACED = {"authority-replaced": ("preliminary", True), "declaration-replaced": ("issuing_lineage", False)}
+# The families whose declaration is replaced during the read, and the phase at which the fixture replaces it.
+REPLACED = {"authority-replaced": "preliminary", "declaration-replaced": "issuing_lineage"}
 # A refusal before the first traced phase.  Several checks refuse there with UNSUPPORTED or with
 # TOPOLOGY_CHANGED, so these outcomes name the stage only.
 ADMISSION = {"INVALID_TOKEN": "dependency", "AUTHORITY_UNKNOWN": "declaration", "HISTORY_UNKNOWN": "session-error",
@@ -356,7 +355,7 @@ def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys
         expect(issued["writer"] == write["writer"] == entry["issuer"],
                "the dependency was not issued by the designated writer of its declaration")
     replacement = None
-    if qualified and family in REPLACED:
+    if family in REPLACED:
         current, replacement = replaced_once(declarations, read["started_ns"], read["finished_ns"])
         known = expect(current is not None, "the declaration was not replaced once during the read")
     else:
@@ -364,13 +363,13 @@ def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys
         known = expect(current is not None, "no single declaration was in force during the read")
     if known:
         designated = entry["reader"] in current["readers"]
-        if qualified and family == "excluded-target":
+        if family == "excluded-target":
             designated = entry["reader"] in current["document"]["endpoints"] and not designated
         expect(current["writer"] == entry["writer"] and designated and current["revision"] == read["policy_before"]
                and (replacement or current)["revision"] == read["policy_after"],
                "the declaration at the read differs from the schedule")
     if replacement is not None:
-        phase, observed = REPLACED[family]
+        phase = REPLACED[family]
         traced = [event["phase"] for event in events]
         made = seen["replaced"]
         if family == "authority-replaced":
@@ -383,9 +382,11 @@ def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys
             scheduled = replacement["writer"] != entry["writer"] and all(
                 replacement["document"][field] == current["document"][field]
                 for field in ("system", "timeline", "history"))
-        expect(scheduled and len(made) == 1 and made[0]["phase"] == phase and
-               traced[:made[0]["traced"]].count(phase) == 1 and traced[made[0]["traced"] - 1] == phase and
-               ("replay" in traced[:made[0]["traced"]]) == observed,
+        # The fixture replaces the declaration from its handler of the scheduled phase, so the event of
+        # that phase was the last one traced.  The comparison of the lineage is the first event of a
+        # read: its declaration was replaced before the read node was observed.
+        at = made[0]["traced"] if made else 0
+        expect(scheduled and len(made) == 1 and made[0]["phase"] == phase and traced[at - 1:at] == [phase],
                "the declaration was not replaced as scheduled")
     # The fixture's own sample of the read node before the read, not the client's observation.
     replayed = read["observations"]["initial"]["completed"]["end"]

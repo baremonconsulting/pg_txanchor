@@ -706,15 +706,16 @@ class ProviderTests(unittest.TestCase):
 class UnopenedReadTests(unittest.TestCase):
     """A read that the client refuses before it connects is recorded by the fixture."""
 
-    def attempt(self, *, opened=False, wait_ms=None):
+    def attempt(self, *, opened=False, wait_ms=None, refusal="AUTHORITY_UNKNOWN", dialed=False):
         evidence, dials, revisions = Evidence(), ["designated"], iter([(1, "digest"), (2, "digest")])
 
         @contextlib.contextmanager
         def open_session(label):
             self.addressed.append(label)
+            if opened or dialed:
+                dials.append(label)
             if not opened:
-                raise cases.Refusal("AUTHORITY_UNKNOWN")
-            dials.append(label)
+                raise cases.Refusal(refusal)
             yield object()
 
         self.addressed = []
@@ -741,6 +742,10 @@ class UnopenedReadTests(unittest.TestCase):
                 observations=dict(initial=dict(completed=dict(end=END), node="sibling-reader"),
                                   final=dict(completed=dict(end=END + 8), node="sibling-reader")),
                 record_checks={}, events=[], dials=[1, 1], outcome="AUTHORITY_UNKNOWN", rows=None))
+
+    def test_the_outcome_and_the_connections_are_recorded_as_they_were(self):
+        row, = self.attempt(refusal="TOPOLOGY_CHANGED", dialed=True)["app-reads"]
+        self.assertEqual((row["outcome"], row["dials"], row["rows"]), ("TOPOLOGY_CHANGED", [1, 2], None))
 
     def test_a_session_on_a_node_that_is_not_designated_fails_the_run(self):
         with self.assertRaisesRegex(RuntimeError, "excluded-target-rr: a session was opened"):

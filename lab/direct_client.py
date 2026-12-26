@@ -74,6 +74,9 @@ class CaptureResult:
     # the transaction committed on the writer, but the standby's
     # acknowledgement is not confirmed.
     expired: bool = False
+    # The lineage incarnation that the declaration of the cycle supplied for the
+    # token's timeline, where the caller binds its dependencies to it.
+    lineage: str | None = None
 
 
 @dataclass(frozen=True)
@@ -530,12 +533,15 @@ class DirectSession:
         except Exception:
             pass  # A diagnostic failure never reaches the caller; the lab audit counts the records.
 
-    def _read_cycle(self, anchor, snapshot, wait_ms, *, confirm_divergence=False):
+    def _read_cycle(self, anchor, snapshot, wait_ms, *, confirm_divergence=False, issuing_lineage=None):
         """Complete the physical proof before returning any held read value.
 
         COVERED here is private protocol evidence. Each laboratory workload
         has its own admission and result contract; the receipt caller still
         verifies its receipt before returning SATISFIED.
+
+        A caller whose dependencies are bound to their issuing lineage passes
+        the recorded incarnation.  The receipt workload has no such binding.
         """
         token = anchor.token
         transaction_started = False
@@ -543,6 +549,15 @@ class DirectSession:
             self._idle()
             initial_policy = self._policy()
             authority = initial_policy.authority
+            if issuing_lineage is not None:
+                # The declaration that this cycle holds has to supply the same incarnation for
+                # the token's timeline.  Two branches can agree in everything that the token
+                # carries, so this is decided before any position of the token is used, and
+                # it never yields DIVERGED.
+                matched = initial_policy.lineage.get(anchor.timeline) == issuing_lineage
+                self._phase("issuing_lineage", timeline=anchor.timeline, matched=matched)
+                if not matched:
+                    return _ReadCycle("AUTHORITY_UNKNOWN")
             before, local_outcome = self._observe("initial", token)
             pre_snapshot = coverage(authority, before, anchor)
             self._phase("preliminary", verdict=pre_snapshot, observation=before)
@@ -652,8 +667,13 @@ class DirectSession:
         finally:
             self._lease.release()
 
-    def _capture_cycle(self, request, write, *, delivery="take"):
-        """Keep the original backend through the armed write, COMMIT and take."""
+    def _capture_cycle(self, request, write, *, delivery="take", bind_lineage=False):
+        """Keep the original backend through the armed write, COMMIT and take.
+
+        With bind_lineage the result names the lineage incarnation of the
+        writer's timeline, from the declaration that the cycle holds unchanged
+        until the token is issued.
+        """
         if not self._writer:
             return CaptureResult("UNSUPPORTED")
         if not isinstance(request, str) or not REQUEST.fullmatch(request):
@@ -665,6 +685,11 @@ class DirectSession:
         try:
             self._idle()
             policy = self._policy()
+            # The token's timeline is the writer's.  Without an incarnation for it the
+            # write does not start.
+            incarnation = policy.lineage.get(policy.authority.history.tli) if bind_lineage else None
+            if bind_lineage and incarnation is None:
+                raise Refusal("AUTHORITY_UNKNOWN")
             self._require_identity(_identity_fields(_send(self._bound(), IDENTITY_SQL)))
             _send(self._bound(), "SELECT txanchor.probe_version()")
             report = delivery == "report" and self._report_delivery()
@@ -733,7 +758,7 @@ class DirectSession:
                 raise Refusal("INVALID_TOKEN")
             self._same_policy(policy)
             self._phase("captured", request=request, token=token, xid=anchor.xid)
-            return CaptureResult("EXACT", token, expired=self._expired())
+            return CaptureResult("EXACT", token, expired=self._expired(), lineage=incarnation)
         except (Refusal, TokenError, psycopg2.Error, OSError) as error:
             if write_started:
                 self._original.close()

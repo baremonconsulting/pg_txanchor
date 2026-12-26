@@ -47,14 +47,21 @@ def history_text(fork):
 
 TOKEN = (f"TXA1:v2:exact:{SYSTEM}:{DATABASE}:2:761:{lsn_text(START)}:{lsn_text(END)}:820000000001000000:"
          f"{ancestry_digest(((1, FORK),))}:dependency")
+# A commit of the parent timeline beyond the point at which the declared history left it.
+LOST = (f"TXA1:v2:exact:{SYSTEM}:{DATABASE}:1:761:{lsn_text(START)}:{lsn_text(END)}:820000000001000000:"
+        f"{ancestry_digest(())}:lost")
 AUTHORITY = Authority(SYSTEM, DATABASE, History(2, ((1, FORK),)), frozenset({"reader"}))
+# The lineage incarnations of the declared history, and the one of another branch on timeline 2.
+INCARNATIONS = {1: "a1" * 16, 2: "b2" * 16}
+SIBLING = "c3" * 16
 
 
 class Declarations:
     """The operator's file: the declaration in force, which a test replaces or withdraws."""
 
-    def __init__(self, authority=AUTHORITY):
+    def __init__(self, authority=AUTHORITY, lineage=INCARNATIONS):
         self.generation, self.authority, self.unreadable = 1, authority, False
+        self.lineage = dict(lineage)
 
     def revision(self):
         return 64768, 131, 640, self.generation, self.generation, "ab" * 32
@@ -65,10 +72,12 @@ class Declarations:
         endpoints = {label: declared.Endpoint(label, "direct", f"{label}.invalid", "127.0.0.1", 27001, Path("/ca"),
                                               None) for label in ("designated", "reader")}
         return declared.Declaration("designated", "postgres", self.authority, MappingProxyType(endpoints),
-                                    self.revision())
+                                    self.revision(), MappingProxyType(dict(self.lineage)))
 
-    def replace(self):
+    def replace(self, lineage=None):
         self.generation += 1
+        if lineage is not None:
+            self.lineage = dict(lineage)
 
     def withdraw(self):
         self.unreadable = True
@@ -85,6 +94,7 @@ class Server:
         self.file = tempfile.TemporaryFile()
         self.info = SimpleNamespace(ssl_in_use=True, transaction_status=0)
         self.autocommit, self.closed = False, False
+        self.statements, self.trace = [], None
 
     def fileno(self):
         return self.file.fileno()
@@ -102,6 +112,7 @@ class Server:
         return str(SYSTEM), DATABASE, self.backend, STARTED, True
 
     def answer(self, sql):
+        self.statements.append(sql)
         code = self.failing.get(sql)
         if code is not None:
             raise sql_error(code)
@@ -142,11 +153,12 @@ class Cursor:
         return self.row
 
 
-def read(server, *, wait_ms=None, declarations=None, opened=None, at=None, then=None, issuer=None):
+def read(server, *, wait_ms=None, declarations=None, opened=None, at=None, then=None, issuer=None,
+         token=TOKEN, lineage=INCARNATIONS[2]):
     """Read one dependency through the application profile; return the result and what the audit names.
 
     A test changes the server or the declaration when the session has been opened, or when
-    the cycle traces one phase.
+    the cycle traces one phase.  The trace is left with the server.
     """
     declarations = declarations or Declarations()
     first = declarations.load()
@@ -161,12 +173,12 @@ def read(server, *, wait_ms=None, declarations=None, opened=None, at=None, then=
             session.handler = handler
         owner = object()
         application = profile._ApplicationSession(session, owner, False)
-        result = application.read(profile._Dependency(TOKEN, issuer or owner), KEY, wait_ms=wait_ms)
+        result = application.read(profile._Dependency(token, issuer or owner, lineage), KEY, wait_ms=wait_ms)
     finally:
         server.file.close()
     # The fixture keeps the trace as JSON.
-    events = json.loads(json.dumps(session.trace, default=str))
-    recorded = dict(case="read", outcome=result.outcome, events=events, token=TOKEN, wait_ms=wait_ms,
+    events = server.trace = json.loads(json.dumps(session.trace, default=str))
+    recorded = dict(case="read", outcome=result.outcome, events=events, token=token, wait_ms=wait_ms,
                     policy_before=list(first.revision), policy_after=list(declarations.revision()))
     return result, audit.deciding_check(recorded, declarations.authority)
 
@@ -196,14 +208,16 @@ class ReleasedReadTests(unittest.TestCase):
                                        server=dict(initial="BEHIND", after_wait="COVERED", release="COVERED")))
 
 
-class RefusedReadTests(unittest.TestCase):
-    """Each refusal of the cycle, produced by the client itself, is named by the audit."""
-
+class Refusals:
     def refused(self, outcome, check, stage, server, **options):
         result, decided = read(server, **options)
         self.assertEqual((result.outcome, result.rows), (outcome, None))
         self.assertEqual((decided["check"], decided["stage"]), (check, stage), decided)
         return decided
+
+
+class RefusedReadTests(Refusals, unittest.TestCase):
+    """Each refusal of the cycle, produced by the client itself, is named by the audit."""
 
     def test_refusals_before_the_first_phase(self):
         self.refused("INVALID_TOKEN", "dependency", "admission", Server([]), issuer=object())
@@ -281,6 +295,78 @@ class RefusedReadTests(unittest.TestCase):
     def test_the_clients_check_at_the_release(self):
         decided = self.refused("BEHIND", "client-release", "release", Server([COVERED, ("COVERED", END - 8)]))
         self.assertFalse(audit.about_lineage(decided, "BEHIND"))
+
+
+class IssuingLineageTests(Refusals, unittest.TestCase):
+    """The comparison of the issuing lineage: made by the client, named by the audit."""
+
+    COMPARED = dict(phase="issuing_lineage", timeline=2)
+
+    def test_the_declared_incarnation_passes_before_the_first_observation(self):
+        server = Server([COVERED, COVERED])
+        result, decided = read(server)
+        self.assertEqual((result.outcome, decided["check"]), ("SATISFIED", "none"))
+        self.assertEqual(server.trace[:2], [dict(self.COMPARED, matched=True),
+                                            dict(phase="before_history", stage="initial")])
+
+    def test_another_incarnation_is_refused_before_a_position_of_the_token_is_used(self):
+        for wait_ms in (None, 1000):
+            with self.subTest(wait_ms=wait_ms):
+                server = Server([COVERED, COVERED])
+                decided = self.refused("AUTHORITY_UNKNOWN", "issuing-lineage", "authority", server, lineage=SIBLING,
+                                       wait_ms=wait_ms)
+                self.assertTrue(audit.about_lineage(decided, "AUTHORITY_UNKNOWN"))
+                self.assertEqual(server.trace, [dict(self.COMPARED, matched=False)])
+                # The token has not been sent to the server.
+                self.assertEqual(server.statements, [direct.IDENTITY_SQL, profile.PROFILE_SQL])
+
+    def test_a_timeline_for_which_the_declaration_supplies_no_incarnation_is_refused(self):
+        server = Server([COVERED, COVERED])
+        self.refused("AUTHORITY_UNKNOWN", "issuing-lineage", "authority", server,
+                     declarations=Declarations(lineage={1: INCARNATIONS[1]}))
+        self.assertEqual(server.trace, [dict(self.COMPARED, matched=False)])
+
+    def test_the_incarnation_of_another_timeline_of_the_history_does_not_pass(self):
+        self.refused("AUTHORITY_UNKNOWN", "issuing-lineage", "authority", Server([COVERED, COVERED]),
+                     lineage=INCARNATIONS[1])
+
+    def test_a_dependency_without_its_binding_is_refused_as_no_dependency(self):
+        server = Server([COVERED, COVERED])
+        self.refused("INVALID_TOKEN", "dependency", "admission", server, lineage=None)
+        # The read sent nothing: the one statement is the opening of the session.
+        self.assertEqual((server.trace, server.statements), ([], [direct.IDENTITY_SQL]))
+
+    def test_divergence_is_reported_only_for_a_dependency_of_the_declared_lineage(self):
+        answer = [("DIVERGED", REPLAYED)]
+        result, decided = read(Server(answer), token=LOST, lineage=INCARNATIONS[1])
+        self.assertEqual((result.outcome, result.rows, decided["check"]), ("DIVERGED", None, "client-coverage"))
+        server = Server(answer)
+        self.refused("AUTHORITY_UNKNOWN", "issuing-lineage", "authority", server, token=LOST, lineage=SIBLING)
+        self.assertEqual(server.trace, [dict(phase="issuing_lineage", timeline=1, matched=False)])
+
+    def test_the_comparison_is_made_under_the_declaration_that_the_cycle_holds(self):
+        def designate_sibling(server, declarations):
+            declarations.replace({1: INCARNATIONS[1], 2: SIBLING})
+
+        # Replaced before the cycle begins: the comparison is made under the new declaration.
+        self.refused("AUTHORITY_UNKNOWN", "issuing-lineage", "authority", Server([COVERED, COVERED]),
+                     opened=designate_sibling)
+        # Replaced after the comparison: the cycle does not go on under another declaration.
+        self.refused("TOPOLOGY_CHANGED", "declaration-revision", "pre_snapshot", Server([COVERED, COVERED]),
+                     at="issuing_lineage", then=designate_sibling)
+        self.refused("TOPOLOGY_CHANGED", "declaration-revision", "initial", Server([BEHIND, COVERED, COVERED]),
+                     at="issuing_lineage", then=designate_sibling, wait_ms=1000)
+
+    def test_a_refusal_after_other_phases_is_not_named_as_the_comparison(self):
+        trace = [dict(phase="before_history", stage="initial"), dict(phase="issuing_lineage", timeline=2,
+                                                                    matched=False)]
+        recorded = dict(outcome="AUTHORITY_UNKNOWN", events=trace, token=TOKEN, wait_ms=None,
+                        policy_before=[1], policy_after=[1])
+        self.assertEqual(audit.deciding_check(recorded, AUTHORITY)["check"], "unnamed")
+        recorded["events"] = [dict(phase="issuing_lineage", timeline=2, matched=True)]
+        self.assertEqual(audit.deciding_check(recorded, AUTHORITY)["check"], "unnamed")
+        recorded.update(outcome="HISTORY_UNKNOWN", events=trace[1:])
+        self.assertEqual(audit.deciding_check(recorded, AUTHORITY)["check"], "unnamed")
 
 
 if __name__ == "__main__":

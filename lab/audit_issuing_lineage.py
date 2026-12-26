@@ -168,6 +168,12 @@ def deciding_check(read, authority):
             return dict(check=UNNAMED, stage=stage)
         return named("server-validation", "HISTORY_UNKNOWN" if server == "DIVERGED" else server, stage, server=server)
 
+    if phase == "issuing_lineage":
+        # The comparison of the dependency's incarnation with the declared one.  It decides only as
+        # the first phase of the cycle, before an observation and so before any position is used.
+        if len(events) == 1 and last["matched"] is False:
+            return named("issuing-lineage", "AUTHORITY_UNKNOWN", "authority")
+        return dict(check=UNNAMED, stage="authority")
     if phase == "before_history":
         return dict(check=OBSERVATION.get(outcome, UNNAMED), stage=last["stage"])
     if phase == "preliminary":
@@ -223,6 +229,8 @@ def about_lineage(decided, outcome):
     designated one.  A node that is not eligible, a wait that ends, a replaced
     declaration or a failed statement refuses any dependency alike.
     """
+    if decided["check"] == "issuing-lineage":
+        return True
     if decided["check"] == "client-coverage":
         return outcome in ("HISTORY_UNKNOWN", "DIVERGED", "CLUSTER_MISMATCH")
     return decided["check"] == "server-validation" and decided["server"] in ("HISTORY_UNKNOWN", "DIVERGED")

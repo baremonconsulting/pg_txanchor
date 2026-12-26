@@ -70,6 +70,10 @@ class _Dependency:
     # It is an assumption about the owning process, not cryptographic proof.
     token: str
     issuer: object
+    # The lineage incarnation that the operator's declaration supplied for the
+    # token's timeline when the dependency was issued.  The token itself cannot
+    # tell two branches with one timeline, switch point and ancestry apart.
+    lineage: str
 
 
 @dataclass(frozen=True)
@@ -175,10 +179,10 @@ class _ApplicationSession:
                     raise Refusal("WRITE_FAILED")
                 session._phase("application_write", operation=operation, row=row)
 
-            result = session._capture_cycle(request, write)
+            result = session._capture_cycle(request, write, bind_lineage=True)
             if result.outcome != "EXACT":
                 return ApplicationCapture(result.outcome)
-            return ApplicationCapture("EXACT", _Dependency(result.token, self._issuer))
+            return ApplicationCapture("EXACT", _Dependency(result.token, self._issuer, result.lineage))
         except Refusal as error:
             return ApplicationCapture(error.outcome)
         except (psycopg2.Error, OSError):
@@ -216,7 +220,9 @@ class _ApplicationSession:
                 return ApplicationRead("UNSUPPORTED")
             if wait_ms is not None and (type(wait_ms) is not int or not 1 <= wait_ms <= MAX_WAIT_MS):
                 return ApplicationRead("UNSUPPORTED")
-            if not isinstance(dependency, _Dependency) or dependency.issuer is not self._issuer:
+            # A value without the binding to its issuing lineage is not a dependency.
+            if (not isinstance(dependency, _Dependency) or dependency.issuer is not self._issuer or
+                    not isinstance(dependency.lineage, str)):
                 return ApplicationRead("INVALID_TOKEN")
             try:
                 anchor = parse_exact_token(dependency.token)
@@ -224,7 +230,8 @@ class _ApplicationSession:
                 return ApplicationRead("INVALID_TOKEN")
             self._negotiate()
             cycle = self._session._read_cycle(anchor, lambda: self._snapshot(key, isolation),
-                                              wait_ms, confirm_divergence=True)
+                                              wait_ms, confirm_divergence=True,
+                                              issuing_lineage=dependency.lineage)
             if cycle.outcome != COVERED:
                 return ApplicationRead(cycle.outcome, revision=cycle.revision,
                                        validity=cycle.observation)

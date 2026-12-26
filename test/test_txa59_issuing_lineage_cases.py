@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT / "lab"))
 
 from test_txa27_overload import load_driver  # noqa: E402  (the psycopg2 stand-in loader)
 from test_txa59_issuing_lineage_audit import Group, audit  # noqa: E402  (the model of a run's evidence)
-from test_txa59_recorded_read import Evidence, Node, token  # noqa: E402
+from test_txa59_recorded_read import Answer, Evidence, Node, token  # noqa: E402
 
 from issuing_lineage_schedule import GROUPS, SEEDS, SENSITIVITY, plan  # noqa: E402
 
@@ -343,6 +343,221 @@ class ScenarioTests(unittest.TestCase):
         keys = cases.updated_keys(schedule)
         self.assertEqual(keys, sorted({read["key"] for read in schedule["reads"] if read["operation"] == "update"}))
         self.assertEqual(len(keys), 6)
+
+
+class Lab(Fixture):
+    """Records, beside the steps of a read, how a scenario builds its nodes."""
+
+    def __init__(self):
+        super().__init__()
+        self.path = Path("/nonexistent")
+
+    def started(self, step, name, *details):
+        self.log.append((step, name, *details))
+        return self.node(name)
+
+    def init_writer(self, name):
+        return self.started("init", name)
+
+    def backup(self, origin, name):
+        self.log.append(("backup", origin.name, name))
+        return name
+
+    def seal(self, node, archive, timeline, end):
+        self.log.append(("seal", node.name, archive.name, timeline, end))
+
+    def stop(self, node):
+        self.log.append(("stop", node.name))
+
+    def start(self, node):
+        self.log.append(("start", node.name))
+
+    def ready(self, node):
+        self.log.append(("ready", node.name))
+
+    def promote_archive(self, base, name, archive, anchor):
+        return self.started("promote", name, base, archive.name, anchor.end)
+
+    def standby(self, base, name, upstream=None, start=True):
+        return self.started("standby", name, getattr(base, "name", base), upstream.name, start)
+
+    def copy_node(self, base, name):
+        return self.started("copy", name, base.name)
+
+
+class ScenarioOrderTests(unittest.TestCase):
+    """A scenario builds the two equal histories before it follows its schedule."""
+
+    def setUp(self):
+        self.fixture = Lab()
+        log = self.fixture.log
+
+        def equal_histories(fixture, first, second):
+            log.append(("equal", first, second))
+
+        patches = dict(
+            preload=lambda writer, schedule: log.append(("preload", writer.name)),
+            identity=lambda fixture, writer: writer.name,
+            equal_histories=equal_histories,
+            flushed=lambda node: 0x5000000,
+            advance=lambda node, end: log.append(("advance", node.name, end)))
+        for name, replacement in patches.items():
+            patcher = mock.patch.object(cases, name, replacement)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(cases.Lineages, "follow", lambda lineages, schedule: log.append(("follow",)))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_two_promotions_from_one_base_at_the_record_of_the_shared_dependency(self):
+        schedule = plan(SENSITIVITY, "siblings", 7)
+        shared = schedule["shared"]
+        cases.siblings(self.fixture, schedule)
+        self.assertEqual(self.fixture.log, [
+            ("init", "original"),
+            ("declare", "original", []),
+            ("backup", "original", "base"),
+            ("preload", "original"),
+            ("capture", "original", "common", "insert", shared["key"], shared["value"]),
+            ("seal", "original", "prefix", 1, END),
+            ("stop", "original"),
+            ("promote", "designated", "base", "prefix", END),
+            ("promote", "other-branch", "base", "prefix", END),
+            ("equal", "designated", "other-branch"),
+            ("backup", "designated", "reader-base"),
+            ("standby", "reader", "reader-base", "designated", True),
+            ("ready", "reader"),
+            ("backup", "other-branch", "sibling-reader-base"),
+            ("standby", "sibling-reader", "sibling-reader-base", "other-branch", True),
+            ("ready", "sibling-reader"),
+            ("follow",)])
+
+    def test_a_writer_restored_from_a_copy_that_misses_the_later_dependencies(self):
+        schedule = plan(SENSITIVITY, "restore", 7)
+        shared = schedule["shared"]
+        lost = [entry for entry in schedule["reads"] if entry["equal_history"] == 3]
+        cases.restore(self.fixture, schedule)
+        log = self.fixture.log
+        self.assertEqual(log[:8], [
+            ("init", "designated"),
+            ("declare", "designated", []),
+            ("preload", "designated"),
+            ("capture", "designated", "retained", "insert", shared["key"], shared["value"]),
+            # The copy is taken from the stopped writer, before the dependencies that it is to miss.
+            ("stop", "designated"),
+            ("copy", "restored", "designated"),
+            ("standby", "restored-reader", "restored", "restored", False),
+            ("start", "designated")])
+        issued = log[8:8 + 2 * len(lost)]
+        self.assertEqual(len(lost), 4)
+        self.assertEqual(issued[::2], [("advance", "designated", 0x5000000 + cases.LOST_GAP * cases.SEGMENT)] * 4)
+        self.assertEqual(issued[1::2], [("capture", "designated", entry["request"], entry["operation"],
+                                         entry["key"], entry["value"]) for entry in lost])
+        self.assertEqual(log[8 + 2 * len(lost):], [
+            ("stop", "designated"),
+            ("start", "restored"),
+            ("equal", "designated", "restored"),
+            ("start", "restored-reader"),
+            ("ready", "restored-reader"),
+            ("follow",)])
+
+
+class ObservationTests(unittest.TestCase):
+    """What the fixture requires and records about the nodes of a group."""
+
+    def patch(self, **patches):
+        for name, replacement in patches.items():
+            patcher = mock.patch.object(cases, name, replacement)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_equal_histories_are_required_and_recorded(self):
+        fixture = SimpleNamespace(evidence=Evidence())
+        first = dict(node="designated", system=7, database=5, timeline=2, history="1\t0/3000070\n")
+        cases.equal_histories(fixture, first, dict(first, node="other-branch"))
+        self.assertEqual(fixture.evidence.saved["equal-history"],
+                         [dict(histories=[first, dict(first, node="other-branch")])])
+        for field, other in (("system", 8), ("database", 6), ("timeline", 3), ("history", "")):
+            with self.subTest(field=field), self.assertRaisesRegex(RuntimeError, "BLOCKED: .*same history"):
+                cases.equal_histories(fixture, first, dict(first, node="other-branch", **{field: other}))
+        self.assertEqual(len(fixture.evidence.saved["equal-history"]), 1)
+
+    def test_the_identity_of_a_writer_is_what_a_declaration_and_a_token_carry(self):
+        authority = SimpleNamespace(system=7, database=5, history=SimpleNamespace(tli=2))
+        fixture = SimpleNamespace(authority=lambda writer, readers: authority)
+        asked = []
+        self.patch(history_bytes=lambda directory, timeline: asked.append((directory, timeline)) or b"1\t0/3000070\n")
+        writer = Node("designated")
+        self.assertEqual(cases.identity(fixture, writer), dict(node="designated", system=7, database=5, timeline=2,
+                                                               history="1\t0/3000070\n"))
+        self.assertEqual(asked, [(writer.data / "pg_wal", 2)])
+
+    def test_the_rows_of_the_scheduled_updates_are_inserted_before_the_histories_separate(self):
+        schedule = plan(SENSITIVITY, "siblings", 7)
+        sent = []
+        self.patch(query=lambda conn, sql, *parameters: sent.append((conn.name, parameters)))
+        cases.preload(Node("original"), schedule)
+        self.assertEqual(sent, [("original", (cases.PRELOADED, cases.updated_keys(schedule)))])
+
+    def test_a_paused_read_node_has_received_the_dependency_and_has_not_replayed_it(self):
+        reader = Node("reader")
+        waited = []
+
+        def wait(node, predicate, description, timeout=45):
+            waited.append(predicate(node))
+
+        fixture = SimpleNamespace(wait=wait)
+        for received, replayed, passes in ((END, END - 8, True), (END + 8, END - 8, True), (END, END, False)):
+            self.patch(value=lambda conn, sql, *parameters, received=received: f"0/{received:X}",
+                       observe=lambda node, conn, replayed=replayed: SimpleNamespace(
+                           completed=SimpleNamespace(end=replayed)))
+            with self.subTest(received=received, replayed=replayed):
+                if passes:
+                    cases.held_behind(fixture, reader, END, "case")
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "BLOCKED: case: paused replay passed"):
+                        cases.held_behind(fixture, reader, END, "case")
+                self.assertIs(waited[-1], True)
+        # The wait goes on while the node has received less than the dependency, or nothing.
+        for received in (None, f"0/{END - 8:X}"):
+            self.patch(value=lambda conn, sql, *parameters, received=received: received)
+            with contextlib.suppress(RuntimeError):
+                cases.held_behind(fixture, reader, END, "case")
+            self.assertFalse(waited[-1])
+
+    def observed(self, status):
+        """holding() on one primary and one standby; the transaction status is an answer or an error."""
+        nodes = dict(designated=Node("designated"), reader=Node("reader"))
+        fixture = SimpleNamespace(running=nodes, row=lambda conn, key: [[key, conn.name]])
+        record = Answer("VERIFIED")
+
+        def value(conn, sql, *parameters):
+            if "pg_is_in_recovery" in sql:
+                return conn.name == "reader"
+            if "pg_xact_status" in sql:
+                if isinstance(status, Exception):
+                    raise status
+                return status
+            return "0/3002000" if "replay" in sql else "0/3003000"
+
+        self.patch(value=value, record_verified=lambda conn, anchor: record)
+        return cases.holding(fixture, SimpleNamespace(token=token("dependency")), 4711)
+
+    def test_every_running_node_is_observed_at_the_dependency(self):
+        nodes = self.observed("committed")
+        self.assertEqual(sorted(nodes), ["designated", "reader"])
+        self.assertEqual(nodes["reader"], dict(recovery=True, position=0x3002000, row=[[4711, "reader"]],
+                                               xact="committed", record=dict(outcome="VERIFIED", rows=None,
+                                                                             revision=None, validity=None)))
+        self.assertEqual((nodes["designated"]["recovery"], nodes["designated"]["position"]), (False, 0x3003000))
+
+    def test_a_transaction_id_that_a_node_has_not_assigned_is_no_status(self):
+        def error(code):
+            return type("ScriptedError", (cases.psycopg2.Error,), {"pgcode": code})("scripted")
+
+        self.assertEqual({node["xact"] for node in self.observed(error("22023")).values()}, {None})
+        with self.assertRaises(cases.psycopg2.Error):
+            self.observed(error("42501"))
 
 
 class DriverTests(unittest.TestCase):

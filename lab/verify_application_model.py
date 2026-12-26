@@ -17,6 +17,8 @@ POSITIVE = (
     ("abstract-straddling", "NoStraddling"),
     ("in-flight-refusal", "NoInFlightRefusal"), ("read-committed", "NoRC"),
     ("repeatable-read", "NoRR"),
+    # A token of each of two promotions from one record: the designated branch and its sibling.
+    ("new-branch", "NoNewBranch"), ("sibling-refusal", "NoSiblingRefusal"),
 )
 CASES = (("application-proof", "proof", SAFETY, None),) + tuple(
     (name, "proof", (predicate,), predicate) for name, predicate in POSITIVE
@@ -24,6 +26,9 @@ CASES = (("application-proof", "proof", SAFETY, None),) + tuple(
     ("early-snapshot-comparison", "earlySnapshot", ("NoEarlyCounterexample",), "NoEarlyCounterexample"),
     ("completed-replay-comparison", "completedOnly", ("NoCompletedCounterexample",), "NoCompletedCounterexample"),
     ("numeric-comparison", "numeric", ("NoNumericCounterexample",), "NoNumericCounterexample"),
+    # Without the comparison of the issuing lineage the sibling's token breaks the safety invariant.
+    ("unbound-lineage-comparison", "unbound", ("NoSiblingCounterexample",), "NoSiblingCounterexample"),
+    ("unbound-snapshot-safety", "unbound", ("SnapshotSafety",), "SnapshotSafety"),
 )
 
 

@@ -666,10 +666,13 @@ holds.
 A waiting read waits for replay only where its dependency is issued during
 the group. A dependency issued before the reads begin has been replayed
 when its reads start. The suite is scoped to the bounded application
-profile and its one lookup, the stock build and these fixtures. The earlier
-schedule of the same inputs, run on the client before the binding, is kept
-so that the evidence of that run can be audited again. The suite does not
-run it.
+profile and its one lookup, the stock build and these fixtures. It does not
+cover a forged dependency: the profile trusts the origin of a dependency as
+before. It does not cover a clone that answers at the address of a
+designated node, a failover system in the place of the operator, or any
+route other than a direct connection. The earlier schedule of the same
+inputs, run on the client before the binding, is kept so that the evidence
+of that run can be audited again. The suite does not run it.
 
 Set `STOCK_PG_CONFIG` and `TLA2TOOLS_JAR` as for the
 [application-table proof](#validate-txa-23) and choose a free block of 24

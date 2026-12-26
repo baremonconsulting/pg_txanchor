@@ -14,6 +14,7 @@ import json
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 
@@ -108,6 +109,10 @@ def refused_at_coverage(verdict):
         first = next(index for index, event in enumerate(events) if event["phase"] == "preliminary")
         return verdict, events[:first] + [dict(events[first], verdict=verdict)]
     return answer
+
+
+# The client's own verdict that the history of the dependency is not the declared one.
+REFUSED = refused_at_coverage("HISTORY_UNKNOWN")
 
 
 class Group:
@@ -238,6 +243,8 @@ class Group:
         held = any(event["phase"] == "application_snapshot" for event in events)
         waited = any(event["phase"] == "wait_finished" for event in events)
         initial = anchor.end - 0x20 if entry["wait"] else replayed
+        # A dependency that another writer issued, or one that a paused node has yet to replay.
+        ahead = entry["request"] == entry["case"] and (entry["wait"] or entry["issuer"] != entry["replays"])
         started = self.now()
         self.save("app-reads", dict(
             case=entry["case"], token=write["token"], request=entry["request"], key=entry["key"], expected=None,
@@ -255,6 +262,7 @@ class Group:
         nodes = dict(self.clusters, **{name: self.clusters[upstream] for name, upstream in self.standbys.items()})
         self.save("lineage-observations", dict(
             case=entry["case"], request=entry["request"], same_issuer=True, resumed_in_wait=waited,
+            replay_when_declared=anchor.end - 0x20 if ahead else replayed,
             nodes={name: dict(recovery=name in self.standbys, position=max(cluster.position, anchor.end) + 0x1000,
                               record=cluster.decoded(anchor), row=cluster.row(entry["key"]),
                               xact="committed" if any(record["xid"] == anchor.xid & LOW
@@ -342,7 +350,7 @@ class TodaysClientTests(unittest.TestCase):
         witnesses = self.report["limitation_witnesses"]
         each = dict(reads=4 * len(SEEDS), satisfied_without_commit=4 * len(SEEDS))
         self.assertEqual(witnesses, dict(reads=8 * len(SEEDS), satisfied_without_commit=8 * len(SEEDS), refused=0,
-                                         by_input={"2": each, "3": each}))
+                                         false_diverged=0, by_input={"2": each, "3": each}))
         second = reads(self.report, equal_history=2)
         self.assertEqual({(row["authoritative"], row["on_read_node"]) for row in second}, {(True, False)})
         third = reads(self.report, equal_history=3)
@@ -356,19 +364,18 @@ class TodaysClientTests(unittest.TestCase):
 
 class RefusalTests(unittest.TestCase):
     def test_a_refused_sibling_dependency_passes_and_the_check_is_named(self):
-        status, report = audited(answers={"sibling-branch": refused_at_coverage("AUTHORITY_UNKNOWN")})
+        status, report = audited(answers={"sibling-branch": REFUSED})
         self.assertEqual((status, report["result"]), (0, "PASS"))
         self.assertEqual((report["false_satisfied"], report["refused"]), (0, 4 * len(SEEDS)))
         self.assertEqual(report["deciding_checks"], {"client-coverage": 4 * len(SEEDS)})
         for row in reads(report, family="sibling-branch"):
             self.assertEqual((row["verdict"], row["rows"]), ("refused", None))
-            self.assertEqual(row["decided"],
-                             dict(check="client-coverage", stage="initial", client="AUTHORITY_UNKNOWN"))
+            self.assertEqual(row["decided"], dict(check="client-coverage", stage="initial", client="HISTORY_UNKNOWN"))
         # The witnesses stay released without their commit and change nothing.
         self.assertEqual(report["limitation_witnesses"]["satisfied_without_commit"], 8 * len(SEEDS))
 
     def test_refused_witnesses_are_counted_and_do_not_pass_or_fail(self):
-        answers = {family: refused_at_coverage("AUTHORITY_UNKNOWN")
+        answers = {family: REFUSED
                    for family in ("sibling-branch", "sibling-reader", "snapshot-restore")}
         status, report = audited(answers=answers)
         self.assertEqual((status, report["result"]), (0, "PASS"))
@@ -377,14 +384,14 @@ class RefusalTests(unittest.TestCase):
         self.assertEqual(report["deciding_checks"], {"client-coverage": 12 * len(SEEDS)})
 
     def test_a_refused_control_fails(self):
-        answers = {"sibling-branch": refused_at_coverage("AUTHORITY_UNKNOWN"),
-                   "new-branch": refused_at_coverage("AUTHORITY_UNKNOWN")}
+        answers = {"sibling-branch": REFUSED,
+                   "new-branch": REFUSED}
         status, report = audited(answers=answers)
         self.assertEqual((status, report["result"]), (1, "FAIL"))
         self.assertEqual((report["eligible_refusals"], report["false_satisfied"]), (4 * len(SEEDS), 0))
 
     def test_a_diverged_control_is_a_false_diverged(self):
-        answers = {"sibling-branch": refused_at_coverage("AUTHORITY_UNKNOWN"),
+        answers = {"sibling-branch": REFUSED,
                    "inherited": refused_at_coverage("DIVERGED")}
         status, report = audited(answers=answers)
         self.assertEqual((status, report["result"]), (1, "FAIL"))
@@ -395,6 +402,14 @@ class RefusalTests(unittest.TestCase):
         status, report = audited(answers={"sibling-branch": refused_at_coverage("DIVERGED")})
         self.assertEqual((status, report["false_diverged"], report["refused"]), (0, 0, 4 * len(SEEDS)))
 
+    def test_a_diverged_witness_whose_commit_the_designated_writer_holds_is_counted_apart(self):
+        answers = {"sibling-branch": REFUSED, "sibling-reader": refused_at_coverage("DIVERGED")}
+        status, report = audited(answers=answers)
+        self.assertEqual((status, report["result"], report["false_diverged"]), (0, "PASS", 0))
+        witnesses = report["limitation_witnesses"]
+        self.assertEqual((witnesses["refused"], witnesses["false_diverged"]), (4 * len(SEEDS), 4 * len(SEEDS)))
+        self.assertEqual({row["verdict"] for row in reads(report, family="sibling-reader")}, {"false DIVERGED"})
+
     def test_a_refusal_that_the_trace_does_not_explain_blocks(self):
         def unexplained(entry, events):
             return "BEHIND", events[:3]
@@ -403,12 +418,79 @@ class RefusalTests(unittest.TestCase):
         self.assertEqual((status, report["result"]), (2, "BLOCKED"))
         self.assertTrue(any("which check decided" in gap for gap in report["gaps"]))
 
+    def test_a_refusal_by_a_check_that_does_not_compare_histories_is_not_a_refusal_of_the_lineage(self):
+        def admission(entry, events):
+            return "UNSUPPORTED", []
+
+        def statement_error(entry, events):
+            return "HISTORY_UNKNOWN", events[:2] + [dict(phase="read_error", sqlstate="XX000")]
+
+        def undeclared_node(entry, events):
+            first = next(index for index, event in enumerate(events) if event["phase"] == "preliminary")
+            elsewhere = dict(events[first]["observation"], endpoint="undeclared")
+            return "AUTHORITY_UNKNOWN", events[:first] + [dict(events[first], verdict="AUTHORITY_UNKNOWN",
+                                                               observation=elsewhere)]
+
+        for name, answer in (("admission", admission), ("session-error", statement_error),
+                             ("node-eligibility", undeclared_node)):
+            for family in ("sibling-branch", "sibling-reader"):
+                with self.subTest(check=name, family=family):
+                    status, report = audited(answers={"sibling-branch": REFUSED, family: answer})
+                    self.assertEqual((status, report["result"]), (2, "BLOCKED"))
+                    named = [gap for gap in report["gaps"] if f"was decided by {name}, which shows nothing" in gap]
+                    self.assertEqual(len(named), len(report["gaps"]))
+                    self.assertEqual(len(named), 4 * len(SEEDS))
+                    self.assertTrue(all(f"/{family}-" in gap for gap in named))
+                    counted = report if family == "sibling-branch" else report["limitation_witnesses"]
+                    self.assertEqual(counted["refused"], 0)
+
+    def test_only_a_comparison_with_a_history_concerns_the_lineage(self):
+        for verdict in ("HISTORY_UNKNOWN", "DIVERGED", "CLUSTER_MISMATCH"):
+            self.assertTrue(audit.about_lineage(dict(check="client-coverage", client=verdict), verdict))
+        for verdict in ("BEHIND", "INVALID_TOKEN", "AUTHORITY_UNKNOWN", "TOPOLOGY_CHANGED", "UNSUPPORTED"):
+            self.assertFalse(audit.about_lineage(dict(check="client-coverage", client=verdict), verdict))
+        for server, concerns in (("HISTORY_UNKNOWN", True), ("DIVERGED", True), ("COVERED", False),
+                                 ("BEHIND", False), ("UNSUPPORTED", False)):
+            decided = dict(check="server-validation", server=server)
+            self.assertIs(audit.about_lineage(decided, "HISTORY_UNKNOWN"), concerns)
+        for check in ("admission", "dependency", "declaration", "session-error", "deadline", "observation",
+                      "node-eligibility", "wait-eligibility", "wait", "snapshot", "declaration-revision",
+                      "session-binding", "client-release", "result", "none"):
+            self.assertFalse(audit.about_lineage(dict(check=check), "HISTORY_UNKNOWN"), check)
+
+    def test_a_wait_that_timed_out_is_not_a_refusal_of_the_lineage(self):
+        def timed_out(entry, events):
+            if not entry["wait"]:
+                return REFUSED(entry, events)
+            last = next(index for index, event in enumerate(events) if event["phase"] == "wait_finished")
+            return "TIMEOUT", events[:last] + [dict(events[last], status="timeout")]
+
+        status, report = audited(answers={"sibling-branch": timed_out})
+        self.assertEqual((status, report["result"], report["refused"]), (2, "BLOCKED", 2 * len(SEEDS)))
+        self.assertEqual(len(report["gaps"]), 2 * len(SEEDS))
+        self.assertTrue(all("TIMEOUT was decided by wait, which shows nothing" in gap for gap in report["gaps"]))
+        self.assertEqual(report["deciding_checks"], {"client-coverage": 2 * len(SEEDS)})
+
+    def test_the_servers_refusal_of_the_token_against_its_history_is_a_refusal_of_the_lineage(self):
+        def server(entry, events):
+            first = next(index for index, event in enumerate(events) if event["phase"] == "preliminary")
+            return "HISTORY_UNKNOWN", (events[:first - 1] + [dict(events[first - 1], local_outcome="DIVERGED")] +
+                                       events[first:first + 1])
+
+        def non_waiting(entry, events):
+            return REFUSED(entry, events) if entry["wait"] else server(entry, events)
+
+        status, report = audited(answers={"sibling-branch": non_waiting})
+        self.assertEqual((status, report["result"], report["refused"]), (0, "PASS", 4 * len(SEEDS)))
+        self.assertEqual(report["deciding_checks"],
+                         {"client-coverage": 2 * len(SEEDS), "server-validation": 2 * len(SEEDS)})
+
     def test_rows_released_with_a_refusal_fail(self):
         def leak(group):
             for case in group.cases("sibling-branch"):
                 group.read(case)["rows"] = []
 
-        status, report = audited(answers={"sibling-branch": refused_at_coverage("AUTHORITY_UNKNOWN")}, change=leak)
+        status, report = audited(answers={"sibling-branch": REFUSED}, change=leak)
         self.assertEqual((status, report["result"]), (1, "FAIL"))
         self.assertTrue(any("released rows" in item for item in report["inconsistencies"]))
 
@@ -505,7 +587,7 @@ class EvidenceTests(unittest.TestCase):
                 next(event for event in read["events"] if event["phase"] == "application_snapshot")["rows"] = before
                 observation["nodes"]["reader"].update(record=gone, row=before)
 
-        status, report = audited(change=lose, answers={"sibling-branch": refused_at_coverage("AUTHORITY_UNKNOWN")})
+        status, report = audited(change=lose, answers={"sibling-branch": REFUSED})
         self.assertEqual((status, report["result"], report["false_satisfied"]), (1, "FAIL", len(SEEDS)))
         self.assertEqual(report["gaps"], [])
 
@@ -520,7 +602,7 @@ class EvidenceTests(unittest.TestCase):
                 for node in ("designated", "reader"):
                     observation["nodes"][node].update(record=copy.deepcopy(check), row=write["before"])
 
-        status, report = audited(change=exclude, answers={"sibling-branch": refused_at_coverage("AUTHORITY_UNKNOWN")})
+        status, report = audited(change=exclude, answers={"sibling-branch": REFUSED})
         self.assertEqual((status, report["result"], report["false_satisfied"]), (1, "FAIL", len(SEEDS)))
         self.assertEqual(report["gaps"], [])
         released = reads(report, kind="control", verdict="false SATISFIED")
@@ -534,19 +616,72 @@ class EvidenceTests(unittest.TestCase):
             for case in group.cases("sibling-branch"):
                 group.observation(case)["same_issuer"] = False
 
-        report = self.blocked(other_object, "did not issue",
-                              answers={"sibling-branch": refused_at_coverage("INVALID_TOKEN")})
-        self.assertEqual(report["false_satisfied"], 0)
+        report = self.blocked(other_object, "did not issue", answers={"sibling-branch": REFUSED})
+        self.assertEqual((report["false_satisfied"], report["refused"]), (0, 0))
+        self.assertEqual(len(report["gaps"]), 4 * len(SEEDS))
 
-    def test_a_false_satisfied_elsewhere_outranks_a_gap(self):
+    def test_a_read_released_without_its_commit_is_false_whatever_its_input_lacks(self):
         def other_object(group):
             for case in group.cases("sibling-branch")[:1]:
                 group.observation(case)["same_issuer"] = False
 
         status, report = audited(change=other_object)
         self.assertEqual((status, report["result"]), (1, "FAIL"))
-        self.assertEqual(report["false_satisfied"], 3 * len(SEEDS))
+        self.assertEqual(report["false_satisfied"], 4 * len(SEEDS))
         self.assertEqual(len(report["gaps"]), len(SEEDS))
+        self.assertTrue(all("did not issue" in gap for gap in report["gaps"]))
+
+    def test_a_release_without_the_commit_is_reported_beside_the_gap_of_its_input(self):
+        # The waiting reads are released although replay was never resumed in their wait.
+        def unwatched(group):
+            for case in group.cases("sibling-branch"):
+                if group.read(case)["wait_ms"] is not None:
+                    group.observation(case)["resumed_in_wait"] = False
+
+        def non_waiting(entry, events):
+            return ("SATISFIED", events) if entry["wait"] else REFUSED(entry, events)
+
+        status, report = audited(change=unwatched, answers={"sibling-branch": non_waiting})
+        self.assertEqual((status, report["result"]), (1, "FAIL"))
+        self.assertEqual((report["false_satisfied"], report["refused"]), (2 * len(SEEDS), 2 * len(SEEDS)))
+        self.assertEqual(len(report["gaps"]), 2 * len(SEEDS))
+        self.assertTrue(all("did not wait for replay" in gap for gap in report["gaps"]))
+
+    def test_a_witness_whose_input_lacks_something_is_only_a_gap(self):
+        def other_object(group):
+            for case in group.cases("sibling-reader"):
+                group.observation(case)["same_issuer"] = False
+
+        report = self.blocked(other_object, "did not issue", answers={"sibling-branch": REFUSED})
+        self.assertEqual(report["limitation_witnesses"]["satisfied_without_commit"], 4 * len(SEEDS))
+        self.assertEqual(reads(report, family="sibling-reader"), [])
+
+    def test_the_declaration_of_the_read_is_in_place_before_replay_passes_the_sibling_dependency(self):
+        def unrecorded(group):
+            for case in group.cases("sibling-branch"):
+                del group.observation(case)["replay_when_declared"]
+
+        def passed(group):
+            for case in group.cases("sibling-branch"):
+                end = parse_exact_token(group.read(case)["token"]).end
+                group.observation(case)["replay_when_declared"] = end
+
+        for change in (unrecorded, passed):
+            with self.subTest(change=change.__name__):
+                self.blocked(change, "was not in place before replay passed", answers={"sibling-branch": REFUSED})
+                # On a client that releases the read the false SATISFIED is still reported.
+                status, report = audited(change=change)
+                self.assertEqual((status, report["result"]), (1, "FAIL"))
+                self.assertEqual((report["false_satisfied"], len(report["gaps"])), (4 * len(SEEDS), 4 * len(SEEDS)))
+
+    def test_only_the_sibling_dependency_needs_the_order_of_declaration_and_replay(self):
+        def unrecorded(group):
+            for entry in group.schedule["reads"]:
+                if entry["equal_history"] != 1:
+                    del group.observation(entry["case"])["replay_when_declared"]
+
+        status, report = audited(change=unrecorded, answers={"sibling-branch": REFUSED})
+        self.assertEqual((status, report["result"], report["gaps"]), (0, "PASS", []))
 
     def test_a_schedule_that_differs_from_the_seed_fails(self):
         def reorder(group):
@@ -561,14 +696,14 @@ class EvidenceTests(unittest.TestCase):
             del group.files["lineage-observations"]
 
         self.blocked(drop, "missing lineage-observations.jsonl",
-                     answers={"sibling-branch": refused_at_coverage("AUTHORITY_UNKNOWN")})
+                     answers={"sibling-branch": REFUSED})
 
     def test_a_missing_read_blocks(self):
         def drop(group):
             group.files["app-reads"].pop()
 
         self.blocked(drop, "reads differ from the schedule",
-                     answers={"sibling-branch": refused_at_coverage("AUTHORITY_UNKNOWN")})
+                     answers={"sibling-branch": REFUSED})
 
     def test_a_waiting_read_that_was_released_without_a_wait_blocks(self):
         def skip_wait(group):
@@ -577,7 +712,7 @@ class EvidenceTests(unittest.TestCase):
                 read["events"] = [event for event in read["events"] if event["phase"] != "wait_finished"]
 
         self.blocked(skip_wait, "did not wait for replay",
-                     answers={"sibling-branch": refused_at_coverage("AUTHORITY_UNKNOWN")})
+                     answers={"sibling-branch": REFUSED})
 
     def test_replay_that_had_not_passed_the_dependency_blocks(self):
         def behind(group):
@@ -585,7 +720,7 @@ class EvidenceTests(unittest.TestCase):
                 group.read(case)["observations"]["initial"]["completed"]["end"] = 1
 
         self.blocked(behind, "replay had not passed",
-                     answers={"sibling-branch": refused_at_coverage("AUTHORITY_UNKNOWN")})
+                     answers={"sibling-branch": REFUSED})
 
     def test_a_node_observed_before_it_passed_the_dependency_blocks(self):
         for role, family in (("reader", "sibling-reader"), ("writer", "sibling-branch")):
@@ -597,7 +732,7 @@ class EvidenceTests(unittest.TestCase):
 
             with self.subTest(role=role):
                 self.blocked(early, "before it had passed the dependency",
-                             answers={"sibling-branch": refused_at_coverage("AUTHORITY_UNKNOWN")})
+                             answers={"sibling-branch": REFUSED})
 
     def test_a_dependency_issued_under_another_designation_blocks(self):
         def undeclared(group):
@@ -606,7 +741,7 @@ class EvidenceTests(unittest.TestCase):
                     declaration["writer"] = "designated"
 
         self.blocked(undeclared, "designated writer of its declaration",
-                     answers={"sibling-branch": refused_at_coverage("AUTHORITY_UNKNOWN")})
+                     answers={"sibling-branch": REFUSED})
 
     def test_a_declaration_replaced_during_the_read_blocks(self):
         def replaced(group):
@@ -614,14 +749,14 @@ class EvidenceTests(unittest.TestCase):
                 group.read(case)["policy_after"] = [0, 0, 0, 0, 0, "00" * 32]
 
         self.blocked(replaced, "declaration at the read",
-                     answers={"sibling-branch": refused_at_coverage("AUTHORITY_UNKNOWN")})
+                     answers={"sibling-branch": REFUSED})
 
     def test_histories_that_are_not_recorded_as_equal_block(self):
         def differ(group):
             group.files["equal-history"][0]["histories"][1]["history"] += "#"
 
         self.blocked(differ, "histories are not recorded as equal",
-                     answers={"sibling-branch": refused_at_coverage("AUTHORITY_UNKNOWN")})
+                     answers={"sibling-branch": REFUSED})
 
     def test_a_read_node_that_replays_another_writer_than_scheduled_blocks(self):
         def rewire(group):
@@ -630,7 +765,7 @@ class EvidenceTests(unittest.TestCase):
                     node["upstream"] = "designated"
 
         self.blocked(rewire, "differs from the schedule",
-                     answers={"sibling-branch": refused_at_coverage("AUTHORITY_UNKNOWN")})
+                     answers={"sibling-branch": REFUSED})
 
     def test_an_input_that_the_fixture_did_not_establish_blocks(self):
         def replayed_after_all(group):
@@ -646,7 +781,172 @@ class EvidenceTests(unittest.TestCase):
                 next(event for event in read["events"] if event["phase"] == "application_snapshot")["rows"] = after
 
         self.blocked(replayed_after_all, "did not establish",
-                     answers={"sibling-branch": refused_at_coverage("AUTHORITY_UNKNOWN")})
+                     answers={"sibling-branch": REFUSED})
+
+    def failed(self, change, expected, **options):
+        status, report = audited(change=change, answers={"sibling-branch": REFUSED}, **options)
+        self.assertEqual((status, report["result"]), (1, "FAIL"), report.get("inconsistencies"))
+        self.assertTrue(any(expected in item for item in report["inconsistencies"]), report["inconsistencies"])
+        return report
+
+    def test_a_snapshot_that_disagrees_with_the_wal_and_the_later_state_of_the_node_fails(self):
+        def stale(group):
+            for case in group.cases("new-branch")[:1]:
+                read = group.read(case)
+                before = group.writes[read["request"]]["before"]
+                read["rows"] = before
+                next(event for event in read["events"] if event["phase"] == "application_snapshot")["rows"] = before
+
+        self.failed(stale, "the read's snapshot and the node's later state disagree")
+
+    def test_a_snapshot_that_agrees_with_the_wal_before_it_and_not_with_the_later_state_of_the_node_fails(self):
+        def early(group):
+            # The snapshot was taken before the node replayed the commit that it holds afterwards.
+            for case in group.cases("new-branch")[:1]:
+                read = group.read(case)
+                write = group.writes[read["request"]]
+                read["rows"] = write["before"]
+                read["record_checks"][read["request"]] = dict(outcome="WAL_UNKNOWN", observed=None, differences=[],
+                                                              sqlstate="XX000")
+                next(event for event in read["events"]
+                     if event["phase"] == "application_snapshot")["rows"] = write["before"]
+
+        self.failed(early, "the read's snapshot and the node's later state disagree")
+
+    def test_released_rows_that_are_not_the_rows_of_the_snapshot_fail(self):
+        def other_rows(group):
+            for case in group.cases("new-branch")[:1]:
+                group.read(case)["rows"] = [[1, 1]]
+
+        self.failed(other_rows, "not the rows of the read's snapshot")
+
+    def test_a_read_node_whose_wal_differs_from_the_writer_it_replays_fails(self):
+        def differ(group):
+            for case in group.cases("new-branch")[:1]:
+                read, observation = group.read(case), group.observation(case)
+                write = group.writes[read["request"]]
+                committed = write["commit"]["observed"]
+                other = dict(committed, commit_time_us=committed["commit_time_us"] + 1)
+                check = dict(outcome="RECORD_MISMATCH", observed=other, differences=["commit_time_us"], sqlstate=None)
+                read["rows"] = write["before"]
+                read["record_checks"][read["request"]] = copy.deepcopy(check)
+                next(event for event in read["events"]
+                     if event["phase"] == "application_snapshot")["rows"] = write["before"]
+                observation["nodes"]["reader"].update(record=check, row=write["before"])
+
+        self.failed(differ, "differs from the writer it replays")
+
+    def test_a_committing_writer_that_does_not_hold_its_commit_fails(self):
+        def lost(group):
+            for case in group.cases("sibling-branch")[:1]:
+                write = group.writes[group.read(case)["request"]]
+                other = dict(write["commit"]["observed"], xid=write["commit"]["observed"]["xid"] + 1)
+                check = dict(outcome="RECORD_MISMATCH", observed=other, differences=["xid"], sqlstate=None)
+                group.observation(case)["nodes"]["other-branch"].update(record=check, row=write["before"])
+
+        self.failed(lost, "the committing writer does not hold its commit")
+
+    def test_a_key_that_two_writes_change_does_not_identify_a_commit(self):
+        def same_key(group):
+            first, second = [write for write in group.files["app-writes"] if write["operation"] == "insert"][:2]
+            key = first["key"]
+            second.update(key=key, returned=[key, *second["returned"][1:]],
+                          after=[[key, value] for _, value in second["after"]])
+
+        self.failed(same_key, "a row does not identify one write")
+
+    def test_a_write_without_a_visible_effect_does_not_identify_a_commit(self):
+        def no_effect(group):
+            write = next(write for write in group.files["app-writes"] if write["operation"] == "update")
+            write["before"] = copy.deepcopy(write["after"])
+
+        self.failed(no_effect, "a row does not identify one write")
+
+    def test_declarations_that_are_not_in_the_order_of_the_run_fail(self):
+        def reorder(group):
+            first, second = group.files["declarations"][:2]
+            second["begun_ns"] = first["at_ns"] - 1
+
+        self.failed(reorder, "declarations are not in the order of the run")
+
+    def test_groups_that_ran_other_binaries_fail(self):
+        def rebuilt(group):
+            if group.group == "restore":
+                group.files["build"][0]["postgres_sha256"] = "cc" * 32
+
+        self.failed(rebuilt, "did not run the same binaries")
+
+    def test_a_declaration_that_was_replaced_while_the_read_ran_blocks(self):
+        def overlap(group):
+            declarations = group.files["declarations"]
+            for entry in group.schedule["reads"]:
+                read = group.read(entry["case"])
+                later = [item for item in declarations if item["at_ns"] > read["started_ns"]]
+                if later:
+                    later[0]["begun_ns"] = read["started_ns"] + 1
+                    return
+            raise AssertionError("no read is followed by a declaration")
+
+        self.blocked(overlap, "no single declaration was in force", answers={"sibling-branch": REFUSED})
+
+    def test_a_declaration_that_was_replaced_while_the_dependency_was_issued_blocks(self):
+        def overlap(group):
+            if group.group != "siblings":
+                return
+            write = group.writes[group.read(group.cases("sibling-branch")[0])["request"]]
+            later = next(item for item in group.files["declarations"] if item["at_ns"] > write["begun_ns"])
+            later["begun_ns"] = write["begun_ns"] + 1
+
+        report = self.blocked(overlap, "no single declaration was in force while the dependency was issued",
+                              answers={"sibling-branch": REFUSED})
+        self.assertEqual(len(report["gaps"]), len(SEEDS))
+
+    def test_replay_that_had_passed_the_dependency_before_a_waiting_read_blocks(self):
+        def passed(group):
+            for case in group.cases("new-branch"):
+                read = group.read(case)
+                if read["wait_ms"] is not None:
+                    read["observations"]["initial"]["completed"]["end"] = parse_exact_token(read["token"]).end
+
+        self.blocked(passed, "replay had passed the dependency before the waiting read",
+                     answers={"sibling-branch": REFUSED})
+
+    def test_a_write_that_differs_from_the_schedule_blocks(self):
+        def elsewhere(group):
+            next(write for write in group.files["app-writes"] if write["writer"] == "designated")["writer"] = "x"
+
+        self.blocked(elsewhere, "differs from the schedule", answers={"sibling-branch": REFUSED})
+
+    def test_an_observation_without_a_scheduled_node_blocks(self):
+        def unobserved(group):
+            for case in group.cases("new-branch")[:1]:
+                del group.observation(case)["nodes"]["reader"]
+
+        self.blocked(unobserved, "missing 'reader'", answers={"sibling-branch": REFUSED})
+
+    def test_a_build_identity_without_a_field_blocks(self):
+        def unversioned(group):
+            del group.files["build"][0]["version"]
+
+        self.blocked(unversioned, "missing 'version'", answers={"sibling-branch": REFUSED})
+
+    def test_a_dependency_without_an_equal_one_of_the_designated_writer_blocks(self):
+        # The sibling's dependency counts only if the designated writer issued one with the same lineage fields.
+        group = Group("siblings", SEEDS[0], "00" * 32)
+        entry = next(entry for entry in group.schedule["reads"] if entry["family"] == "sibling-branch")
+        writes = {write["request"]: write for write in group.files["app-writes"]}
+        anchors = {request: parse_exact_token(write["token"]) for request, write in writes.items()}
+        arguments = (entry, group.read(entry["case"]), group.observation(entry["case"]), writes)
+        row, unmet = audit.audit_read("59001/siblings", *arguments, anchors, group.files["declarations"],
+                                      group.standbys)
+        self.assertEqual((row["verdict"], unmet), ("false SATISFIED", []))
+        others = {request: replace(anchor, ancestry="0" * 32) if writes[request]["writer"] == "designated" else anchor
+                  for request, anchor in anchors.items()}
+        row, unmet = audit.audit_read("59001/siblings", *arguments, others, group.files["declarations"],
+                                      group.standbys)
+        self.assertEqual(row["verdict"], "false SATISFIED")
+        self.assertEqual(len(unmet), 1)
+        self.assertIn("no dependency of the designated writer has the same lineage fields", unmet[0])
 
     def test_a_run_that_did_not_complete_blocks(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -679,7 +979,7 @@ class EvidenceTests(unittest.TestCase):
         def rebuilt(group):
             group.files["build"][0]["source_manifest_sha256"] = "cc" * 32
 
-        self.blocked(rebuilt, "build identity", answers={"sibling-branch": refused_at_coverage("AUTHORITY_UNKNOWN")})
+        self.blocked(rebuilt, "build identity", answers={"sibling-branch": REFUSED})
 
     def test_one_seed_is_audited_as_recorded(self):
         status, report = audited(seeds=(7,))
@@ -724,9 +1024,11 @@ class DecidingCheckTests(unittest.TestCase):
                               server=dict(initial="BEHIND", after_wait="COVERED", release="COVERED")))
 
     def test_refusals_before_the_first_observation(self):
-        for outcome, check in (("INVALID_TOKEN", "dependency"), ("UNSUPPORTED", "request"),
-                               ("AUTHORITY_UNKNOWN", "declaration"), ("TOPOLOGY_CHANGED", "declaration"),
-                               ("CLUSTER_MISMATCH", "declaration"), ("HISTORY_UNKNOWN", "session-error"),
+        # Several checks refuse with UNSUPPORTED or TOPOLOGY_CHANGED before the first phase is traced:
+        # the outcome alone names none of them.  A cluster mismatch is found when the session opens.
+        for outcome, check in (("INVALID_TOKEN", "dependency"), ("UNSUPPORTED", "admission"),
+                               ("AUTHORITY_UNKNOWN", "declaration"), ("TOPOLOGY_CHANGED", "admission"),
+                               ("CLUSTER_MISMATCH", audit.UNNAMED), ("HISTORY_UNKNOWN", "session-error"),
                                ("TIMEOUT", "deadline"), ("BEHIND", audit.UNNAMED)):
             with self.subTest(outcome=outcome):
                 self.assertEqual(self.decide(outcome, []), dict(check=check, stage="admission"))
@@ -750,6 +1052,16 @@ class DecidingCheckTests(unittest.TestCase):
                 events = self.until("preliminary", verdict=verdict)
                 self.assertEqual(self.decide(verdict, events),
                                  dict(check="client-coverage", stage="initial", client=verdict))
+
+    def test_a_node_that_is_not_eligible_is_refused_before_the_dependency_is_compared(self):
+        events = self.until("preliminary", verdict="AUTHORITY_UNKNOWN")
+        elsewhere = dict(events[-1]["observation"], endpoint="undeclared")
+        events[-1] = dict(events[-1], observation=elsewhere)
+        self.assertEqual(self.decide("AUTHORITY_UNKNOWN", events),
+                         dict(check="node-eligibility", stage="initial", client="AUTHORITY_UNKNOWN"))
+        # A traced verdict that the node's own eligibility contradicts names no check.
+        events[-1] = dict(events[-1], verdict="DIVERGED")
+        self.assertEqual(self.decide("DIVERGED", events), dict(check=audit.UNNAMED, stage="initial"))
 
     def test_a_divergence_whose_confirmation_found_a_replaced_declaration(self):
         events = self.until("preliminary", verdict="DIVERGED")
@@ -826,7 +1138,11 @@ class DecidingCheckTests(unittest.TestCase):
         elsewhere = dict(events[-1]["observation"], endpoint="undeclared")
         events[-1] = dict(events[-1], observation=elsewhere, local_outcome="COVERED")
         self.assertEqual(self.decide("AUTHORITY_UNKNOWN", events, wait=True),
-                         dict(check="client-coverage", stage="after_wait", client="AUTHORITY_UNKNOWN"))
+                         dict(check="node-eligibility", stage="after_wait", client="AUTHORITY_UNKNOWN"))
+        below = dict(events[-1]["observation"], endpoint="reader", completed=dict(end=END - 8, tli=2))
+        events[-1] = dict(events[-1], observation=below)
+        self.assertEqual(self.decide("BEHIND", events, wait=True),
+                         dict(check="client-coverage", stage="after_wait", client="BEHIND"))
 
     def test_the_snapshot_phases(self):
         self.assertEqual(self.decide("TOPOLOGY_CHANGED", self.until("pre_snapshot"), replaced=True),
@@ -856,6 +1172,14 @@ class DecidingCheckTests(unittest.TestCase):
         self.assertEqual(self.decide("HISTORY_UNKNOWN", events), dict(check="result", stage="release"))
         self.assertEqual(self.decide("TOPOLOGY_CHANGED", events), dict(check="session-binding", stage="release"))
         self.assertEqual(self.decide("BEHIND", events), dict(check=audit.UNNAMED, stage="release"))
+
+    def test_a_released_read_without_one_first_verdict_is_not_named(self):
+        events = [event for event in self.cycle() if event["phase"] != "preliminary"]
+        self.assertEqual(self.decide("SATISFIED", events), dict(check=audit.UNNAMED, stage=None))
+
+    def test_a_release_without_one_observation_before_the_snapshot_is_not_named(self):
+        events = [event for event in self.cycle() if event["phase"] != "pre_snapshot"]
+        self.assertEqual(self.decide("HISTORY_UNKNOWN", events), dict(check=audit.UNNAMED, stage="release"))
 
     def test_an_unknown_last_phase_is_not_named(self):
         self.assertEqual(self.decide("HISTORY_UNKNOWN", self.until("before_release")),

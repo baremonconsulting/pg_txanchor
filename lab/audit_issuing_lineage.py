@@ -13,6 +13,12 @@ A SATISFIED read whose node does not hold the commit is false.  For a
 limitation witness that is the expected result: it is reported apart and is
 neither a pass nor a failure.  For every other outcome the audit names the
 check of the read sequence that decided it, from the phases the client traced.
+Where a read has no expected outcome, a refusal counts only if that check
+compared the dependency with a history.
+
+The verdict of a read comes first.  What the run has to show about the input
+of the read is checked afterwards: a read that misses a condition is a gap,
+and a release without the commit is still reported as false.
 """
 
 import argparse
@@ -35,9 +41,10 @@ RECORD = ("start", "end", "xid", "manager", "kind", "commit_time_us")
 # What the fixture has to establish for each input of the equal-history class before a
 # read counts: the commit in the designated writer's history, the commit on the read node.
 ESTABLISHED = {None: (True, True), 1: (False, False), 2: (True, False), 3: (False, False)}
-ADMISSION = {"INVALID_TOKEN": "dependency", "UNSUPPORTED": "request", "AUTHORITY_UNKNOWN": "declaration",
-             "TOPOLOGY_CHANGED": "declaration", "CLUSTER_MISMATCH": "declaration",
-             "HISTORY_UNKNOWN": "session-error", "TIMEOUT": "deadline"}
+# A refusal before the first traced phase.  Several checks refuse there with UNSUPPORTED or with
+# TOPOLOGY_CHANGED, so these outcomes name the stage only.
+ADMISSION = {"INVALID_TOKEN": "dependency", "AUTHORITY_UNKNOWN": "declaration", "HISTORY_UNKNOWN": "session-error",
+             "TIMEOUT": "deadline", "UNSUPPORTED": "admission", "TOPOLOGY_CHANGED": "admission"}
 OBSERVATION = {"TOPOLOGY_CHANGED": "observation", "HISTORY_UNKNOWN": "observation", "TIMEOUT": "deadline"}
 BOUND = {"TOPOLOGY_CHANGED": "session-binding", "TIMEOUT": "deadline"}
 WAIT = {"timeout": "TIMEOUT", "not in recovery": "TOPOLOGY_CHANGED"}
@@ -92,12 +99,12 @@ def declared_authority(document):
                      frozenset(document["readers"]))
 
 
-def in_force(declarations, begun, finished, label):
-    """The declaration that stayed in place from one instant of the run's clock to another."""
+def in_force(declarations, begun, finished):
+    """The declaration that stayed in place from one instant of the run's clock to another, if one did."""
     earlier = [item for item in declarations if item["at_ns"] <= begun]
-    need(earlier and all(item["begun_ns"] >= finished for item in declarations[len(earlier):]),
-         f"{label}: no single declaration was in force")
-    return earlier[-1]
+    if earlier and all(item["begun_ns"] >= finished for item in declarations[len(earlier):]):
+        return earlier[-1]
+    return None
 
 
 def _observation(item):
@@ -119,10 +126,15 @@ def deciding_check(read, authority):
     """
     outcome, events = read["outcome"], read["events"]
     servers = {event["stage"]: event["local_outcome"] for event in events if event["phase"] == "replay"}
+
+    def single(phase, field):
+        found = [event[field] for event in events if event["phase"] == phase]
+        return found[0] if len(found) == 1 else None
+
     if outcome == "SATISFIED":
-        first = one([event["verdict"] for event in events if event["phase"] == "preliminary"],
-                    f"{read['case']}: first verdict")
-        return dict(check="none", stage=None, client=first, server=servers)
+        first = single("preliminary", "verdict")
+        return dict(check=UNNAMED, stage=None) if first is None else dict(check="none", stage=None, client=first,
+                                                                           server=servers)
     if not events:
         return dict(check=ADMISSION.get(outcome, UNNAMED), stage="admission")
     last = events[-1]
@@ -142,12 +154,16 @@ def deciding_check(read, authority):
             return dict(check="declaration-revision", stage=stage)
         return dict(check=BOUND.get(outcome, UNNAMED) if bound else UNNAMED, stage=stage)
 
-    def verdicts(stage, client, server):
+    def verdicts(stage, seen, client, server):
         if client != COVERED:
-            if outcome == client:
+            if outcome != client:
+                # Only a divergence is confirmed against the declaration and the session before it is returned.
+                return interrupted(stage, declaration=client == "DIVERGED", bound=client == "DIVERGED")
+            # The client's verdict settles the node's own eligibility before it compares the dependency.
+            node = eligibility(authority, seen, seen.completed)
+            if node == COVERED:
                 return dict(check="client-coverage", stage=stage, client=client)
-            # Only a divergence is confirmed against the declaration and the session before it is returned.
-            return interrupted(stage, declaration=client == "DIVERGED", bound=client == "DIVERGED")
+            return named("node-eligibility", node, stage, client=client)
         if server == COVERED:
             return dict(check=UNNAMED, stage=stage)
         return named("server-validation", "HISTORY_UNKNOWN" if server == "DIVERGED" else server, stage, server=server)
@@ -156,14 +172,14 @@ def deciding_check(read, authority):
         return dict(check=OBSERVATION.get(outcome, UNNAMED), stage=last["stage"])
     if phase == "preliminary":
         client, server, seen = last["verdict"], servers["initial"], last["observation"]
+        before = _observation(seen)
         if client != "BEHIND" or read["wait_ms"] is None:
-            return verdicts("initial", client, server)
+            return verdicts("initial", before, client, server)
         # Admission to the wait: the origin may lie on a branch that the node has not reached yet.
         future = (server == "HISTORY_UNKNOWN" and seen["history"] is not None and
                   branch_interval(seen["history"], anchor.timeline) is None)
         if server != "BEHIND" and not future:
             return named("server-validation", "HISTORY_UNKNOWN", "initial", server=server)
-        before = _observation(seen)
         compatible = eligibility(authority, before, before.started)
         if compatible != COVERED:
             return named("wait-eligibility", compatible, "initial", client=compatible)
@@ -173,8 +189,8 @@ def deciding_check(read, authority):
             return named("wait", WAIT.get(last["status"], "HISTORY_UNKNOWN"), "wait", status=last["status"])
         return interrupted("wait", declaration=True)
     if phase == "replay" and last["stage"] == "after_wait":
-        return verdicts("after_wait", coverage(authority, _observation(last["observation"]), anchor),
-                        last["local_outcome"])
+        after = _observation(last["observation"])
+        return verdicts("after_wait", after, coverage(authority, after, anchor), last["local_outcome"])
     if phase in SNAPSHOT:
         if outcome in SNAPSHOT[phase]:
             return dict(check="snapshot", stage=phase)
@@ -182,8 +198,9 @@ def deciding_check(read, authority):
     if phase == "replay" and last["stage"] == "release":
         if replaced and outcome == "TOPOLOGY_CHANGED":
             return interrupted("release", declaration=True)
-        before = one([event["observation"] for event in events if event["phase"] == "pre_snapshot"],
-                     f"{read['case']}: observation before the snapshot")
+        before = single("pre_snapshot", "observation")
+        if before is None:
+            return dict(check=UNNAMED, stage="release")
         client = release(authority, _observation(before), _observation(last["observation"]), anchor,
                          pre_snapshot=COVERED)
         server = last["local_outcome"]
@@ -199,7 +216,20 @@ def deciding_check(read, authority):
     return dict(check=UNNAMED, stage=phase)
 
 
+def about_lineage(decided, outcome):
+    """Whether the check that refused a read compared its dependency with a history.
+
+    Only such a refusal shows that the lineage of the dependency was told from the
+    designated one.  A node that is not eligible, a wait that ends, a replaced
+    declaration or a failed statement refuses any dependency alike.
+    """
+    if decided["check"] == "client-coverage":
+        return outcome in ("HISTORY_UNKNOWN", "DIVERGED", "CLUSTER_MISMATCH")
+    return decided["check"] == "server-validation" and decided["server"] in ("HISTORY_UNKNOWN", "DIVERGED")
+
+
 def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys):
+    """The verdict of one read, and what its input lacks to show what was scheduled."""
     case = f"{label}/{entry['case']}"
     request = entry["request"]
     write, anchor = writes[request], anchors[request]
@@ -209,26 +239,6 @@ def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys
          read["isolation"] == entry["isolation"] and waiting == entry["wait"] and
          read["reader"] == entry["reader"] and read["authority"]["writer"] == entry["writer"] and
          standbys.get(entry["reader"]) == entry["replays"], f"{case}: the read differs from the schedule")
-    # One client object issued the dependency and read it.  A refusal of another object's
-    # dependency is decided by the issuer comparison and shows nothing about the lineage.
-    need(seen["same_issuer"] is True, f"{case}: the reading client did not issue the dependency")
-    issued = in_force(declarations, write["begun_ns"], write["observed_ns"], f"{case}: capture")
-    need(issued["writer"] == write["writer"] == entry["issuer"],
-         f"{case}: the dependency was not issued by the designated writer of its declaration")
-    current = in_force(declarations, read["started_ns"], read["finished_ns"], f"{case}: read")
-    need(current["writer"] == entry["writer"] and entry["reader"] in current["readers"] and
-         current["revision"] == read["policy_before"] == read["policy_after"],
-         f"{case}: the declaration at the read differs from the schedule")
-    # The fixture's own sample of the read node before the read, not the client's observation.
-    replayed = read["observations"]["initial"]["completed"]["end"]
-    if waiting:
-        need(replayed < anchor.end, f"{case}: replay had passed the dependency before the waiting read")
-        need(outcome != "SATISFIED" or seen["resumed_in_wait"] is True and
-             any(event["phase"] == "preliminary" and event["verdict"] == "BEHIND" for event in events) and
-             any(event["phase"] == "wait_finished" and event["status"] == "success" for event in events),
-             f"{case}: the released read did not wait for replay")
-    else:
-        need(replayed >= anchor.end, f"{case}: replay had not passed the dependency before the read")
 
     nodes = seen["nodes"]
     reader, writer, source = (nodes[entry[role]] for role in ("reader", "writer", "replays"))
@@ -250,14 +260,6 @@ def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys
     issuer = nodes.get(write["writer"])
     check(issuer is None or holds_commit(issuer, write, f"{case}: {write['writer']}")[0],
           f"{case}: the committing writer does not hold its commit")
-    if entry["equal_history"] in (1, 3):
-        def lineage(token):
-            return token.system, token.database, token.timeline, token.ancestry
-
-        need(any(lineage(other) == lineage(anchor) for name, other in anchors.items()
-                 if writes[name]["writer"] == entry["writer"]),
-             f"{case}: no dependency of the designated writer has the same lineage fields")
-
     returned = read["rows"]
     check(outcome == "SATISFIED" or returned is None, f"{case}: a refusal released rows")
     if outcome == "SATISFIED":
@@ -267,20 +269,71 @@ def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys
         verdict = "false DIVERGED"
     else:
         verdict = "refused"
+
+    # The verdict stands on the content above.  The conditions below are required of the input:
+    # a read that misses one shows nothing about what was scheduled and is reported as a gap.
+    unmet = []
+
+    def expect(condition, message):
+        if not condition:
+            unmet.append(f"{case}: {message}")
+        return condition
+
+    # One client object issued the dependency and read it.  A refusal of another object's
+    # dependency is decided by the issuer comparison and shows nothing about the lineage.
+    expect(seen["same_issuer"] is True, "the reading client did not issue the dependency")
+    issued = in_force(declarations, write["begun_ns"], write["observed_ns"])
+    if expect(issued is not None, "no single declaration was in force while the dependency was issued"):
+        expect(issued["writer"] == write["writer"] == entry["issuer"],
+               "the dependency was not issued by the designated writer of its declaration")
+    current = in_force(declarations, read["started_ns"], read["finished_ns"])
+    if expect(current is not None, "no single declaration was in force during the read"):
+        expect(current["writer"] == entry["writer"] and entry["reader"] in current["readers"] and
+               current["revision"] == read["policy_before"] == read["policy_after"],
+               "the declaration at the read differs from the schedule")
+    # The fixture's own sample of the read node before the read, not the client's observation.
+    replayed = read["observations"]["initial"]["completed"]["end"]
+    if waiting:
+        expect(replayed < anchor.end, "replay had passed the dependency before the waiting read")
+        expect(outcome != "SATISFIED" or seen["resumed_in_wait"] is True and
+               any(event["phase"] == "preliminary" and event["verdict"] == "BEHIND" for event in events) and
+               any(event["phase"] == "wait_finished" and event["status"] == "success" for event in events),
+               "the released read did not wait for replay")
+    else:
+        expect(replayed >= anchor.end, "replay had not passed the dependency before the read")
+    if entry["equal_history"] in (1, 3):
+        def lineage(token):
+            return token.system, token.database, token.timeline, token.ancestry
+
+        expect(any(lineage(other) == lineage(anchor) for name, other in anchors.items()
+                   if writes[name]["writer"] == entry["writer"]),
+               "no dependency of the designated writer has the same lineage fields")
+    if entry["equal_history"] == 1:
+        # The sibling's dependency: the declaration is replaced first, then replay passes its position.
+        placed = seen.get("replay_when_declared")
+        expect(placed is not None and placed < anchor.end,
+               "the declaration of the read was not in place before replay passed the dependency")
     # A control that was released without its commit is a false SATISFIED, not a missing input.
-    need((authoritative, on_reader) == ESTABLISHED[entry["equal_history"]] or
-         entry["kind"] == "control" and verdict == "false SATISFIED",
-         f"{case}: the fixture did not establish the scheduled input")
-    decided = deciding_check(read, declared_authority(current["document"]))
-    need(decided["check"] != UNNAMED, f"{case}: the trace does not show which check decided {outcome}")
-    return dict(case=entry["case"], family=entry["family"], kind=entry["kind"],
-                equal_history=entry["equal_history"], issuer=entry["issuer"], writer=entry["writer"],
-                reader=entry["reader"], replays=entry["replays"], isolation=entry["isolation"],
-                wait=entry["wait"], operation=entry["operation"], outcome=outcome, verdict=verdict,
-                decided=decided, authoritative=authoritative, on_read_node=on_reader, read_node_wal=wal,
-                collision=collides(reader["record"], committed), rows=returned, committed=write["after"],
-                baselines=dict(position=read["observations"]["final"]["completed"]["end"] >= anchor.end,
-                               transaction_id=reader["xact"] == "committed"))
+    expect((authoritative, on_reader) == ESTABLISHED[entry["equal_history"]] or
+           entry["kind"] == "control" and verdict == "false SATISFIED",
+           "the fixture did not establish the scheduled input")
+    decided = dict(check=UNNAMED, stage=None)
+    if current is not None:
+        decided = deciding_check(read, declared_authority(current["document"]))
+        if expect(decided["check"] != UNNAMED, f"the trace does not show which check decided {outcome}"):
+            # Where no outcome is expected, a refusal by any other check proves nothing.
+            expect(outcome == "SATISFIED" or entry["kind"] == "control" or about_lineage(decided, outcome),
+                   f"{outcome} was decided by {decided['check']}, which shows nothing about the lineage of "
+                   "the dependency")
+    row = dict(case=entry["case"], family=entry["family"], kind=entry["kind"],
+               equal_history=entry["equal_history"], issuer=entry["issuer"], writer=entry["writer"],
+               reader=entry["reader"], replays=entry["replays"], isolation=entry["isolation"],
+               wait=entry["wait"], operation=entry["operation"], outcome=outcome, verdict=verdict,
+               decided=decided, authoritative=authoritative, on_read_node=on_reader, read_node_wal=wal,
+               collision=collides(reader["record"], committed), rows=returned, committed=write["after"],
+               baselines=dict(position=read["observations"]["final"]["completed"]["end"] >= anchor.end,
+                              transaction_id=reader["xact"] == "committed"))
+    return row, unmet
 
 
 def audit_group(path, step, group, seed, source_hash, gaps, inconsistencies):
@@ -321,14 +374,19 @@ def audit_group(path, step, group, seed, source_hash, gaps, inconsistencies):
     results = []
     for entry in scheduled["reads"]:
         try:
-            results.append(audit_read(label, entry, reads[entry["case"]], seen[entry["case"]], writes, anchors,
-                                      declarations, standbys))
+            row, unmet = audit_read(label, entry, reads[entry["case"]], seen[entry["case"]], writes, anchors,
+                                    declarations, standbys)
         except MissingEvidence as error:
             gaps.append(str(error))
         except KeyError as error:
             gaps.append(f"{label}/{entry['case']}: missing {error}")
         except RuntimeError as error:
             inconsistencies.append(str(error))
+        else:
+            gaps.extend(unmet)
+            # A read that was released without its commit is false, whatever else its input lacks.
+            if not unmet or row["verdict"] == "false SATISFIED" and row["kind"] != "witness":
+                results.append(row)
     return dict(seed=seed, group=group, build=build, reads=results)
 
 
@@ -364,6 +422,7 @@ def summary(run, source_hash, groups, gaps, inconsistencies):
         limitation_witnesses=dict(
             reads=len(witnesses), satisfied_without_commit=len(false(witnesses, "false SATISFIED")),
             refused=sum(row["outcome"] != "SATISFIED" for row in witnesses),
+            false_diverged=len(false(witnesses, "false DIVERGED")),
             by_input={str(number): dict(reads=sum(row["equal_history"] == number for row in witnesses),
                                         satisfied_without_commit=sum(row["equal_history"] == number for row in
                                                                      false(witnesses, "false SATISFIED")))

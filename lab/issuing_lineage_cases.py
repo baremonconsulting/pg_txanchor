@@ -41,8 +41,6 @@ WAITING_SQL = """
 """
 
 
-
-
 def another(incarnation):
     """An incarnation that differs from the given one in its last digit."""
     return incarnation[:-1] + ("1" if incarnation[-1] == "0" else "0")

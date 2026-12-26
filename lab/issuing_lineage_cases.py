@@ -39,6 +39,11 @@ def flushed(node):
         return lsn(value(conn, FLUSH_SQL))
 
 
+def replayed(node):
+    with node.connection() as conn:
+        return observe(node, conn).completed.end
+
+
 def updated_keys(schedule):
     return sorted({entry["key"] for entry in schedule["reads"] if entry["operation"] == "update"})
 
@@ -180,13 +185,15 @@ class Lineages:
                 advance(self.nodes[entry["issuer"]], flushed(source))
             dependency = self.capture(entry)
         end = parse_exact_token(dependency.token).end
+        # The declaration of the read is replaced first; only then does replay pass the dependency.
+        self.designate(entry["writer"], reader)
+        declared_at = replayed(reader)
         if entry["issuer"] != entry["replays"]:
             advance(source, end)
         if entry["wait"]:
             held_behind(fixture, reader, end, entry["case"])
         else:
             fixture.await_replay(reader, end)
-        self.designate(entry["writer"], reader)
         options, resumed = dict(isolation=entry["isolation"]), []
         with ExitStack() as stack:
             if entry["wait"]:
@@ -198,6 +205,7 @@ class Lineages:
         fixture.evidence.save("lineage-observations", dict(
             case=entry["case"], request=entry["request"],
             same_issuer=dependency.issuer is fixture.app_client._issuer, resumed_in_wait=bool(resumed),
+            replay_when_declared=declared_at,
             nodes=holding(fixture, dependency, entry["key"]), at_ns=time.monotonic_ns()))
 
     def follow(self, schedule):

@@ -95,6 +95,7 @@ class ScheduledReadTests(unittest.TestCase):
             log.append(("read", writer.name, reader.name, case, dependency.token, key, expected, options))
 
         patches = dict(
+            replayed=lambda node: log.append(("sample", node.name)) or END - 0x20,
             advance=lambda node, end: log.append(("advance", node.name, end)),
             flushed=lambda node: {"designated": 0x5000000, "other-branch": 0x7000000}[node.name],
             held_behind=lambda fixture, reader, end, case: log.append(("behind", reader.name, end)),
@@ -115,25 +116,30 @@ class ScheduledReadTests(unittest.TestCase):
         self.assertEqual(log, [
             ("declare", "designated", ["reader"]),
             ("capture", "designated", "new-branch-rr", "update", 4711, 815),
+            ("sample", "reader"),
             ("replay", "reader", END),
             ("read", "designated", "reader", "new-branch-rr", token("new-branch-rr"), 4711, None,
              dict(isolation="repeatable read")),
             ("replay", "reader", END)])
 
     def test_a_dependency_of_the_other_writer_is_issued_ahead_and_passed_by_the_replayed_writer(self):
-        # Steps 1 to 5 of the sibling-branch input: issued under the declaration of the other
-        # branch, the declaration replaced, the designated branch moved past the token's end.
+        # Steps 2 to 5 of the sibling-branch input, in their order: issued under the declaration of
+        # the other branch; the declaration replaced; replay on the reader passes the token's end,
+        # for which the designated branch is moved past it; the dependency read.
         scheduled, log = self.run_read("sibling-branch", "sibling-branch-rr", issuer="other-branch")
         self.assertEqual(log, [
             ("advance", "other-branch", 0x5000000),
             ("declare", "other-branch", ["sibling-reader"]),
             ("capture", "other-branch", "sibling-branch-rr", "update", 4711, 815),
+            ("declare", "designated", ["reader"]),
+            ("sample", "reader"),
             ("advance", "designated", END),
             ("replay", "reader", END),
-            ("declare", "designated", ["reader"]),
             ("read", "designated", "reader", "sibling-branch-rr", token("sibling-branch-rr"), 4711, None,
              dict(isolation="repeatable read")),
             ("replay", "reader", END)])
+        row, = self.fixture.evidence.saved["lineage-observations"]
+        self.assertEqual(row["replay_when_declared"], END - 0x20)
 
     def test_a_waiting_read_finds_replay_paused_below_a_dependency_that_the_node_received(self):
         scheduled, log = self.run_read("sibling-branch", "sibling-branch-rr-wait", wait=True, issuer="other-branch")
@@ -142,9 +148,10 @@ class ScheduledReadTests(unittest.TestCase):
             ("advance", "other-branch", 0x5000000),
             ("declare", "other-branch", ["sibling-reader"]),
             ("capture", "other-branch", "sibling-branch-rr-wait", "update", 4711, 815),
+            ("declare", "designated", ["reader"]),
+            ("sample", "reader"),
             ("advance", "designated", END),
             ("behind", "reader", END),
-            ("declare", "designated", ["reader"]),
             ("watch", "reader"),
             ("read", "designated", "reader", "sibling-branch-rr-wait", token("sibling-branch-rr-wait"), 4711, None,
              dict(isolation="repeatable read", wait_ms=15000, handler="handler")),
@@ -168,9 +175,10 @@ class ScheduledReadTests(unittest.TestCase):
             ("advance", "designated", 0x7000000),
             ("declare", "designated", ["reader"]),
             ("capture", "designated", "sibling-reader-rr", "update", 4711, 815),
+            ("declare", "designated", ["reader", "sibling-reader"]),
+            ("sample", "sibling-reader"),
             ("advance", "other-branch", END),
             ("replay", "sibling-reader", END),
-            ("declare", "designated", ["reader", "sibling-reader"]),
             ("read", "designated", "sibling-reader", "sibling-reader-rr", token("sibling-reader-rr"), 4711, None,
              dict(isolation="repeatable read")),
             ("replay", "sibling-reader", END)])
@@ -182,7 +190,7 @@ class ScheduledReadTests(unittest.TestCase):
         for case in ("inherited-rc", "inherited-rr"):
             self.run_read("inherited", case, issuer="original", request="common")
         self.assertEqual([step[0] for step in self.fixture.log],
-                         ["advance", "replay", "read", "replay", "advance", "replay", "read", "replay"])
+                         ["sample", "advance", "replay", "read", "replay"] * 2)
         self.assertEqual({step[1:] for step in self.fixture.log if step[0] == "advance"}, {("designated", END)})
 
     def test_a_new_dependency_is_kept_for_the_next_read_of_its_request(self):

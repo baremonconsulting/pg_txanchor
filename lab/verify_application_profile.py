@@ -87,9 +87,11 @@ def read_case(fixture, writer, reader, case, dependency, key, expected="SATISFIE
                record_checks=record_checks, events=trace, timing=timeline_events,
                started_ns=started, finished_ns=finished, **asdict(result))
     fixture.evidence.save("app-reads", row)
-    require(result.outcome == expected, f"{case}: expected {expected}, got {result.outcome}")
+    # Without an expected outcome the read is only recorded: its own audit decides what it shows.
+    require(expected is None or result.outcome == expected, f"{case}: expected {expected}, got {result.outcome}")
     require(result.outcome == "SATISFIED" or result.rows is None, f"{case}: refusal released data")
-    fixture.evidence.status(case, outcome=result.outcome)
+    if expected is not None:
+        fixture.evidence.status(case, outcome=result.outcome)
     return row
 
 

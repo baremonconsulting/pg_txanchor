@@ -35,6 +35,8 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
+import psycopg2
+
 from capture_boundaries import configure
 from capture_oracle import Evidence, query, require, value
 from direct_authority import Refusal
@@ -99,6 +101,20 @@ def explained(case, cause, about):
     """The first line of the error behind a refusal, which must name what the case is about."""
     message = str(cause).strip().splitlines()[0] if cause is not None else ""
     require(about in message, f"{case}: the refusal does not name {about!r}: {message!r}")
+    return message
+
+
+def update_refused(case, error, version, previous):
+    """Judge an update of the extension in a session that had loaded the previous library.
+
+    The update script binds a function to a symbol that the loaded library does not have,
+    so the statement must fail, and the extension must keep the previous version.
+    """
+    require(error is not None, f"{case}: a session with the previous library updated the extension")
+    sqlstate = getattr(error, "pgcode", None)
+    require(sqlstate == "42883", f"{case}: the update failed with {sqlstate}: {error}")
+    message = explained(case, error, MISSING_SYMBOL)
+    require(version == previous, f"{case}: the failed update left version {version}")
     return message
 
 
@@ -393,15 +409,29 @@ class Run:
         held.autocommit = True
         # The identity statement calls validate(), which loads the library that the file is now.
         _send(held, IDENTITY_SQL)
-        # A package replaces the file by a new one of the same name; another session updates the catalogue.
-        shutil.copyfile(self.library, directory / "pg_txanchor.so.new")
-        os.replace(directory / "pg_txanchor.so.new", directory / "pg_txanchor.so")
+        with node.connection() as stale:
+            # The session of an administrator loads that library as well.
+            query(stale, "SELECT txanchor.capabilities()")
+            # A package replaces the file by a new one of the same name.
+            shutil.copyfile(self.library, directory / "pg_txanchor.so.new")
+            os.replace(directory / "pg_txanchor.so.new", directory / "pg_txanchor.so")
+            # The update needs a symbol of the new library, so this session cannot run it.
+            try:
+                query(stale, f"ALTER EXTENSION pg_txanchor UPDATE TO '{self.candidate}'")
+                error = None
+            except psycopg2.Error as failure:
+                error = failure
+            version = value(stale, "SELECT extversion FROM pg_extension WHERE extname = 'pg_txanchor'")
+            message = update_refused("old-library-in-session", error, version, self.previous)
+            self.evidence.save("sessions", dict(case="old-library-in-session", node=node.name, session="update",
+                                                sqlstate=error.pgcode, message=message, extension=version))
+        # Another session, which loads the new file, updates the catalogue.
         state = self.update(node)
         refusal = self.refused("old-library-in-session", node, "UNSUPPORTED:42883", MISSING_SYMBOL,
                                attempt=lambda: fixture.client._new_session(held, endpoint, declaration, True))
         # A new backend loads the new file.
         self.accepted("old-library-in-session", node)
-        self.passed("old-library-in-session", **refusal, other_session=state)
+        self.passed("old-library-in-session", **refusal, update_in_old_session=error.pgcode, other_session=state)
 
     def standbys(self, primary):
         """A primary of this version with a standby of each kind."""

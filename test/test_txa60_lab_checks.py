@@ -173,6 +173,25 @@ class NegotiationCheckTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "node-without-library: the refusal does not name"):
             checks.explained("node-without-library", None, 'could not access file "pg_txanchor"')
 
+    def test_an_update_in_a_session_with_the_previous_library_must_fail_and_change_nothing(self):
+        class Failure(Exception):
+            pgcode = "42883"
+
+        error = Failure('could not find function "pg_txanchor_negotiate_0_7" in file "/lib/pg_txanchor.so"\n')
+        case = "old-library-in-session"
+        self.assertEqual('could not find function "pg_txanchor_negotiate_0_7" in file "/lib/pg_txanchor.so"',
+                         checks.update_refused(case, error, "0.6.0", "0.6.0"))
+        with self.assertRaisesRegex(RuntimeError, "updated the extension"):
+            checks.update_refused(case, None, "0.7.0", "0.6.0")
+        with self.assertRaisesRegex(RuntimeError, "left version 0.7.0"):
+            checks.update_refused(case, error, "0.7.0", "0.6.0")
+        Failure.pgcode = "42501"
+        with self.assertRaisesRegex(RuntimeError, "failed with 42501"):
+            checks.update_refused(case, error, "0.6.0", "0.6.0")
+        Failure.pgcode = "42883"
+        with self.assertRaisesRegex(RuntimeError, "does not name"):
+            checks.update_refused(case, Failure("function txanchor.negotiate() does not exist"), "0.6.0", "0.6.0")
+
     def test_every_case_runs_with_an_older_installation_and_injection_points(self):
         self.assertEqual({}, checks.unavailable(old_installation=True, injection_points=True))
 

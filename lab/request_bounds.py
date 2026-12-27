@@ -1,0 +1,240 @@
+"""Bounds of a request that hold whatever the server does: one deadline, one watchdog thread per
+client, a finite number of connections to each target, and cancel requests that end.
+
+None of this belongs to the protected cycle.  The cycle decides; these bounds end what takes too long."""
+
+import math
+import os
+import threading
+import time
+from contextlib import contextmanager
+
+MAX_BUDGET_S = 3600
+HARD_GRACE_S = 1.0
+LINGER_S = 1.0
+
+
+class Deadline:
+    """The end-to-end time budget of one logical request.
+
+    The caller starts it when the request arrives and passes the same object to every session of the
+    request, so that it covers the reader queue, connection setup, the write, COMMIT, delivery, the
+    WAIT and the snapshot.  It counts on a monotonic clock."""
+
+    def __init__(self, seconds, *, clock=time.monotonic):
+        if type(seconds) not in (int, float) or not math.isfinite(seconds) or not 0 < seconds <= MAX_BUDGET_S:
+            raise ValueError(f"a budget is a positive number of seconds, at most {MAX_BUDGET_S}")
+        self._clock = clock
+        self.at = clock() + seconds
+
+    def remaining(self, grace=0.0):
+        """The seconds left until the deadline, or until `grace` seconds after it."""
+        return max(0.0, self.at + grace - self._clock())
+
+    def expired(self):
+        return self._clock() >= self.at
+
+
+def wait_budget(deadline, reserve_s, wait_ms):
+    """Milliseconds that a WAIT may take: what the caller asked for, but the reserve for the
+    statements after it stays.  None means that no time is left for a wait."""
+    left_ms = int((deadline.remaining() - reserve_s) * 1000)
+    return min(wait_ms, left_ms) if left_ms >= 1 else None
+
+
+class Watched:
+    """One running operation.  `expired` and `abandoned` say what the watchdog has done to it."""
+
+    def __init__(self, deadline, expire, abandon):
+        self.deadline = deadline
+        self.expired = self.abandoned = False
+        self._expire, self._abandon = expire, abandon
+
+    def _serve(self, grace_s, counters):
+        """Do what is due.  Return the seconds until the next action, None when nothing is left to do."""
+        if not self.expired:
+            left = self.deadline.remaining()
+            if left > 0:
+                return left
+            self.expired = True
+            self._act(self._expire, "expired", counters)
+        if not self.abandoned:
+            left = self.deadline.remaining(grace_s)
+            if left > 0:
+                return left
+            self.abandoned = True
+            self._act(self._abandon, "abandoned", counters)
+        return None
+
+    @staticmethod
+    def _act(action, name, counters):
+        try:
+            if action is not None:
+                action()
+        except Exception:  # an action that fails must not leave the other operations unwatched
+            name = "action_failed"
+        if counters is not None:
+            counters.add("deadline", name)
+
+
+class Watchdog:
+    """One thread that ends every operation of a client which outlives its deadline.
+
+    At the deadline it runs the `expire` action of the operation, `grace_s` later its `abandon`
+    action.  Actions must not block.  They run under the lock that an operation takes to leave, so
+    none of them can hit a later operation.  The thread starts with the first operation and ends by
+    itself when there was none for a while."""
+
+    def __init__(self, *, grace_s=HARD_GRACE_S, linger_s=LINGER_S, counters=None):
+        self._condition = threading.Condition(threading.Lock())
+        self._operations = set()
+        self._thread = None
+        self._wake_at = None
+        self._used = self._closed = False
+        self._grace, self._linger, self._counters = grace_s, linger_s, counters
+        self._process = os.getpid()
+
+    @contextmanager
+    def watch(self, deadline, *, expire=None, abandon=None):
+        operation = Watched(deadline, expire, abandon)
+        try:
+            self._enter(operation)
+            yield operation
+        finally:
+            with self._condition:
+                self._operations.discard(operation)
+                if self._closed and not self._operations:
+                    self._condition.notify_all()
+
+    def _enter(self, operation):
+        if os.getpid() != self._process:
+            raise RuntimeError("a client does not outlive a fork")
+        with self._condition:
+            if self._closed:
+                raise RuntimeError("the client is closed")
+            self._operations.add(operation)
+            self._used = True
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, name="txanchor-watchdog", daemon=True)
+                self._wake_at = None
+                self._thread.start()
+            elif self._wake_at is not None and time.monotonic() + operation.deadline.remaining() < self._wake_at:
+                self._condition.notify_all()
+
+    def _run(self):
+        with self._condition:
+            while True:
+                due = [left for left in (operation._serve(self._grace, self._counters)
+                                         for operation in tuple(self._operations)) if left is not None]
+                if not due:
+                    # An operation that still runs has been abandoned and needs this thread no more.
+                    if self._closed or not self._used:
+                        break
+                    self._used = False
+                delay = min(due + [self._linger])
+                self._wake_at = time.monotonic() + delay
+                self._condition.wait(delay)
+                self._wake_at = None
+            self._thread = None
+
+    def thread(self):
+        with self._condition:
+            return self._thread
+
+    def watched(self):
+        with self._condition:
+            return len(self._operations)
+
+    def close(self, timeout_s):
+        """Refuse new operations, serve the running ones, and wait for the thread to end.
+        Returns False when it still runs after `timeout_s`."""
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+            thread = self._thread
+        if thread is not None:
+            thread.join(timeout_s)
+            return not thread.is_alive()
+        return True
+
+
+class ConnectionBound:
+    """The most connections that a client has open to one target, cancel requests included.
+    Sessions leave the last `kept_for_cancel` places free."""
+
+    def __init__(self, limit, *, kept_for_cancel=2):
+        if type(limit) is not int or type(kept_for_cancel) is not int or not 0 <= kept_for_cancel < limit:
+            raise ValueError("the connection bound is a finite number that leaves room for a session")
+        self.limit, self._kept = limit, kept_for_cancel
+        self._lock = threading.Lock()
+        self._open = {}
+
+    def take(self, target, *, cancel=False):
+        with self._lock:
+            count = self._open.get(target, 0)
+            if count >= (self.limit if cancel else self.limit - self._kept):
+                return False
+            self._open[target] = count + 1
+            return True
+
+    def give_back(self, target):
+        with self._lock:
+            count = self._open.get(target, 0)
+            if count < 1:
+                raise RuntimeError("no connection to this target is counted")
+            self._open[target] = count - 1
+
+    def open(self, target):
+        with self._lock:
+            return self._open.get(target, 0)
+
+
+class Cancels:
+    """The cancel requests of one client.  Each runs in a thread of its own, holds a place in the
+    connection bound and is joined when the client closes.  A cancel is only a request: when it
+    fails or has no place, the operation still ends with its socket."""
+
+    def __init__(self, bound, counters):
+        self._bound, self._counters = bound, counters
+        self._lock = threading.Lock()
+        self._threads = set()
+
+    def start(self, target, send):
+        if not self._bound.take(target, cancel=True):
+            self._counters.add("deadline", "cancel_skipped")
+            return False
+        thread = threading.Thread(target=self._run, args=(target, send), name="txanchor-cancel", daemon=True)
+        with self._lock:
+            self._threads.add(thread)
+        try:
+            thread.start()
+        except BaseException:
+            self._leave(thread, target)
+            raise
+        return True
+
+    def _run(self, target, send):
+        try:
+            send()
+        except Exception:
+            self._counters.add("deadline", "cancel_failed")
+        finally:
+            self._leave(threading.current_thread(), target)
+
+    def _leave(self, thread, target):
+        self._bound.give_back(target)
+        with self._lock:
+            self._threads.discard(thread)
+
+    def running(self):
+        with self._lock:
+            return len(self._threads)
+
+    def join(self, timeout_s):
+        """Wait for the running cancels, `timeout_s` in all.  Returns False when one still runs."""
+        limit = time.monotonic() + timeout_s
+        with self._lock:
+            threads = tuple(self._threads)
+        for thread in threads:
+            thread.join(max(0.0, limit - time.monotonic()))
+        return self.running() == 0

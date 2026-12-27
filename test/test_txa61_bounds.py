@@ -1,0 +1,289 @@
+"""TXA-61: the bounds of one request.  One deadline, one watchdog thread per client, the
+connections that a client opens to a target, and the counters of a client.  These tests
+need no server and no driver."""
+
+import math
+import pathlib
+import sys
+import threading
+import time
+import unittest
+from unittest import mock
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lab"))
+import cycle_counters  # noqa: E402
+import request_bounds as bounds  # noqa: E402
+
+# Short enough for a quick suite, long enough for a loaded CI host.
+SHORT = 0.15
+SLACK = 1.5
+
+
+class Clock:
+    def __init__(self, now=100.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+class DeadlineTests(unittest.TestCase):
+    def test_remaining_and_expiry_follow_the_clock(self):
+        clock = Clock()
+        deadline = bounds.Deadline(5, clock=clock)
+        self.assertEqual((105.0, 5.0, False), (deadline.at, deadline.remaining(), deadline.expired()))
+        clock.now = 105.5
+        self.assertEqual((0.0, True), (deadline.remaining(), deadline.expired()))
+        self.assertAlmostEqual(0.5, deadline.remaining(1.0))
+
+    def test_a_budget_is_a_positive_finite_number_of_seconds(self):
+        for budget in (0.25, 1, bounds.MAX_BUDGET_S):
+            bounds.Deadline(budget)
+        for budget in (0, -1, bounds.MAX_BUDGET_S + 0.5, float("inf"), float("nan"), True, "5", None):
+            with self.subTest(budget=budget), self.assertRaises(ValueError):
+                bounds.Deadline(budget)
+
+    def test_a_wait_leaves_the_reserve_and_is_never_longer_than_asked(self):
+        clock = Clock()
+        deadline = bounds.Deadline(5, clock=clock)
+        self.assertEqual(4000, bounds.wait_budget(deadline, 1.0, 60000))
+        self.assertEqual(250, bounds.wait_budget(deadline, 1.0, 250))
+        clock.now = 103.9995
+        self.assertIsNone(bounds.wait_budget(deadline, 1.0, 60000), "less than the smallest wait is no wait")
+        clock.now = 110
+        self.assertIsNone(bounds.wait_budget(deadline, 0.0, 60000))
+
+
+class WatchdogTests(unittest.TestCase):
+    def setUp(self):
+        self.watchdog = bounds.Watchdog(linger_s=SHORT, grace_s=2 * SHORT)
+        self.addCleanup(self.watchdog.close, 5)
+
+    def test_an_operation_that_ends_in_time_is_left_alone(self):
+        calls = []
+        with self.watchdog.watch(bounds.Deadline(SHORT), expire=lambda: calls.append("expire"),
+                                 abandon=lambda: calls.append("abandon")) as watched:
+            pass
+        time.sleep(4 * SHORT)
+        self.assertEqual(([], False, False), (calls, watched.expired, watched.abandoned))
+
+    def test_expiry_at_the_deadline_and_abandonment_after_the_grace(self):
+        calls = []
+        start = time.monotonic()
+        abandoned = threading.Event()
+
+        def record(name):
+            calls.append((name, time.monotonic() - start, threading.current_thread()))
+            if name == "abandon":
+                abandoned.set()
+
+        with self.watchdog.watch(bounds.Deadline(SHORT), expire=lambda: record("expire"),
+                                 abandon=lambda: record("abandon")) as watched:
+            self.assertTrue(abandoned.wait(3 * SHORT + SLACK))
+        self.assertEqual(["expire", "abandon"], [name for name, _, _ in calls])
+        self.assertGreaterEqual(calls[0][1], SHORT)
+        self.assertGreaterEqual(calls[1][1], 3 * SHORT)
+        self.assertTrue(watched.expired and watched.abandoned)
+        self.assertIsNot(threading.current_thread(), calls[0][2])
+
+    def test_no_action_runs_after_the_operation_has_left(self):
+        # The operation leaves while its expiry action runs: leaving waits for the action,
+        # and the later abandonment never comes.
+        entered, calls = threading.Event(), []
+
+        def expire():
+            entered.set()
+            time.sleep(SHORT)
+            calls.append("expired")
+
+        with self.watchdog.watch(bounds.Deadline(0.01), expire=expire, abandon=lambda: calls.append("abandon")):
+            self.assertTrue(entered.wait(SLACK))
+        self.assertEqual(["expired"], calls)
+        time.sleep(4 * SHORT)
+        self.assertEqual(["expired"], calls)
+
+    def test_one_thread_serves_every_operation(self):
+        threads, expired, gate = set(), [], threading.Barrier(9)
+
+        def operation(index):
+            with self.watchdog.watch(bounds.Deadline(SHORT + index / 100),
+                                     expire=lambda: (threads.add(threading.current_thread()), expired.append(index))):
+                gate.wait(5)
+                time.sleep(4 * SHORT)
+
+        workers = [threading.Thread(target=operation, args=(index,)) for index in range(8)]
+        for worker in workers:
+            worker.start()
+        gate.wait(5)
+        for worker in workers:
+            worker.join(10)
+        self.assertEqual((1, list(range(8))), (len(threads), expired))
+
+    def test_an_earlier_deadline_wakes_the_thread(self):
+        fired, watchdog = threading.Event(), bounds.Watchdog(linger_s=60)
+        self.addCleanup(watchdog.close, 5)
+        with watchdog.watch(bounds.Deadline(60)):
+            time.sleep(SHORT)  # the thread sleeps towards the late deadline
+            start = time.monotonic()
+            with watchdog.watch(bounds.Deadline(SHORT), expire=fired.set):
+                self.assertTrue(fired.wait(SLACK))
+            self.assertLess(time.monotonic() - start, SLACK)
+
+    def test_the_thread_ends_without_work_and_starts_again(self):
+        with self.watchdog.watch(bounds.Deadline(60)):
+            first = self.watchdog.thread()
+        self.assertIsNotNone(first)
+        first.join(SHORT + SLACK)
+        self.assertFalse(first.is_alive())
+        self.assertIsNone(self.watchdog.thread())
+        fired = threading.Event()
+        with self.watchdog.watch(bounds.Deadline(0.01), expire=fired.set):
+            self.assertTrue(fired.wait(SLACK))
+
+    def test_a_failing_action_does_not_end_the_thread(self):
+        fired = threading.Event()
+        with self.watchdog.watch(bounds.Deadline(0.01), expire=lambda: 1 / 0, abandon=fired.set):
+            self.assertTrue(fired.wait(2 * SHORT + SLACK))
+
+    def test_an_abandoned_operation_costs_no_busy_loop(self):
+        fired = threading.Event()
+        with self.watchdog.watch(bounds.Deadline(0.01), abandon=fired.set):
+            self.assertTrue(fired.wait(2 * SHORT + SLACK))
+            thread = self.watchdog.thread()
+            if thread is not None:
+                thread.join(SHORT + SLACK)
+                self.assertFalse(thread.is_alive(), "nothing is left to do for the abandoned operation")
+
+    def test_close_refuses_new_operations_and_serves_the_running_one(self):
+        fired = threading.Event()
+        with self.watchdog.watch(bounds.Deadline(3 * SHORT), expire=fired.set):
+            closing = threading.Thread(target=self.watchdog.close, args=(5,))
+            closing.start()
+            time.sleep(SHORT / 2)
+            with self.assertRaises(RuntimeError):
+                with self.watchdog.watch(bounds.Deadline(1)):
+                    pass
+            self.assertTrue(fired.wait(3 * SHORT + SLACK))
+        closing.join(SLACK)
+        self.assertFalse(closing.is_alive())
+        self.assertIsNone(self.watchdog.thread())
+
+    def test_a_client_is_not_carried_over_a_fork(self):
+        with mock.patch.object(bounds.os, "getpid", return_value=-1), self.assertRaises(RuntimeError):
+            with self.watchdog.watch(bounds.Deadline(1)):
+                pass
+
+    def test_expiry_abandonment_and_failed_actions_are_counted(self):
+        counters, done = cycle_counters.CycleCounters(), threading.Event()
+        watchdog = bounds.Watchdog(grace_s=0.01, linger_s=SHORT, counters=counters)
+        self.addCleanup(watchdog.close, 5)
+        with watchdog.watch(bounds.Deadline(0.01), abandon=done.set):
+            self.assertTrue(done.wait(SLACK))
+        done.clear()
+        with watchdog.watch(bounds.Deadline(0.01), expire=lambda: 1 / 0, abandon=done.set):
+            self.assertTrue(done.wait(SLACK))
+        self.assertEqual({("deadline", "expired"): 1, ("deadline", "abandoned"): 2, ("deadline", "action_failed"): 1},
+                         counters.snapshot())
+
+    def test_many_quick_operations_leave_nothing_behind(self):
+        for _ in range(2000):
+            with self.watchdog.watch(bounds.Deadline(60), expire=lambda: None):
+                pass
+        self.assertEqual(0, self.watchdog.watched())
+
+
+class ConnectionBoundTests(unittest.TestCase):
+    def test_sessions_leave_the_places_kept_for_cancels(self):
+        bound = bounds.ConnectionBound(4, kept_for_cancel=1)
+        self.assertEqual([True, True, True, False], [bound.take("reader") for _ in range(4)])
+        self.assertTrue(bound.take("reader", cancel=True))
+        self.assertFalse(bound.take("reader", cancel=True), "the bound holds for cancels as well")
+        self.assertTrue(bound.take("writer"), "every target has its own count")
+        self.assertEqual((4, 1), (bound.open("reader"), bound.open("writer")))
+        bound.give_back("reader")
+        self.assertFalse(bound.take("reader"), "the freed place is the one kept for a cancel")
+        bound.give_back("reader")
+        self.assertTrue(bound.take("reader"))
+
+    def test_a_place_is_given_back_once(self):
+        bound = bounds.ConnectionBound(3)
+        self.assertTrue(bound.take("reader"))
+        bound.give_back("reader")
+        with self.assertRaises(RuntimeError):
+            bound.give_back("reader")
+
+    def test_the_bound_is_finite_and_leaves_room_for_a_session(self):
+        for limit, kept in ((0, 0), (2, 2), (1, 1), (None, 1), (math.inf, 1), (True, 0), (4, -1), (4, True)):
+            with self.subTest(limit=limit, kept=kept), self.assertRaises(ValueError):
+                bounds.ConnectionBound(limit, kept_for_cancel=kept)
+
+
+class CancelTests(unittest.TestCase):
+    def setUp(self):
+        self.bound = bounds.ConnectionBound(2, kept_for_cancel=1)
+        self.counters = cycle_counters.CycleCounters()
+        self.cancels = bounds.Cancels(self.bound, self.counters)
+
+    def test_a_cancel_runs_in_its_own_thread_and_gives_its_place_back(self):
+        started, release, threads = threading.Event(), threading.Event(), []
+
+        def send():
+            threads.append(threading.current_thread())
+            started.set()
+            release.wait(5)
+
+        self.assertTrue(self.cancels.start("writer", send))
+        self.assertTrue(started.wait(SLACK))
+        self.assertEqual((1, 1), (self.bound.open("writer"), self.cancels.running()))
+        self.assertIsNot(threading.current_thread(), threads[0])
+        release.set()
+        self.assertTrue(self.cancels.join(SLACK))
+        self.assertEqual((0, 0), (self.bound.open("writer"), self.cancels.running()))
+
+    def test_without_a_free_place_the_cancel_is_skipped_and_counted(self):
+        self.assertTrue(self.bound.take("writer", cancel=True) and self.bound.take("writer", cancel=True))
+        self.assertFalse(self.cancels.start("writer", lambda: self.fail("a cancel without a place")))
+        self.assertEqual({("deadline", "cancel_skipped"): 1}, self.counters.snapshot())
+
+    def test_a_failing_cancel_is_quiet_and_gives_its_place_back(self):
+        self.cancels.start("writer", lambda: 1 / 0)
+        self.assertTrue(self.cancels.join(SLACK))
+        self.assertEqual(0, self.bound.open("writer"))
+
+    def test_joining_is_bounded(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self.cancels.start("writer", lambda: release.wait(10))
+        start = time.monotonic()
+        self.assertFalse(self.cancels.join(SHORT))
+        self.assertLess(time.monotonic() - start, SLACK)
+
+
+class CounterTests(unittest.TestCase):
+    def test_counts_by_name_and_labels(self):
+        counters = cycle_counters.CycleCounters()
+        counters.add("outcome", "read", "TIMEOUT", None)
+        counters.add("outcome", "read", "TIMEOUT", None)
+        counters.add("outcome", "read", "UNSUPPORTED", "RESULT_LIMIT")
+        self.assertEqual({("outcome", "read", "TIMEOUT", None): 2,
+                          ("outcome", "read", "UNSUPPORTED", "RESULT_LIMIT"): 1}, counters.snapshot())
+
+    def test_a_label_is_a_word_and_never_a_value_of_a_request(self):
+        counters = cycle_counters.CycleCounters()
+        for label in ("request-1", "/tmp/x", "a b", 7, "x" * 65):
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                counters.add("outcome", label)
+
+    def test_concurrent_additions_are_all_counted(self):
+        counters = cycle_counters.CycleCounters()
+        threads = [threading.Thread(target=lambda: [counters.add("n") for _ in range(2000)]) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual({("n",): 8000}, counters.snapshot())
+
+
+if __name__ == "__main__":
+    unittest.main()

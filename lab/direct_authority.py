@@ -12,20 +12,13 @@ from types import MappingProxyType
 from typing import Mapping
 
 from lineage import MAX_LSN, MAX_TLI, Authority, parse_history
+from outcomes import Refusal
 
 DECLARATION_LIMIT = 65536
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
 DNS_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}")
 # A lineage incarnation: at least 96 bits, which the operator generates.
 INCARNATION = re.compile(r"[0-9a-f]{24,64}")
-
-
-class Refusal(Exception):
-    """A typed refusal of the current attempt."""
-
-    def __init__(self, outcome):
-        super().__init__(outcome)
-        self.outcome = outcome
 
 
 @dataclass(frozen=True)

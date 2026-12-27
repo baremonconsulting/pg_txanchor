@@ -65,6 +65,9 @@ client, gates, lineage = load("direct_client", "admission_gate", "lineage")
 psycopg2 = client.psycopg2
 Refusal = client.Refusal
 
+sys.path.insert(0, str(ROOT / "test"))
+from test_txa28_timeout_diagnostics import kept_negotiation  # noqa: E402  (what an open session holds)
+
 SYSTEM = 7400000000000000001
 T0 = datetime(2026, 12, 25, 12, 0, 0, tzinfo=timezone.utc)
 VECTORS = json.loads((ROOT / "test/data/token_vectors_v2.json").read_text())
@@ -160,7 +163,6 @@ class ScriptConnection:
 def capture_answers(**overrides):
     answers = {
         client.IDENTITY_SQL: (str(SYSTEM), 5, 4242, T0, False),
-        "SELECT txanchor.probe_version()": ("0.6.0",),
         "BEGIN": None,
         "SELECT txanchor.arm(%s)": ("ARMED",),
         "SELECT txanchor.capture_write(%s, %s, %s)": ("CAPTURED",),
@@ -182,6 +184,7 @@ def build_session(test, connection, *, writer, deadline=None, cancel=None, reser
     session._connection = session._original = connection
     session._socket = client._socket_identity(connection)
     session._identity = (SYSTEM, 5, connection.pid, T0, not writer)
+    session._negotiation = kept_negotiation(SYSTEM, 5, connection.pid, T0)
     session._endpoint = types.SimpleNamespace(label="writer" if writer else "reader")
     session._database = "postgres"
     session._policy = lambda: POLICY

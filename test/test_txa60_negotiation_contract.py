@@ -113,6 +113,16 @@ class NegotiationPackagingTests(unittest.TestCase):
         self.assertIn('"pg_txanchor/0.5.0 txa-v2-exact direct-physical"', validation)
         self.assertIn('"pg_txanchor/0.4.0 pg19-exact-capture-probe"', read("src/pg_txanchor.c"))
 
+    def test_install_check_identifies_the_library_by_the_negotiation_diagnostics(self):
+        """capabilities() keeps the identifier of 0.6.0, so the installation check of
+        the candidate reads the library's own version from the diagnostics of
+        negotiate()."""
+        tool = read("lab/verify_candidate.py")
+        self.assertNotIn("txanchor.capabilities()", tool)
+        self.assertIn('"SELECT txanchor.negotiate()"', tool)
+        for member in ('"extension_version"', '"library_version"'):
+            self.assertIn(member, tool)
+
     def test_capture_matrix_accepts_the_default_version(self):
         control = re.search(r"^default_version = '([^']+)'$", read("pg_txanchor.control"), re.M)
         oracle = read("lab/capture_oracle.py")

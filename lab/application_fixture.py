@@ -84,7 +84,7 @@ class ApplicationFixture(ProtocolFixture):
             query(conn, f"GRANT SELECT, INSERT, UPDATE, DELETE ON txa23.orders TO {APP_WRITER}")
             query(conn, f"GRANT SELECT ON txa23.orders TO {APP_READER}")
             query(conn, f"""
-                GRANT EXECUTE ON FUNCTION txanchor.capabilities(), txanchor.validate(text)
+                GRANT EXECUTE ON FUNCTION txanchor.capabilities(), txanchor.negotiate(), txanchor.validate(text)
                 TO {APP_WRITER}, {APP_READER}
             """)
             query(conn, f"""

@@ -20,10 +20,12 @@ sys.path.insert(0, str(ROOT / "lab"))
 
 import audit_issuing_lineage as audit  # noqa: E402
 from lineage import Authority, History, ancestry_digest  # noqa: E402
-from test_txa28_timeout_diagnostics import load  # noqa: E402  (the psycopg2 stand-in loader)
+from test_txa28_timeout_diagnostics import load, negotiation_answer  # noqa: E402  (the stand-in loader)
 
-traced, profile, direct, declared = load("direct_fixture", "application_profile", "direct_client",
-                                         "direct_authority")
+traced, profile, direct, declared, negotiation = load("direct_fixture", "application_profile", "direct_client",
+                                                      "direct_authority", "negotiation")
+# The statements with which a session opens: the contract negotiation, then the identity of the backend.
+OPENING = [negotiation.NEGOTIATE_SQL, direct.IDENTITY_SQL]
 
 SYSTEM, DATABASE, BACKEND, KEY = 7400000000000000059, 5, 4242, 4711
 FORK = 0x3000070
@@ -144,6 +146,8 @@ class Server:
         code = self.failing.get(sql)
         if code is not None:
             raise sql_error(code)
+        if sql == negotiation.NEGOTIATE_SQL:
+            return negotiation_answer(SYSTEM, DATABASE, self.backend, STARTED)
         if sql == direct.IDENTITY_SQL:
             return self.identity()
         if sql == profile.PROFILE_SQL:
@@ -348,7 +352,7 @@ class IssuingLineageTests(Refusals, unittest.TestCase):
                 self.assertTrue(audit.about_lineage(decided, "AUTHORITY_UNKNOWN"))
                 self.assertEqual(server.trace, [dict(self.COMPARED, matched=False)])
                 # The token has not been sent to the server.
-                self.assertEqual(server.statements, [direct.IDENTITY_SQL, profile.PROFILE_SQL])
+                self.assertEqual(server.statements, [*OPENING, profile.PROFILE_SQL])
 
     def test_a_timeline_for_which_the_declaration_supplies_no_incarnation_is_refused(self):
         server = Server([COVERED, COVERED])
@@ -363,8 +367,8 @@ class IssuingLineageTests(Refusals, unittest.TestCase):
     def test_a_dependency_without_its_binding_is_refused_as_no_dependency(self):
         server = Server([COVERED, COVERED])
         self.refused("INVALID_TOKEN", "dependency", "admission", server, lineage=None)
-        # The read sent nothing: the one statement is the opening of the session.
-        self.assertEqual((server.trace, server.statements), ([], [direct.IDENTITY_SQL]))
+        # The read sent nothing: the statements are the opening of the session.
+        self.assertEqual((server.trace, server.statements), ([], OPENING))
 
     def test_divergence_is_reported_only_for_a_dependency_of_the_declared_lineage(self):
         answer = [("DIVERGED", REPLAYED)]
@@ -387,7 +391,7 @@ class IssuingLineageTests(Refusals, unittest.TestCase):
                     self.assertFalse(audit.about_lineage(decided, "CLUSTER_MISMATCH"))
                     # Nothing was compared, and the token has not been sent to the server.
                     self.assertEqual((server.trace, server.statements),
-                                     ([], [direct.IDENTITY_SQL, profile.PROFILE_SQL]))
+                                     ([], [*OPENING, profile.PROFILE_SQL]))
 
     def test_a_timeline_outside_the_declared_history_is_refused_by_the_comparison(self):
         # The declaration supplies an incarnation only for a timeline of its history.
@@ -398,7 +402,7 @@ class IssuingLineageTests(Refusals, unittest.TestCase):
                 self.refused("AUTHORITY_UNKNOWN", "issuing-lineage", "authority", server, token=outside,
                              lineage=lineage)
                 self.assertEqual(server.trace, [dict(phase="issuing_lineage", timeline=3, matched=False)])
-                self.assertEqual(server.statements, [direct.IDENTITY_SQL, profile.PROFILE_SQL])
+                self.assertEqual(server.statements, [*OPENING, profile.PROFILE_SQL])
 
     def test_the_comparison_is_made_under_the_declaration_that_the_cycle_holds(self):
         def designate_sibling(server, declarations):
@@ -421,7 +425,7 @@ class IssuingLineageTests(Refusals, unittest.TestCase):
         self.refused("AUTHORITY_UNKNOWN", "issuing-lineage", "authority", server, declarations=declarations,
                      lineage=SIBLING)
         self.assertEqual((server.trace, declarations.loads), ([dict(self.COMPARED, matched=False)], 1))
-        self.assertEqual(server.statements, [direct.IDENTITY_SQL, profile.PROFILE_SQL])
+        self.assertEqual(server.statements, [*OPENING, profile.PROFILE_SQL])
         # The designated dependency is compared with the same load, although the later ones differ.
         declarations = Unsteady(later)
         server = Server([COVERED, COVERED], negotiated=declarations.negotiated)

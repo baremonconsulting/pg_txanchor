@@ -12,7 +12,7 @@ import threading
 import time
 import types
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -56,6 +56,24 @@ def load(*names):
             del sys.modules[module]
         if added:
             sys.path.remove(lab)
+
+
+def negotiation_answer(system, database, pid, started, *, state="ready", capabilities=("token-report",),
+                       users=("txa_role", "txa_role"), privileges=(True, True, True), **incarnation):
+    """One row of the negotiation statement (TXA-60), as the backend of a scripted session answers it."""
+    members = dict(system_identifier=str(system), database_oid=database, backend_pid=pid,
+                   backend_start_us=(started - datetime(2000, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1),
+                   random="5e" * 16)
+    members.update(incarnation)
+    document = json.dumps({"contracts": {"txa-physical/1": {"state": state}},
+                           "capabilities": list(capabilities), "arming_modes": ["explicit"],
+                           "incarnation": members, "diagnostics": {"library_version": "0.7.0"}})
+    return (document, len(document), *users, *privileges)
+
+
+def kept_negotiation(system, database, pid, started):
+    """The result that a session holds once it is open; tests that build a session without opening it set it."""
+    return client.negotiation.parse(negotiation_answer(system, database, pid, started))
 
 
 diagnostics, record, client, lineage = load("timeout_diagnostics", "timeout_record", "direct_client", "lineage")
@@ -487,6 +505,7 @@ def session(diag, status="timeout", wait_outcome="BEHIND"):
     instance._waited = None
     instance._endpoint = types.SimpleNamespace(label="reader")
     instance._identity = (ANCHOR.system, ANCHOR.database, 4242, T0, True)
+    instance._negotiation = kept_negotiation(ANCHOR.system, ANCHOR.database, 4242, T0)
     connection = WaitConnection(status)
     instance.connection_stub = connection
     observation = lineage.Observation("reader", ANCHOR.system, ANCHOR.database, None,

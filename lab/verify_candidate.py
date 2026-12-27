@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import json
 import re
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
@@ -53,7 +54,10 @@ def install_and_upgrade(fixture, writer):
         """), "upgrade granted report delivery to PUBLIC")
         require(value(conn, "SELECT op_id FROM txanchor.capture_receipts WHERE request_id='pre-upgrade'")
                 == "upgrade-witness", "upgrade changed an existing receipt")
-        require(value(conn, "SELECT txanchor.capabilities()").startswith(f"pg_txanchor/{version} "),
+        # capabilities() keeps the identifier of the version that last changed it; the
+        # library names its own version in the diagnostics of the negotiation document.
+        diagnostics = json.loads(value(conn, "SELECT txanchor.negotiate()"))["diagnostics"]
+        require((diagnostics["extension_version"], diagnostics["library_version"]) == (version, version),
                 "wrong candidate library")
         query(conn, "DROP EXTENSION pg_txanchor")
         require(value(conn, "SELECT to_regnamespace('txanchor') IS NULL"), "uninstall left the extension schema")

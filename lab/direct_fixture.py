@@ -135,13 +135,15 @@ class ProtocolFixture(Fixture):
         return dict(route="direct", host=self.host(node), address="127.0.0.1", port=node.port,
                     ca=str(self.tls / node.name / "cert.pem"))
 
-    def declare(self, authority, writer, readers, *, other=()):
+    def declare(self, authority, writer, readers, *, other=(), lineage=None):
         endpoints = {node.name: self.endpoint(node) for node in (writer, *readers)}
         endpoints.update(other)
         history = history_bytes(writer.data / "pg_wal", authority.history.tli).decode("ascii")
         declaration = dict(format=1, system=authority.system, database=writer.db,
                            database_oid=authority.database, timeline=authority.history.tli, history=history,
                            writer=writer.name, readers=[node.name for node in readers], endpoints=endpoints)
+        if lineage is not None:
+            declaration["lineage"] = lineage
         self.replace_declaration(declaration)
         return declaration
 

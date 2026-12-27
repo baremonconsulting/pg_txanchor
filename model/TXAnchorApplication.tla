@@ -2,7 +2,7 @@
 EXTENDS Naturals, Sequences
 
 CONSTANT Mode
-ASSUME Mode \in {"proof", "earlySnapshot", "completedOnly", "numeric"}
+ASSUME Mode \in {"proof", "earlySnapshot", "completedOnly", "numeric", "unbound"}
 
 VARIABLES scenario, world, attempt
 vars == <<scenario, world, attempt>>
@@ -13,7 +13,8 @@ MaxEnd == 16
 Scenarios ==
     {"insert", "update", "delete", "laterUpdate", "laterDelete", "load",
      "wait", "lossless", "lossy", "straddling", "inFlight", "authorityRace", "policyRace",
-     "backendRace", "roleRace", "unknownHistory", "untrusted", "unsupported"}
+     "backendRace", "roleRace", "unknownHistory", "untrusted", "unsupported",
+     "newBranch", "sibling"}
 
 \* Actual commit identities and intervals belong to the environment. The
 \* observed replay pair contains only the end position and timeline.
@@ -24,7 +25,10 @@ Span ==
      other |-> [first |-> 6, last |-> 8, tli |-> 1],
      child |-> [first |-> 2, last |-> 5, tli |-> 2],
      child2|-> [first |-> 4, last |-> 7, tli |-> 2],
-     child3|-> [first |-> 3, last |-> 6, tli |-> 2]]
+     child3|-> [first |-> 3, last |-> 6, tli |-> 2],
+     \* The first commit of another promotion from the same record: the same
+     \* timeline, fork point and interval as child, and another commit.
+     sibling |-> [first |-> 2, last |-> 5, tli |-> 2]]
 Origin == [last |-> 0, tli |-> 1]
 Elements(s) == {s[n] : n \in 1..Len(s)}
 Prefix(s, n) == SubSeq(s, 1, n)
@@ -36,6 +40,8 @@ PointAt(s, n) ==
 AnchorRecord(s) ==
     CASE s \in {"update", "wait", "lossless", "lossy", "straddling"} -> "u"
       [] s = "delete" -> "d"
+      [] s = "newBranch" -> "child"
+      [] s = "sibling" -> "sibling"
       [] OTHER -> "i"
 
 ParentLog(s) ==
@@ -44,22 +50,44 @@ ParentLog(s) ==
       [] s = "load" -> <<"i", "u", "d", "other">>
       [] OTHER -> <<"i", "u">>
 
+\* Two promotions from one record. The designated one is the authority and
+\* the reader replays it. The other one is excluded and only issues a token.
+Promoted == {"newBranch", "sibling"}
+
 InitialAuthority(s) ==
     CASE s = "lossless" -> <<"i", "u", "child2">>
-      [] s \in {"lossy", "inFlight"} -> <<"i", "child">>
+      [] s \in {"lossy", "inFlight"} \cup Promoted -> <<"i", "child">>
       [] s = "straddling" -> <<"i", "child3">>
       [] OTHER -> ParentLog(s)
 
-InitialLocal(s) ==
-    IF s \in {"lossless", "lossy", "straddling"} THEN InitialAuthority(s) ELSE ParentLog(s)
+\* The committed sequence of the writer that issued the token.
+IssuingLog(s) ==
+    CASE s = "newBranch" -> <<"i", "child">>
+      [] s = "sibling" -> <<"i", "sibling">>
+      [] OTHER -> ParentLog(s)
 
-InitialTli(s) == IF s \in {"lossless", "lossy", "straddling", "inFlight"} THEN 2 ELSE 1
+Replicated == {"lossless", "lossy", "straddling"} \cup Promoted
+
+InitialLocal(s) ==
+    IF s \in Replicated THEN InitialAuthority(s) ELSE ParentLog(s)
+
+InitialTli(s) == IF s \in Replicated \cup {"inFlight"} THEN 2 ELSE 1
 InitialFork(s) == IF s = "lossless" THEN 4 ELSE IF s = "straddling" THEN 3
-                  ELSE IF s \in {"lossy", "inFlight"} THEN 2 ELSE 0
-LocalTli(s) == IF s \in {"lossless", "lossy", "straddling"} THEN 2 ELSE 1
-LocalFork(s) == IF s \in {"lossless", "lossy", "straddling"} THEN InitialFork(s) ELSE 0
-InitialReplay(s) == IF s \in {"wait", "inFlight", "load", "laterUpdate", "laterDelete"}
-                    THEN 1 ELSE Len(InitialLocal(s))
+                  ELSE IF s \in {"lossy", "inFlight"} \cup Promoted THEN 2 ELSE 0
+LocalTli(s) == IF s \in Replicated THEN 2 ELSE 1
+LocalFork(s) == IF s \in Replicated THEN InitialFork(s) ELSE 0
+InitialReplay(s) ==
+    IF s \in {"wait", "inFlight", "load", "laterUpdate", "laterDelete"} \cup Promoted
+    THEN 1 ELSE Len(InitialLocal(s))
+
+\* The lineage incarnation that the operator's declaration supplied for the
+\* token's timeline when the token was issued. The parent timeline has one.
+\* Each promotion is a branch of its own and received its own, although the
+\* two have the same timeline, fork point and ancestry.
+Issued(s) ==
+    CASE s = "newBranch" -> "designated"
+      [] s = "sibling" -> "excluded"
+      [] OTHER -> "parent"
 
 \* Trusted delivery is an explicit assumption of this profile. The protocol
 \* sees a bounded genuine-origin assertion from its trusted capture adapter.
@@ -68,7 +96,8 @@ TokenFor(s) ==
     LET interval == Span[AnchorRecord(s)] IN
        [system |-> 1, database |-> 1, tli |-> interval.tli,
         first |-> interval.first, last |-> interval.last,
-        ancestry |-> 0, trusted |-> s # "untrusted"]
+        ancestry |-> IF interval.tli = 2 THEN InitialFork(s) ELSE 0,
+        trusted |-> s # "untrusted", lineage |-> Issued(s)]
 
 Observe(w) ==
     [system |-> 1, database |-> 1, authorityTli |-> w.authorityTli,
@@ -88,7 +117,8 @@ AppValue(s) ==
       [] OTHER -> Absent
 
 InitialWorld(s) ==
-    [parent |-> ParentLog(s), authority |-> InitialAuthority(s), local |-> InitialLocal(s),
+    [parent |-> ParentLog(s), origin |-> IssuingLog(s),
+     authority |-> InitialAuthority(s), local |-> InitialLocal(s),
      authorityTli |-> InitialTli(s), fork |-> InitialFork(s),
      localTli |-> LocalTli(s), localFork |-> LocalFork(s),
      completed |-> InitialReplay(s), visible |-> InitialReplay(s), started |-> InitialReplay(s),
@@ -116,6 +146,10 @@ LocalBranch(o, t) == t = 1 \/ (t = 2 /\ o.localTli = 2)
 LocalStart(o, t) == IF t = 1 THEN 0 ELSE o.localFork
 LocalEnd(o, t) == IF t = 1 /\ o.localTli = 2 THEN o.localFork ELSE MaxEnd
 SameHistory(o, t) == t = 1 \/ (t = 2 /\ o.fork = o.localFork)
+\* The incarnation that the authority supplies for a timeline of its history.
+\* It designates one branch of the second timeline and none of a sibling.
+Supplied(o, t) ==
+    IF t = 1 THEN "parent" ELSE IF t = 2 /\ o.authorityTli = 2 THEN "designated" ELSE None
 
 Compatible(o, point) ==
     /\ o.historyKnown /\ o.direct /\ o.recovery
@@ -131,6 +165,8 @@ SameLease(a, o) ==
 Coverage(t, o) ==
     IF ~t.trusted THEN "INVALID_TOKEN"
     ELSE IF ~o.direct THEN "UNSUPPORTED"
+    \* The issuing lineage is compared before any position of the token is used.
+    ELSE IF Mode # "unbound" /\ t.lineage # Supplied(o, t.tli) THEN "AUTHORITY_UNKNOWN"
     ELSE IF ~o.recovery THEN "TOPOLOGY_CHANGED"
     ELSE IF t.system # o.system \/ t.database # o.database THEN "CLUSTER_MISMATCH"
     ELSE IF Mode = "numeric" THEN IF o.completed.last >= t.last THEN "COVERED" ELSE "BEHIND"
@@ -234,7 +270,7 @@ Bounds ==
     /\ world.started <= world.completed + 1
     /\ world.epoch \in {1, 2} /\ world.backend \in {1, 2}
 
-TrustedOrigin == attempt.token.trusted => AnchorRecord(scenario) \in Elements(world.parent)
+TrustedOrigin == attempt.token.trusted => AnchorRecord(scenario) \in Elements(world.origin)
 
 SnapshotSafety == attempt.outcome = "SATISFIED" =>
     /\ attempt.token.trusted /\ AnchorRecord(scenario) \in Elements(attempt.validated)
@@ -280,4 +316,13 @@ NoCompletedCounterexample == ~(scenario = "inFlight" /\ attempt.outcome = "SATIS
                                 "u" \in Elements(attempt.snapshot) /\ world.completed = 1)
 NoNumericCounterexample == ~(scenario = "lossy" /\ attempt.outcome = "SATISFIED" /\
                               AnchorRecord(scenario) \notin Elements(attempt.snapshot))
+NoNewBranch == ~(scenario = "newBranch" /\ attempt.afterWait /\ attempt.outcome = "SATISFIED" /\
+                 attempt.returned = <<3>>)
+\* The sibling's token is refused although replay has passed its end position.
+NoSiblingRefusal == ~(scenario = "sibling" /\ attempt.outcome = "AUTHORITY_UNKNOWN" /\
+                      world.completed = Len(world.local))
+\* Without the comparison of the issuing lineage the sibling's token is
+\* released from a snapshot that does not contain its commit.
+NoSiblingCounterexample == ~(scenario = "sibling" /\ attempt.outcome = "SATISFIED" /\
+                             AnchorRecord(scenario) \notin Elements(attempt.snapshot))
 =============================================================================

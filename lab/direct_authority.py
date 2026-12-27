@@ -16,6 +16,8 @@ from lineage import MAX_LSN, MAX_TLI, Authority, parse_history
 DECLARATION_LIMIT = 65536
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
 DNS_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}")
+# A lineage incarnation: at least 96 bits, which the operator generates.
+INCARNATION = re.compile(r"[0-9a-f]{24,64}")
 
 
 class Refusal(Exception):
@@ -44,6 +46,8 @@ class Declaration:
     authority: Authority
     endpoints: Mapping[str, Endpoint]
     revision: tuple
+    # The lineage incarnation that the operator supplies for a timeline of the history.
+    lineage: Mapping[int, str]
 
     def endpoint(self, label, *, writer=False):
         endpoint = self.endpoints.get(label)
@@ -95,6 +99,22 @@ def _endpoint(label, value):
     return Endpoint(label, route, host, address, port, ca, history)
 
 
+def _lineage(value, history):
+    """The operator's lineage incarnations, by timeline of the declared history.
+
+    An incarnation names one writer branch.  Two branches can agree in timeline,
+    switch point and ancestry; the operator tells them apart by generating an
+    incarnation when it first designates a branch.  No two timelines of one
+    history share an incarnation.
+    """
+    timelines = {str(timeline): timeline for timeline in (*(parent for parent, _ in history.forks), history.tli)}
+    lineage = {timelines[key]: item for key, item in value.items()}
+    if (any(not isinstance(item, str) or not INCARNATION.fullmatch(item) for item in lineage.values()) or
+            len(set(lineage.values())) != len(lineage)):
+        raise ValueError("malformed or repeated lineage incarnation")
+    return MappingProxyType(lineage)
+
+
 class AuthorityFile:
     """Load a bounded, atomically replaced file from a trusted operator directory."""
 
@@ -142,7 +162,8 @@ class AuthorityFile:
             if any(endpoints[name].route != "direct" for name in eligible):
                 raise ValueError("eligible readers must be direct endpoints")
             authority = Authority(system, oid, history, eligible)
-            return Declaration(writer, database, authority, MappingProxyType(endpoints), revision)
+            lineage = _lineage(document.get("lineage", {}), history)
+            return Declaration(writer, database, authority, MappingProxyType(endpoints), revision, lineage)
         except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
             raise Refusal("AUTHORITY_UNKNOWN") from error
 

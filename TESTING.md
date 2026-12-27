@@ -133,7 +133,7 @@ The [same entry point](lab/verify_direct_profile.py)
 runs the qualification locally, including an assertion-free production build,
 the separate replay-barrier build, the direct-protocol and candidate suites,
 the bounded application-table proof, the audited 20-seed matrix, the runtime
-suite and both TLC models. It records the exact
+suite, the issuing-lineage suite with its audit and both TLC models. It records the exact
 source and binary identities and produces a checksummed evidence report.
 Run the complete qualification on technical publication candidates.
 See the [qualification command](lab/README.md#qualify-the-direct-profile).
@@ -149,13 +149,15 @@ The individual suites used by the entry point remain available:
 | Application-table proof (TXA-23), stock and replay barrier | `lab/verify_application_profile.py` | The same pinned stock and replay-barrier builds |
 | Independent audit of the application-table proof | `lab/audit_application_profile.py` | — |
 | Bounded application-table TLA+ model | `lab/verify_application_model.py` | TLA+ tools v1.7.4 and Java 17 |
+| Issuing lineage of an application dependency (TXA-59), then its independent audit | `lab/verify_issuing_lineage.py`, then `lab/audit_issuing_lineage.py` | The pinned stock build |
 | Seeded candidate matrix | `lab/verify_candidate_matrix.py`, then `lab/audit_candidate_matrix.py` | GDB |
 | Runtime under load | `lab/verify_candidate_runtime.py` | A build without assertions, with `pg_walinspect` and `pgbench` |
 | Bounded TLA+ model | `lab/verify_model.py` | TLA+ tools v1.7.4 and Java 17 |
 | Optional target WAL verification | `lab/verify_record_verification.py` | — |
 
 The lab guide gives the commands, including the scope and limitations of the
-[application-table proof](lab/README.md#validate-txa-23). The exact commands of
+[application-table proof](lab/README.md#validate-txa-23) and of the
+[issuing-lineage suite](lab/README.md#validate-txa-59). The exact commands of
 the earlier recorded runs are in the evidence [TXA-4](evidence/TXA-4/result.md)
 and [TXA-7](evidence/TXA-7/result.md).
 

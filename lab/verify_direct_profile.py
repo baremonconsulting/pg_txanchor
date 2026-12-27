@@ -12,6 +12,7 @@ import sys
 import time
 from pathlib import Path
 
+from issuing_lineage_schedule import QUALIFICATION, SEEDS as LINEAGE_SEEDS
 from runtime_diagnostics import PHASES, TRIAL_COUNT, public_failure_summary
 from scan_server_logs import log_files
 
@@ -283,6 +284,19 @@ def qualify_runtime(source, private, public, env, port, source_hash, postgres_ha
     return digest(directory / "runtime-result.jsonl")
 
 
+def lineage_summary(result, source_hash, hashes):
+    """Check what the issuing-lineage audit proved and return its public summary."""
+    if (result["source_manifest_sha256"] != source_hash or result["step"] != QUALIFICATION or
+            result["seeds"] != list(LINEAGE_SEEDS) or
+            result["binaries"] != [dict(postgres_sha256=hashes["postgres"],
+                                        extension_sha256=hashes["pg_txanchor.so"])] or
+            result["false_satisfied"] or result["false_diverged"] or result["eligible_refusals"] or
+            result["not_as_required"] or not result["satisfied"] or not result["refused"]):
+        raise RuntimeError("issuing lineage audit did not prove the requested inputs and outcomes")
+    # Per-read observations remain with the private qualification.
+    return {name: value for name, value in result.items() if name != "groups"}
+
+
 def qualification(args, private, public, manifest, report):
     env = local_environment()
     if args.source != Path(__file__).resolve().parents[1]:
@@ -318,6 +332,7 @@ def qualification(args, private, public, manifest, report):
                             "transport_cycles": CYCLES, "runtime_seed": RUNTIME_SEED,
                             "additional_runtime_seed": ADDITIONAL_RUNTIME_SEED,
                             "fault_seeds": FAULT_SEEDS,
+                            "lineage_seeds": LINEAGE_SEEDS,
                             "matrix_jobs": args.jobs, "build_jobs": args.build_jobs,
                             "first_port": args.port, "capture_clients": 32,
                             "transactions_per_client": 313},
@@ -547,6 +562,29 @@ def qualification(args, private, public, manifest, report):
         report["audit_sha256"]["fault-timing"] = digest(path)
 
     phase("fault-timing-audit", fault_audit)
+
+    def issuing_lineage():
+        try:
+            suite("issuing-lineage", "verify_issuing_lineage", [
+                *[option for seed in LINEAGE_SEEDS for option in ("--seed", str(seed))], *source_option])
+        except subprocess.CalledProcessError as error:
+            path = tests / "issuing-lineage/result.json"
+            if error.returncode == 2 and path.is_file() and json.loads(path.read_text())["result"] == "BLOCKED":
+                raise QualificationBlocked("issuing lineage has incomplete observations") from error
+            raise
+
+    phase("issuing-lineage", issuing_lineage)
+
+    def issuing_lineage_audit():
+        path = private / "issuing-lineage-audit.json"
+        result = run_audit(private / "issuing-lineage-audit.log", [
+            sys.executable, "-B", "lab/audit_issuing_lineage.py", "--root", tests / "issuing-lineage",
+            *source_option], cwd=stock, env=stock_env, stdout=path)
+        write_json(public / "issuing-lineage-audit.json",
+                   lineage_summary(result, source_hash, manifest["builds"]["stock"]["sha256"]))
+        report["audit_sha256"]["issuing-lineage"] = digest(path)
+
+    phase("issuing-lineage-audit", issuing_lineage_audit)
 
     def model(name, script, filename):
         run(private / f"{name}.log", [sys.executable, "-B", f"lab/{script}.py",

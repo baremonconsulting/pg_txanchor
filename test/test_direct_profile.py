@@ -1,7 +1,9 @@
 import contextlib
+import inspect
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -114,6 +116,56 @@ class DirectProfileTests(unittest.TestCase):
                        cwd=run / "public", stdout=subprocess.DEVNULL, check=True)
         self.assertIn("private diagnostic", (run / "private/failure.txt").read_text())
         self.assertNotIn("private diagnostic", (run / "public/report.json").read_text())
+
+
+class IssuingLineagePhaseTests(unittest.TestCase):
+    """The issuing-lineage suite and its audit as phases of the qualification."""
+
+    SOURCE, POSTGRES, EXTENSION = "c" * 64, "a" * 64, "b" * 64
+
+    def summary(self, **changes):
+        result = dict(result="PASS", step="qualification", seeds=[59001, 59002], source_manifest_sha256=self.SOURCE,
+                      binaries=[dict(postgres_sha256=self.POSTGRES, extension_sha256=self.EXTENSION)],
+                      reads=152, satisfied=88, refused=64, false_satisfied=0, false_diverged=0, eligible_refusals=0,
+                      not_as_required=0, limitation_witnesses=dict(reads=48, satisfied_without_commit=32),
+                      findings=[], gaps=[], inconsistencies=[],
+                      groups=[dict(seed=59001, group="siblings", build=dict(configure="--prefix=/private/prefix"))])
+        result.update(changes)
+        return profile.lineage_summary(result, self.SOURCE,
+                                       {"postgres": self.POSTGRES, "pg_txanchor.so": self.EXTENSION})
+
+    def test_the_public_summary_keeps_the_counts_and_leaves_the_reads_private(self):
+        summary = self.summary()
+        self.assertNotIn("groups", summary)
+        self.assertNotIn("/private/prefix", json.dumps(summary))
+        self.assertEqual((summary["reads"], summary["satisfied"], summary["refused"]), (152, 88, 64))
+        # A limitation witness is reported and decides nothing.
+        self.assertEqual(summary["limitation_witnesses"], dict(reads=48, satisfied_without_commit=32))
+
+    def test_the_audit_must_prove_the_configured_inputs_and_outcomes(self):
+        other = dict(postgres_sha256="d" * 64, extension_sha256=self.EXTENSION)
+        for changes in (dict(source_manifest_sha256="d" * 64), dict(seeds=[59001]), dict(seeds=[59002, 59001]),
+                        dict(step="sensitivity"), dict(binaries=[]), dict(binaries=[other]),
+                        dict(false_satisfied=1), dict(false_diverged=1), dict(eligible_refusals=1),
+                        dict(not_as_required=1), dict(satisfied=0), dict(refused=0)):
+            with self.subTest(changes=changes), self.assertRaisesRegex(RuntimeError, "issuing lineage audit"):
+                self.summary(**changes)
+
+    def test_the_qualification_runs_the_suite_and_its_audit_before_the_models(self):
+        source = inspect.getsource(profile.qualification)
+        phases = re.findall(r'phase\("([a-z-]+)"', source)
+        self.assertEqual(phases[phases.index("fault-timing-audit") + 1:phases.index("tlc-model")],
+                         ["issuing-lineage", "issuing-lineage-audit"])
+        self.assertEqual(len(phases), len(set(phases)))
+        self.assertIn('suite("issuing-lineage", "verify_issuing_lineage"', source)
+        self.assertIn('"lab/audit_issuing_lineage.py"', source)
+        self.assertIn('public / "issuing-lineage-audit.json"', source)
+        self.assertIn('"lineage_seeds": LINEAGE_SEEDS', source)
+
+    def test_the_seeds_are_those_of_the_schedule(self):
+        import issuing_lineage_schedule
+        self.assertEqual(profile.LINEAGE_SEEDS, issuing_lineage_schedule.SEEDS)
+        self.assertEqual(profile.LINEAGE_SEEDS, (59001, 59002))
 
 
 class DirectProfileWorkflowTests(unittest.TestCase):

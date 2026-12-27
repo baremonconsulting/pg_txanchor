@@ -411,6 +411,12 @@ expects the authority file in format 1 with `writer`, `readers`, `database`,
 operator account owns the file and its directory. Give the service client read
 access and provision its PostgreSQL password file separately.
 
+The file can also carry `lineage`, an object that maps timelines of the
+declared history to lineage incarnations. The bounded application profile
+needs it and the receipt client does not use it. A malformed or repeated
+value, or a timeline outside the declared history, makes the file unusable
+for every client, with `AUTHORITY_UNKNOWN`. [Issuing lineage](#validate-txa-59)
+
 
 For a service with a provisioned authority file and PostgreSQL login, run from
 the repository with `PYTHONPATH=lab`. The environment variables in this example
@@ -471,7 +477,8 @@ capture, PGXS and replay checks, candidate installation, stock and
 replay-barrier matrices and their audit, the bounded application-table proof
 and audit, record verification, the 20-seed candidate matrix and audit,
 two seeded runtime workloads, the fault timing suite and its independent
-audit, and both models. It checks the source bytes
+audit, the issuing-lineage suite and its independent audit, and both models.
+It checks the source bytes
 and binary identities again before reporting success.
 
 For release evidence, retain `private/` in private evidence storage with a
@@ -577,6 +584,156 @@ laboratory profile, bounded reads, supported DML and trusted capture owner.
 The finite model has explicit bounds. Stable client API, arbitrary SQL,
 external token transport, other topologies and end-to-end wait capacity have
 separate qualification requirements.
+
+## Validate TXA-59
+
+Two writers promoted from one base at the same record have the same system
+identifier, timeline, fork point and history digest, and each reuses the WAL
+positions and transaction IDs of the other. A writer restored on its own
+timeline from a stopped copy shares them with the writer it was copied from.
+An exact token cannot tell such histories apart, and a comparison of
+positions can accept a token of one of them on the other.
+
+The bounded application profile binds each dependency to its issuing
+lineage. The authority file carries `lineage`, an object that maps a
+timeline of the declared history to a lineage incarnation of 24 to 64
+lowercase hexadecimal digits. The operator generates the value at random
+when it first designates a writer branch and repeats it unchanged in every
+later file that designates the same branch. A promoted writer keeps the
+incarnations of the timelines it inherited and receives a new one for its
+own timeline. A writer restored on its own timeline is a new branch and
+receives a new incarnation. The value must not be derived from the system
+identifier, the timeline, the fork point or the history, because branches
+of equal history share all of them.
+
+The capture of the application profile returns, with the dependency, the
+incarnation that the file supplies for the writer's timeline. Without one
+it answers `AUTHORITY_UNKNOWN` before the write starts. A dependency without
+an incarnation is `INVALID_TOKEN`. After the request and the profile are
+admitted, a read loads the file for its cycle and decides in this order:
+
+1. The system identifier and the database of the token are those of the
+   file. Otherwise the read answers `CLUSTER_MISMATCH`.
+2. The recorded incarnation is the one that the file supplies for the
+   token's timeline. If they differ, or the file supplies none, the read
+   answers `AUTHORITY_UNKNOWN` and never `DIVERGED`.
+3. The checks that a read made before the binding, unchanged and in the
+   order they had: the observation of the read node, the comparison of the
+   token with the declared history, the server's validation, the wait, the
+   snapshot and the release.
+
+The first two checks send no statement that carries the token and use no
+position of it. The extension, the token and the statements sent to the
+server are unchanged. The receipt client does not use the incarnation.
+
+The binding changes these answers of the application profile:
+
+- A token of another deployment or database is `CLUSTER_MISMATCH` before
+  the read node is observed, so that it is named as such whatever its
+  incarnation. Before the binding the observation came first, and for a
+  read node that was not eligible the read returned the refusal of the
+  node, such as `HISTORY_UNKNOWN` for a node with another history.
+- Any other dependency for whose timeline the file supplies no
+  incarnation, or another one than the dependency carries, is
+  `AUTHORITY_UNKNOWN`. Two branches can agree in everything that a token
+  carries, so no later check is consulted for it. Before the binding the
+  read went on to those checks and ended in one of their answers:
+  `SATISFIED` or `BEHIND`, `DIVERGED`, `HISTORY_UNKNOWN` for another switch
+  point or for a read node with another history, an answer of the server's
+  validation, or a refusal of the wait or of the observation of the read
+  node.
+- A token whose timeline is outside the declared history is therefore
+  `AUTHORITY_UNKNOWN`, where it was `HISTORY_UNKNOWN`: the file supplies an
+  incarnation only for a timeline of its history.
+- `DIVERGED` is returned only for a dependency that carries the declared
+  incarnation. The file says nothing about another branch, not even that
+  it diverged.
+- A file without `lineage` stops the application profile, which cannot tell
+  two branches apart without it: capture and read answer
+  `AUTHORITY_UNKNOWN`. The receipt client reads such a file as before.
+- A malformed `lineage` makes the whole file unusable for every client,
+  the receipt client included, with `AUTHORITY_UNKNOWN`: a value that is
+  not an object, a key that is not a timeline of the declared history, an
+  incarnation of another form, or one incarnation for two timelines. A
+  file that is ambiguous in one member is not used in part.
+
+The suite runs seeded reads on new loopback clusters of the stock build,
+with seeds `59001` and `59002` by default. Every case runs in READ COMMITTED
+and REPEATABLE READ, with and without a `WAIT`. One client object issues and
+reads every dependency.
+
+| Group | Fixture | Reads |
+| --- | --- | --- |
+| `siblings` | Two promotions from one base at the same record, one of them designated | Controls, dependencies of the other promotion in both directions, a changed and a missing incarnation, a listed node that is not designated, a commit beyond the fork point, two replacements of the file during a read, and as a limitation witness a reader that replays the other promotion |
+| `switchover` | A standby promoted after it replayed the whole history of its writer | A dependency of the old writer under the file of its successor |
+| `restore` | A writer restored on its own timeline and declared as a new branch | A dependency of the restored writer, and dependencies issued before the restore |
+| `restore-unchanged`, `siblings-repeated`, `siblings-derived` | The same fixtures with an operator who repeats or derives an incarnation | Limitation witnesses |
+
+The suite records each read and expects no outcome. The independent audit
+decides from the COMMIT record decoded on each node and from the node's row
+whether the designated writer and the read node hold the commit of the
+dependency. A position or a transaction ID decides nothing. For each refusal
+the audit names the check that decided it, from the phases the client
+traced. It requires `SATISFIED` with the commit on the read node for every
+control, and the following answers for the negative reads.
+
+| Read | Required answer |
+| --- | --- |
+| A dependency of the promotion that is not designated, in both directions | `AUTHORITY_UNKNOWN`, decided by the comparison of the incarnations before replay on the read node is observed |
+| A dependency whose incarnation was changed | The same |
+| A dependency without an incarnation | `INVALID_TOKEN` |
+| A read addressed to a listed node that is not designated | `AUTHORITY_UNKNOWN` without a connection |
+| A commit of the parent timeline beyond the fork point | `DIVERGED` |
+| The same read while the file is replaced | `TOPOLOGY_CHANGED` |
+| The file replaced by one that designates the other promotion, after the comparison and before replay on the read node is observed | `TOPOLOGY_CHANGED`, or `AUTHORITY_UNKNOWN` by the comparison |
+
+The audit also recomputes the comparison from the recorded files, requires
+that it was the first phase of the read and checks how the operator of each
+group assigned the incarnations. Missing evidence blocks the audit and a
+contradiction fails it.
+
+The comparison relies on the operator. The limitation witnesses are
+reported apart and are neither a pass nor a failure. Where two promotions
+carry one incarnation, repeated or derived from what they share, or a
+restored writer keeps the incarnation of the writer it was copied from, a
+read can be released without the commit of its dependency. The same holds
+for a designated reader that replays the other promotion: the incarnation
+names the branch of the writer and says nothing about the WAL that a reader
+replays. After a declared restore every dependency of the timeline that was
+issued before it is refused, including one whose commit the restored writer
+holds.
+
+A waiting read waits for replay only where its dependency is issued during
+the group. A dependency issued before the reads begin has been replayed
+when its reads start. The suite is scoped to the bounded application
+profile and its one lookup, the stock build and these fixtures. It does not
+cover a forged dependency: the profile trusts the origin of a dependency as
+before. It does not cover a clone that answers at the address of a
+designated node, a failover system in the place of the operator, or any
+route other than a direct connection. The earlier schedule of the same
+inputs, run on the client before the binding, is kept so that the evidence
+of that run can be audited again. The suite does not run it.
+
+Set `STOCK_PG_CONFIG` and `TLA2TOOLS_JAR` as for the
+[application-table proof](#validate-txa-23) and choose a free block of 24
+loopback ports. Run the following inside a clean candidate checkout as an
+unprivileged user.
+
+```bash
+proof=$(mktemp -d)
+git ls-files -z | xargs -0 sha256sum > "$proof/source.sha256"
+PG_CONFIG="$STOCK_PG_CONFIG" python3 -B lab/verify_issuing_lineage.py \
+    --root "$proof/lineage" --port 25000 \
+    --source-manifest "$proof/source.sha256"
+python3 -B lab/audit_issuing_lineage.py --root "$proof/lineage" \
+    --source-manifest "$proof/source.sha256" > "$proof/lineage-audit.json"
+python3 -B lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json \
+    --pg-ref REL_19_0 "$proof/lineage"
+python3 -B lab/verify_application_model.py --root "$proof/model" --tlc "$TLA2TOOLS_JAR"
+```
+
+The audit exits with 0 for `PASS`, 1 for `FAIL` and 2 for `BLOCKED`. Keep
+the raw observations private. [Model bounds](../model/README.md#issuing-lineage-txa-59)
 
 ## Waiting protected reads under overload (O2)
 

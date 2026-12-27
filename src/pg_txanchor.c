@@ -2488,7 +2488,11 @@ pg_txanchor_negotiate_0_7(PG_FUNCTION_ARGS)
 
     initStringInfo(&doc);
     appendStringInfo(&doc, "{\"contracts\": {\"txa-physical/1\": {\"state\": \"%s\"}}, ", state);
-    /* The word says that this backend can publish the value: see txa_report_ready(). */
+
+    /*
+     * The word says that this backend can publish the value: see
+     * txa_report_ready().
+     */
     appendStringInfo(&doc, "\"capabilities\": [%s], ",
                      commit_token_handle != NULL ? "\"token-report\"" : "");
     appendStringInfoString(&doc, "\"arming_modes\": [\"explicit\"], ");

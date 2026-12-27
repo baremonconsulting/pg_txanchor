@@ -590,9 +590,10 @@ class ScenarioOrderTests(unittest.TestCase):
             ("start", "designated")])
         issued = log[8:8 + 2 * len(lost)]
         self.assertEqual(len(lost), 4)
-        self.assertEqual(issued[::2], [("advance", "designated", 0x5000000 + cases.LOST_GAP * cases.SEGMENT)] * 4)
-        self.assertEqual(issued[1::2], [("capture", "designated", entry["request"], entry["operation"],
-                                         entry["key"], entry["value"]) for entry in lost])
+        self.assertEqual(issued[0:None:2],
+                         [("advance", "designated", 0x5000000 + cases.LOST_GAP * cases.SEGMENT)] * 4)
+        self.assertEqual(issued[1:None:2], [("capture", "designated", entry["request"], entry["operation"],
+                                             entry["key"], entry["value"]) for entry in lost])
         self.assertEqual(log[8 + 2 * len(lost):], [
             ("stop", "designated"),
             ("start", "restored"),

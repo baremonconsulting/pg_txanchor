@@ -467,5 +467,914 @@
       "allowed": true,
       "report": false
     }
+  ],
+  "negotiation": [
+    {
+      "name": "current",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "PROCEED",
+      "write": "PROCEED",
+      "kept": true
+    },
+    {
+      "name": "ready-without-report",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "PROCEED",
+      "write": "PROCEED",
+      "kept": true
+    },
+    {
+      "name": "ready-unknown-words-and-members",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\", \"note\": 1}}, \"capabilities\": [\"token-report\", \"later-word\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\", \"later\": true}, \"diagnostics\": {\"library_version\": \"9.9.9\", \"later\": [1, 2]}, \"later_member\": {\"a\": null}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "PROCEED",
+      "write": "PROCEED",
+      "kept": true
+    },
+    {
+      "name": "ready-without-diagnostics",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "PROCEED",
+      "write": "PROCEED",
+      "kept": true
+    },
+    {
+      "name": "ready-next-to-a-later-major",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}, \"txa-physical/2\": {\"phase\": 7}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "PROCEED",
+      "write": "PROCEED",
+      "kept": true
+    },
+    {
+      "name": "later-major-only",
+      "document": "{\"contracts\": {\"txa-physical/2\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:CONTRACT_UNKNOWN",
+      "write": "UNSUPPORTED:CONTRACT_UNKNOWN",
+      "kept": false
+    },
+    {
+      "name": "similar-identifier",
+      "document": "{\"contracts\": {\"txa-physical/10\": {\"state\": \"ready\"}, \"TXA-PHYSICAL/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:CONTRACT_UNKNOWN",
+      "write": "UNSUPPORTED:CONTRACT_UNKNOWN",
+      "kept": false
+    },
+    {
+      "name": "no-contract",
+      "document": "{\"contracts\": {}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:CONTRACT_UNKNOWN",
+      "write": "UNSUPPORTED:CONTRACT_UNKNOWN",
+      "kept": false
+    },
+    {
+      "name": "server-version-unqualified",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"SERVER_VERSION_UNQUALIFIED\"}}, \"capabilities\": [], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:SERVER_VERSION_UNQUALIFIED",
+      "write": "UNSUPPORTED:SERVER_VERSION_UNQUALIFIED",
+      "kept": false
+    },
+    {
+      "name": "incarnation-unavailable",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"BACKEND_INCARNATION_UNAVAILABLE\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": null, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:BACKEND_INCARNATION_UNAVAILABLE",
+      "write": "UNSUPPORTED:BACKEND_INCARNATION_UNAVAILABLE",
+      "kept": false
+    },
+    {
+      "name": "protocol-unproved",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"PROTOCOL_UNPROVED\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "write_repeated": "UNSUPPORTED:PROTOCOL_UNPROVED",
+      "read": "PROCEED",
+      "write": "REPEAT",
+      "kept": false
+    },
+    {
+      "name": "unknown-state",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"LATE_LOAD\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:STATE_UNKNOWN",
+      "write": "UNSUPPORTED:STATE_UNKNOWN",
+      "kept": false
+    },
+    {
+      "name": "state-in-other-case",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"READY\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:STATE_UNKNOWN",
+      "write": "UNSUPPORTED:STATE_UNKNOWN",
+      "kept": false
+    },
+    {
+      "name": "later-arming-mode-only",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"automatic\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "PROCEED",
+      "write": "UNSUPPORTED:ARMING_MODE",
+      "kept": true
+    },
+    {
+      "name": "no-arming-mode",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "PROCEED",
+      "write": "UNSUPPORTED:ARMING_MODE",
+      "kept": true
+    },
+    {
+      "name": "explicit-next-to-a-later-mode",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"automatic\", \"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "PROCEED",
+      "write": "PROCEED",
+      "kept": true
+    },
+    {
+      "name": "required-capability-offered",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "required": [
+        "token-report"
+      ],
+      "read": "PROCEED",
+      "write": "PROCEED",
+      "kept": true
+    },
+    {
+      "name": "required-capability-missing",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report-next\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "required": [
+        "token-report"
+      ],
+      "read": "UNSUPPORTED:CAPABILITY_MISSING",
+      "write": "UNSUPPORTED:CAPABILITY_MISSING",
+      "kept": true
+    },
+    {
+      "name": "reader-role",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": false,
+        "take": false
+      },
+      "read": "PROCEED",
+      "write": "UNSUPPORTED:PRIVILEGE_MISSING",
+      "kept": true
+    },
+    {
+      "name": "writer-role-without-take",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": false
+      },
+      "read": "PROCEED",
+      "write": "UNSUPPORTED:PRIVILEGE_MISSING",
+      "kept": true
+    },
+    {
+      "name": "role-without-validate",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": false,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:PRIVILEGE_MISSING",
+      "write": "UNSUPPORTED:PRIVILEGE_MISSING",
+      "kept": true
+    },
+    {
+      "name": "privilege-unknown",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": null,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:PRIVILEGE_MISSING",
+      "write": "UNSUPPORTED:PRIVILEGE_MISSING",
+      "kept": true
+    },
+    {
+      "name": "document-null",
+      "document": null,
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "document-not-text",
+      "document": 7,
+      "octets": 1,
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "document-empty",
+      "document": "",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "not-json",
+      "document": "ready",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "json-array",
+      "document": "[]",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "json-string",
+      "document": "\"ready\"",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "trailing-text",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}} ready",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "duplicate-member",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}, \"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "duplicate-state",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"PROTOCOL_UNPROVED\", \"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "contracts-missing",
+      "document": "{\"capabilities\": [], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "contracts-not-object",
+      "document": "{\"contracts\": [\"txa-physical/1\"], \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "contract-entry-not-object",
+      "document": "{\"contracts\": {\"txa-physical/1\": \"ready\"}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "contract-entry-null",
+      "document": "{\"contracts\": {\"txa-physical/1\": null}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "state-missing",
+      "document": "{\"contracts\": {\"txa-physical/1\": {}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "state-null",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": null}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "capabilities-missing",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "capabilities-not-array",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": \"token-report\", \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "capability-not-string",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [1], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "arming-modes-null",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [], \"arming_modes\": null, \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "incarnation-missing",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [], \"arming_modes\": [\"explicit\"]}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "incarnation-null-with-ready",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": null, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "incarnation-null-with-unproved",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"PROTOCOL_UNPROVED\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": null, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "incarnation-not-object",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": \"00112233445566778899aabbccddeeff\", \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "system-identifier-number",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": 7000000000000000001, \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "system-identifier-not-decimal",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"0x61\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "system-identifier-leading-zero",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"07\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "system-identifier-too-large",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"18446744073709551616\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "database-oid-string",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": \"16384\", \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "database-oid-zero",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 0, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "database-oid-too-large",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 4294967296, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "backend-pid-boolean",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": true, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "backend-pid-negative",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": -1, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "backend-pid-fraction",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242.5, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "backend-start-float",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456.0, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "backend-start-too-large",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 9223372036854775808, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "backend-start-missing",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "random-short",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddee\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "random-upper-case",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899AABBCCDDEEFF\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "random-null",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": null}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "number-not-finite",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": NaN, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "number-not-json-in-ignored-member",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}, \"later\": NaN}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "user-missing",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "session_user": null,
+      "read": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "write": "UNSUPPORTED:NEGOTIATION_MALFORMED",
+      "kept": false
+    },
+    {
+      "name": "withheld-over-the-bound",
+      "document": null,
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "octets": 8193,
+      "read": "UNSUPPORTED:NEGOTIATION_LIMIT",
+      "write": "UNSUPPORTED:NEGOTIATION_LIMIT",
+      "kept": false
+    },
+    {
+      "name": "received-over-the-bound",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": {\"system_identifier\": \"7000000000000000001\", \"database_oid\": 16384, \"backend_pid\": 4242, \"backend_start_us\": 851843000123456, \"random\": \"00112233445566778899aabbccddeeff\"}, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}, \"padding\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:NEGOTIATION_LIMIT",
+      "write": "UNSUPPORTED:NEGOTIATION_LIMIT",
+      "kept": false
+    },
+    {
+      "name": "error-42883",
+      "error": "42883",
+      "read": "UNSUPPORTED:42883",
+      "write": "UNSUPPORTED:42883",
+      "kept": false
+    },
+    {
+      "name": "error-3F000",
+      "error": "3F000",
+      "read": "UNSUPPORTED:3F000",
+      "write": "UNSUPPORTED:3F000",
+      "kept": false
+    },
+    {
+      "name": "error-42501",
+      "error": "42501",
+      "read": "UNSUPPORTED:42501",
+      "write": "UNSUPPORTED:42501",
+      "kept": false
+    },
+    {
+      "name": "error-58P01",
+      "error": "58P01",
+      "read": "UNSUPPORTED:58P01",
+      "write": "UNSUPPORTED:58P01",
+      "kept": false
+    },
+    {
+      "name": "error-XX000",
+      "error": "XX000",
+      "read": "UNSUPPORTED:XX000",
+      "write": "UNSUPPORTED:XX000",
+      "kept": false
+    },
+    {
+      "name": "error-25000",
+      "error": "25000",
+      "read": "UNSUPPORTED:25000",
+      "write": "UNSUPPORTED:25000",
+      "kept": false
+    },
+    {
+      "name": "error-22023",
+      "error": "22023",
+      "read": "UNSUPPORTED:22023",
+      "write": "UNSUPPORTED:22023",
+      "kept": false
+    },
+    {
+      "name": "error-cancelled",
+      "error": "57014",
+      "read": "CANCELLED",
+      "write": "CANCELLED",
+      "kept": false
+    },
+    {
+      "name": "error-08006",
+      "error": "08006",
+      "read": "TOPOLOGY_CHANGED",
+      "write": "TOPOLOGY_CHANGED",
+      "kept": false
+    },
+    {
+      "name": "error-08P01",
+      "error": "08P01",
+      "read": "TOPOLOGY_CHANGED",
+      "write": "TOPOLOGY_CHANGED",
+      "kept": false
+    },
+    {
+      "name": "error-57P01",
+      "error": "57P01",
+      "read": "TOPOLOGY_CHANGED",
+      "write": "TOPOLOGY_CHANGED",
+      "kept": false
+    },
+    {
+      "name": "error-57P02",
+      "error": "57P02",
+      "read": "TOPOLOGY_CHANGED",
+      "write": "TOPOLOGY_CHANGED",
+      "kept": false
+    },
+    {
+      "name": "error-40001",
+      "error": "40001",
+      "read": "TOPOLOGY_CHANGED",
+      "write": "TOPOLOGY_CHANGED",
+      "kept": false
+    },
+    {
+      "name": "error-without-sqlstate",
+      "error": null,
+      "read": "TOPOLOGY_CHANGED",
+      "write": "TOPOLOGY_CHANGED",
+      "kept": false
+    },
+    {
+      "name": "error-code-not-sqlstate",
+      "error": "ready:x",
+      "read": "UNSUPPORTED:SQLSTATE_UNKNOWN",
+      "write": "UNSUPPORTED:SQLSTATE_UNKNOWN",
+      "kept": false
+    }
   ]
 }

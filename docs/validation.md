@@ -58,7 +58,7 @@ Jan uses these results to proceed, narrow the proposed scope and retest it, or s
 | T16b | Malformed history line | HISTORY_UNKNOWN; the session survives (no FATAL) |
 | T16c | Non-monotonic TLI sequence in history | HISTORY_UNKNOWN |
 | T16d | Conflicting interval evidence for the operator-designated lineage, or an unresolved conflict between branches with the same TLI | HISTORY_UNKNOWN or AUTHORITY_UNKNOWN; never infer eligibility from matching numbers. |
-| T17 | Independent clone or reused timeline ID | UNSUPPORTED, CLUSTER_MISMATCH or HISTORY_UNKNOWN; never SATISFIED |
+| T17 | Independent clone or reused timeline ID | UNSUPPORTED, CLUSTER_MISMATCH, HISTORY_UNKNOWN or AUTHORITY_UNKNOWN; never SATISFIED |
 | T17a | Independent cluster (different system_identifier) | CLUSTER_MISMATCH |
 | T17b | Clone of the same cluster promoted in isolation (TLI reused, different switchpoint) | Never SATISFIED; numeric and strict-TLI baselines accept (sensitivity) |
 | T17c | Independently promoted branches have identical timeline history bytes. Compare an exact anchor unique to one branch and a genuine shared ancestor. | The clone path is unsupported. Matching numbers alone never yield SATISFIED; complete retained evidence may identify a lost commit only as a negative control. |
@@ -89,6 +89,8 @@ Jan uses these results to proceed, narrow the proposed scope and retest it, or s
 | T34b | Primary restored from a storage or VM snapshot on the same TLI; new commits pass the LSN of a lost commit | Documented unsupported negative control; the lost commit's token is never SATISFIED |
 | T35 | After lossy promotion of B, stale standby A can replay old WAL beyond B's switchpoint. Test completed replay beyond the fork and the interval in which the first out-of-prefix COMMIT is visible but replay completion is unpublished. | Reject A if it has already passed the fork. In the second run a completed-only release check accepts the read and the candidate discards it with TOPOLOGY_CHANGED. Compare the numeric, strict-timeline and local-ancestry-only baselines. Require SATISFIED for the same surviving anchor while A stays inside the prefix and on an eligible replica following B. |
 | T36 | Pause replay across acquisition of the protected statement snapshot. Also replace the direct session at each barrier, including a lookalike PID/start tuple, and change the operator-declared authority before result release. | A single-statement numeric assertion is the negative baseline. No protected result is released on lost session, stale snapshot or changed authority. Positive control keeps the same direct session, fresh snapshot and authority through result release. |
+
+**Known shortfall of the bounded application profile.** T17, T17c and T34b require that such a read is never `SATISFIED`. The bounded application profile meets this only when the operator's authority file gives every writer branch, including a restored writer, its own lineage incarnation; a read whose dependency carries another incarnation returns `AUTHORITY_UNKNOWN`. It can still release a read without its commit when two branches carry one incarnation, when a restore is not declared as a new branch, or when a designated reader replays the branch that is not designated. See [Scope and limitations](../README.md#scope-and-limitations) and the [lab guide](../lab/README.md#validate-txa-59).
 
 ### T35 replay race
 

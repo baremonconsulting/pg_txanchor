@@ -131,5 +131,241 @@ class NegotiationPackagingTests(unittest.TestCase):
         self.assertIn(control.group(1), re.findall(r'"([^"]+)"', accepted.group(1)))
 
 
+def part(text, start, end):
+    """The text between a heading or a marker and the next end marker, with white space collapsed."""
+    return squeeze(text.split(start, 1)[1].split(end, 1)[0])
+
+
+class NegotiationDocumentationTests(unittest.TestCase):
+    """What the repository says about txanchor.negotiate() and about the negotiation
+    of the laboratory client.  Each test names facts that a reader acts on."""
+
+    STATES = ("SERVER_VERSION_UNQUALIFIED", "BACKEND_INCARNATION_UNAVAILABLE", "PROTOCOL_UNPROVED")
+
+    def guide(self):
+        return part(read("lab/README.md"), "### Contract negotiation (experimental)", "\n### ")
+
+    def architecture(self):
+        return part(read("docs/architecture.md"), "## Contract negotiation (experimental)", "\n## ")
+
+    def changelog(self):
+        return part(read("CHANGELOG.md"), "## 0.7.0 — unreleased", "\n## ")
+
+    def checks(self):
+        return part(read("docs/validation.md"), "## Contract negotiation checks", "\n## ")
+
+    def test_guide_lists_the_new_grant(self):
+        grant = part(read("lab/README.md"), "CREATE ROLE txanchor_client NOLOGIN;", "```")
+        self.assertIn("txanchor.negotiate()", grant)
+        self.assertIn("Versions before 0.7.0 have no `txanchor.negotiate()`", squeeze(read("lab/README.md")))
+        for name, text in (("lab/README.md", self.guide()), ("CHANGELOG.md", self.changelog()),
+                           ("README.md", part(read("README.md"), "**Upgrade.**", "**Check.**"))):
+            with self.subTest(document=name):
+                self.assertIn("EXECUTE on `txanchor.negotiate()`", text)
+                # A session that only reads negotiates as well.
+                self.assertRegex(text, "writer and (the )?reader")
+
+    def test_readme_names_the_versions_that_a_database_reports(self):
+        readme = squeeze(read("README.md"))
+        self.assertIn("Version 0.7.0 on `main`", readme)
+        self.assertIn("`v0.6.0-preview.1`", readme)
+        self.assertIn("`pg_extension.extversion` is `0.7.0`", readme)
+        self.assertIn("should return `0.7.0`", readme)
+        self.assertIn("UPDATE TO '0.7.0'", readme)
+        # The two older identifiers answer as before.
+        self.assertIn("`pg_txanchor/0.4.0 pg19-exact-capture-probe`", readme)
+        self.assertIn("`pg_txanchor/0.6.0 txa-v2-exact direct-physical token-report`", readme)
+
+    def test_guide_gives_the_statement_and_the_members_of_the_document(self):
+        guide = self.guide()
+        self.assertIn("SELECT txanchor.negotiate();", guide)
+        for member in ("contracts", "capabilities", "arming_modes", "incarnation", "diagnostics",
+                       "system_identifier", "database_oid", "backend_pid", "backend_start_us", "random",
+                       "extension_version", "library_version", "library_server_version_num"):
+            self.assertIn(f"`{member}`", guide, member)
+        for value in ("`txa-physical/1`", "`explicit`", "`token-report`"):
+            self.assertIn(value, guide)
+        self.assertIn("database in which it is called", guide)
+        self.assertIn("standalone", guide)
+        self.assertIn("outside a transaction block", guide)
+        self.assertIn("simple query protocol", guide)
+
+    def test_documents_name_the_closed_list_of_states_in_the_order_of_their_precedence(self):
+        guide, architecture = self.guide(), self.architecture()
+        # The rows of the state table follow the order in which the function reports.
+        rows = [guide.index(f"| `{state}` |") for state in self.STATES]
+        self.assertEqual(sorted(rows), rows)
+        self.assertIn("reports the first in this order", guide)
+        self.assertIn("first `SERVER_VERSION_UNQUALIFIED`, then `BACKEND_INCARNATION_UNAVAILABLE`, "
+                      "then `PROTOCOL_UNPROVED`", architecture)
+        for name, text in (("lab/README.md", guide), ("docs/architecture.md", architecture)):
+            with self.subTest(document=name):
+                self.assertIn("`ready`", text)
+                self.assertIn("closed for contract major 1", text)
+        self.assertIn("never reports `LATE_LOAD`", guide)
+        self.assertIn("never as an error", guide)
+
+    def test_guide_says_what_can_be_null_and_that_no_node_identifier_is_returned(self):
+        for name, text in (("lab/README.md", self.guide()), ("docs/architecture.md", self.architecture())):
+            with self.subTest(document=name):
+                self.assertIn("only member that can be null", text)
+                self.assertIn("no node identifier", text)
+
+    def test_durability_settings_are_named_as_outside_the_state(self):
+        readme = part(read("README.md"), "**Contract negotiation.**", "\n- **")
+        for name, text in (("lab/README.md", self.guide()), ("README.md", readme),
+                           ("docs/architecture.md", self.architecture())):
+            with self.subTest(document=name):
+                for setting in ("`fsync`", "`wal_level`", "`synchronous_commit`"):
+                    self.assertIn(setting, text)
+                self.assertIn("`COMMITTED_NO_TOKEN`", text)
+                self.assertIn("`UNAVAILABLE:DURABILITY_UNPROVED`", text)
+                self.assertIn("role of the node", text)
+
+    def test_guide_says_that_capture_does_not_recognise_the_call(self):
+        guide = self.guide()
+        self.assertIn("not one of the calls that capture recognises", guide)
+        for outcome in ("`UNAVAILABLE:UNSUPPORTED_EFFECT`", "`UNAVAILABLE:NO_TOKEN`",
+                        "`UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS`"):
+            self.assertIn(outcome, guide)
+        readme = part(read("README.md"), "**Contract negotiation.**", "\n- **")
+        self.assertIn("leaves the transaction without a token", readme)
+
+    def test_architecture_states_the_result_shape_and_the_symbol_rule(self):
+        architecture = self.architecture()
+        for words in ("one `text` value", "never changes", "no check of a row type",
+                      "`pg_txanchor_negotiate_0_7`", "symbol of its own", "keeps every earlier symbol",
+                      "`STABLE`", "`PARALLEL RESTRICTED`", "privileges of the caller", "revoked from `PUBLIC`",
+                      "parallel worker", "without hooks", "`DISCARD ALL`", "`RESET ALL`", "drawn once",
+                      "not a configuration parameter", "must not branch"):
+            self.assertIn(words, architecture, words)
+        table = part(read("docs/architecture.md"), "| Interface | Purpose |", "\n\n")
+        self.assertIn("`txanchor.negotiate()`", table)
+
+    def test_guide_gives_the_rules_of_the_laboratory_client(self):
+        guide = self.guide()
+        for words in ("42883", "3F000", "42501", "`UNSUPPORTED`", "`CANCELLED`", "`TOPOLOGY_CHANGED`",
+                      "`TIMEOUT`", "8192", "repeats the negotiation once", "ignores",
+                      "session user and the current user", "`lab/negotiation.py`"):
+            self.assertIn(words, guide, words)
+
+    def test_documents_do_not_call_the_kept_result_qualified(self):
+        for name, text in (("lab/README.md", self.guide()), ("CHANGELOG.md", self.changelog()),
+                           ("docs/validation.md", self.checks()),
+                           ("README.md", part(read("README.md"), "**Contract negotiation.**", "\n- **"))):
+            with self.subTest(document=name):
+                self.assertIn("for the life of one session", text)
+                self.assertRegex(text, r"not (been )?qualified")
+                self.assertIn("TXA-61", text)
+
+    def test_token_report_negotiation_is_described_as_unchanged(self):
+        # The reference client still decides about the token report with capabilities().
+        for name, text in (("lab/README.md", self.guide()), ("CHANGELOG.md", self.changelog())):
+            with self.subTest(document=name):
+                self.assertIn("`txanchor.capabilities()`", text)
+                self.assertIn("`txanchor.probe_version()`", text)
+
+    def test_changelog_names_the_upgrade_steps_and_the_visible_changes(self):
+        changelog = self.changelog()
+        for fact in ("experimental", "`txanchor.negotiate()`", "ALTER EXTENSION pg_txanchor UPDATE",
+                     "42883", "must reconnect", "`shared_preload_libraries`", "restart",
+                     "first statement of every session", "`lab/verify_negotiation.py`"):
+            self.assertIn(fact, changelog, fact)
+        self.assertLess(read("CHANGELOG.md").index("## 0.7.0 — unreleased"),
+                        read("CHANGELOG.md").index("## Unreleased — laboratory qualification (SQL version 0.6.0)"))
+
+    def test_validation_plan_records_what_the_checks_observed_and_where_evidence_ends(self):
+        checks = self.checks()
+        for fact in ("`pg_txanchor_negotiate`", "`lab/verify_negotiation.py`", "`lab/verify_unqualified_server.sh`",
+                     "`test/test_txa60_negotiation.py`", "42883", "3F000", "42501", "58P01", "pg_upgrade",
+                     "`PROTOCOL_UNPROVED`", "`BACKEND_INCARNATION_UNAVAILABLE`", "`SERVER_VERSION_UNQUALIFIED`",
+                     "`SET LOCAL synchronous_commit = off`", "`COMMITTED_NO_TOKEN`", "injection points",
+                     "not run in CI", "`dynamic_library_path`", "scripted"):
+            self.assertIn(fact, checks, fact)
+
+    def test_testing_guide_lists_the_suite_and_the_checks(self):
+        testing = read("TESTING.md")
+        self.assertIn("runs eight suites one at a time", testing)
+        for name in ("`pg_txanchor_negotiate`", "lab/verify_negotiation.py", "test_txa60_negotiation"):
+            self.assertIn(name, testing)
+
+    def test_user_documents_do_not_present_the_test_hook_as_a_feature(self):
+        # A build with injection points can make the random draw fail in a test.
+        for name in ("README.md", "CHANGELOG.md", "docs/architecture.md", "SECURITY.md", "docs/scope.md"):
+            with self.subTest(document=name):
+                self.assertNotIn("pg-txanchor-incarnation-random", read(name))
+                self.assertNotIn("injection", read(name).lower())
+
+    def test_example_loads_the_library_with_the_negotiation_statement(self):
+        example = part(read("README.md"), "## Example", "```sql")
+        self.assertIn("`SELECT txanchor.negotiate()`", example)
+        capture = part(read("lab/README.md"), "## Exact capture protocol", "Send each command")
+        self.assertIn("`SELECT txanchor.negotiate()`", capture)
+
+
+class NegotiationWorkflowTests(unittest.TestCase):
+    """CI runs the check of the mixed upgrade states with a port block of its own, scans
+    the server logs of its clusters and keeps its evidence."""
+
+    PREVIOUS = "5c5203e8dd0c6d076f7605f28cc09fbed1ce7fe4"
+
+    def setUp(self):
+        self.ci = read(".github/workflows/ci.yml")
+
+    def step(self, name):
+        return self.ci.split(f"      - name: {name}\n", 1)[1].split("\n      - name: ", 1)[0]
+
+    def test_ci_installs_the_previous_version_into_a_copy_of_the_installation(self):
+        step = self.step("Install the previous extension version into a copy of the PostgreSQL installation")
+        self.assertIn('cp -a "$PG_PREFIX" "$TXA60_PREVIOUS_PREFIX"', step)
+        # The copy first loses the files of this version, then receives the previous ones.
+        uninstall = step.index('make PG_CONFIG="$TXA60_PREVIOUS_PREFIX/bin/pg_config" uninstall')
+        install = step.index('make -C "$TXA60_PREVIOUS_SRC" PG_CONFIG="$TXA60_PREVIOUS_PREFIX/bin/pg_config" install')
+        self.assertLess(uninstall, install)
+        self.assertIn(f"git archive {self.PREVIOUS} | tar -x -C \"$TXA60_PREVIOUS_SRC\"", step)
+        self.assertRegex(step, r"(?m)^        shell: bash$")
+        for variable in ("TXA60_ROOT", "TXA60_PREVIOUS_SRC", "TXA60_PREVIOUS_PREFIX"):
+            self.assertIn(f'echo "{variable}=$RUNNER_TEMP/', self.ci)
+
+    def test_ci_runs_the_check_with_both_installations(self):
+        step = self.step("Check contract negotiation on mixed upgrade states and library loads")
+        self.assertIn("id: txa60_checks", step)
+        self.assertRegex(step, r'PG_CONFIG="\$PG_PREFIX/bin/pg_config" python3 -B lab/verify_negotiation\.py \\\n'
+                               r' +--root "\$TXA60_ROOT" --port [0-9]+ \\\n'
+                               r' +--old-pg-config "\$TXA60_PREVIOUS_PREFIX/bin/pg_config"')
+        self.assertLess(self.ci.index("lab/verify_history_cache.py"), self.ci.index("lab/verify_negotiation.py"))
+
+    def test_the_check_has_a_port_block_of_its_own(self):
+        first = int(re.search(r"--root \"\$TXA60_ROOT\" --port ([0-9]+)", self.ci).group(1))
+        per_seed = int(re.search(r"(?m)^PORTS_PER_SEED = ([0-9]+)$", read("lab/lineage_lab.py")).group(1))
+        block = set(range(first, first + per_seed))
+        others = set()
+        for other in re.findall(r"--port ([0-9]+)", self.ci):
+            if int(other) != first:
+                others.update(range(int(other), int(other) + per_seed))
+        lineage = read("lab/verify_lineage.sh")
+        txa3 = int(re.search(r"PORT=\$\{TXA3_PORT:-([0-9]+)\}", lineage).group(1))
+        runs = int(re.search(r"RUNS=\$\{TXA3_RUNS:-([0-9]+)\}", lineage).group(1))
+        others.update(range(txa3, txa3 + runs * per_seed))
+        others.update(range(15491, 15491 + 100))
+        self.assertEqual(3, len(re.findall(r"--port ([0-9]+)", self.ci)) - 1)
+        self.assertFalse(block & others, sorted(block & others))
+        self.assertTrue(max(block) < 32768)
+
+    def test_server_logs_of_the_check_are_scanned_and_its_evidence_is_kept(self):
+        condition = "        if: always() && steps.txa60_checks.outcome != 'skipped'\n"
+        scan = self.step("Scan server logs after the TXA-60 checks")
+        self.assertIn(condition, scan)
+        self.assertIn('--pg-ref "$PG_TAG" --label "TXA-60 checks" "$TXA60_ROOT"', scan)
+        upload = self.step("Upload the TXA-60 check evidence")
+        self.assertIn(condition, upload)
+        self.assertIn("name: pg-txanchor-txa60-evidence${{ matrix.artifact_suffix }}", upload)
+        for pattern in ("${{ env.TXA60_ROOT }}/*.jsonl", "${{ env.TXA60_ROOT }}/*.log",
+                        "${{ env.TXA60_ROOT }}/result.json"):
+            self.assertIn(pattern, upload)
+        self.assertIn("if-no-files-found: error", upload)
+        self.assertLess(self.ci.index("lab/verify_negotiation.py"), self.ci.index('--label "TXA-60 checks"'))
+
+
 if __name__ == "__main__":
     unittest.main()

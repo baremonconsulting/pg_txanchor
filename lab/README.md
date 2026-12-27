@@ -20,7 +20,7 @@ PGHOST=127.0.0.1 PGPORT="$PRIMARY_PORT" make installcheck PG_CONFIG="$PG_CONFIG"
 
 The build checks that `REL_19_0` resolves to `5c839a2a08b9b87a349be97371fac6c5a2873b10`. It installs `pg_walinspect`, enables assertions, debug symbols, OpenSSL and TAP support, and writes the resolved source and build options to `$TXA_BUILD_ROOT/pg19-build-identity.txt`. The matrix uses Python 3.11 or newer with psycopg2.
 
-The extension builds only against PostgreSQL 19.0. It captures and answers protected reads only on a server that reports the `server_version_num` of that build, because its parameter and statement checks read internals of that release and its replay and history reads rest on recovery behaviour verified on it. On a server of another minor release of PostgreSQL 19, for example after a minor update of the server packages, the library logs a warning and installs no hooks, so a server with `pg_txanchor` in `shared_preload_libraries` can still start. Every `arm` call with a valid request ID then returns `UNSUPPORTED:SERVER_VERSION_UNQUALIFIED`, `validate` returns `UNSUPPORTED` with the identity of the backend but without replay positions or history, `history` returns `HISTORY_UNKNOWN`, and `capabilities` answers as before. A server of another major release rejects the library, so a server that preloads it does not start. `lab/verify_unqualified_server.sh` checks the behaviour on another minor release. `PG_CONFIG` names that server in a disposable installation: the script copies the library and SQL files of the qualified installation into it, as a minor update leaves them, and leaves them there. It starts that server with the library preloaded and checks the warning, `arm` with extension versions 0.2.0, 0.3.0 and 0.5.0, `capture_write`, `take_commit_token`, the read functions, a late load without preload and the server log scan. With `UNQUALIFIED_GDB_PREFIX` set, for example to `sudo -n timeout -k 5s 60s` as in CI, it also reads the postmaster with gdb and checks that no hook and no transaction callback of the library is set. It refuses to run as root or to replace files of another pg_txanchor build in that installation. It also refuses an `UNQUALIFIED_ROOT` that is not empty, a port that is in use, invalid or in the ephemeral range (default 15542), the qualified release itself and another major version. CI runs the script against the pinned source with its version raised to 19.1. That shows the version check, not that a real minor release keeps every symbol the library uses, so run the script against the server of each new minor release as well.
+The extension builds only against PostgreSQL 19.0. It captures and answers protected reads only on a server that reports the `server_version_num` of that build, because its parameter and statement checks read internals of that release and its replay and history reads rest on recovery behaviour verified on it. On a server of another minor release of PostgreSQL 19, for example after a minor update of the server packages, the library logs a warning and installs no hooks, so a server with `pg_txanchor` in `shared_preload_libraries` can still start. Every `arm` call with a valid request ID then returns `UNSUPPORTED:SERVER_VERSION_UNQUALIFIED`, `validate` returns `UNSUPPORTED` with the identity of the backend but without replay positions or history, `history` returns `HISTORY_UNKNOWN`, and `capabilities` answers as before. `negotiate` reports the state `SERVER_VERSION_UNQUALIFIED` with no capability word, and the laboratory client refuses a session there after its negotiation statement, before it sends any other statement. A server of another major release rejects the library, so a server that preloads it does not start. `lab/verify_unqualified_server.sh` checks the behaviour on another minor release. `PG_CONFIG` names that server in a disposable installation: the script copies the library and SQL files of the qualified installation into it, as a minor update leaves them, and leaves them there. It starts that server with the library preloaded and checks the warning, `arm` with extension versions 0.2.0, 0.3.0 and 0.5.0, `capture_write`, `take_commit_token`, the read functions, the answer of `negotiate` with extension version 0.7.0, a writer and a reader session of the laboratory client (`lab/verify_unqualified_client.py`), a late load without preload and the server log scan. With `UNQUALIFIED_GDB_PREFIX` set, for example to `sudo -n timeout -k 5s 60s` as in CI, it also reads the postmaster with gdb and checks that no hook and no transaction callback of the library is set. It refuses to run as root or to replace files of another pg_txanchor build in that installation. It also refuses an `UNQUALIFIED_ROOT` that is not empty, a port that is in use, invalid or in the ephemeral range (default 15542), the qualified release itself and another major version. CI runs the script against the pinned source with its version raised to 19.1. That shows the version check, not that a real minor release keeps every symbol the library uses, so run the script against the server of each new minor release as well.
 
 ```bash
 PG_CONFIG=/path/to/other-release/bin/pg_config \
@@ -59,8 +59,13 @@ PG_CONFIG=/path/to/pg_config CANARY_ROOT=/tmp/log-scan-canary ./lab/verify_log_s
 
 ## Exact capture protocol
 
-On an operator-provisioned direct connection, preload the probe with a
-standalone simple-query `SELECT txanchor.probe_version()`. Send each command as
+On an operator-provisioned direct connection, first send the negotiation
+statement, `SELECT txanchor.negotiate()`, as a standalone simple-query statement
+outside a transaction block. It loads the library on the backend and reports
+whether the backend is ready; see
+[contract negotiation](#contract-negotiation-experimental). Versions before
+0.7.0 have no such function: there, load the library with a standalone
+simple-query `SELECT txanchor.probe_version()`. Send each command as
 a separate statement. Pass the arguments of an API call by position, as untyped
 string literals or as parameters of type `text` or of no declared type, which
 PostgreSQL resolves to `text`. The extension sees neither parse analysis nor
@@ -81,9 +86,12 @@ a simple-query statement removes it. An unnamed statement removed between
 `UNSUPPORTED:PROTOCOL_UNPROVED` too. A backend that loaded the library through
 the extended protocol has not seen the earlier Parses, so it must run one
 simple-query statement first. The same applies to a load through
-`session_preload_libraries` or `local_preload_libraries`. A preload through
-`shared_preload_libraries` or a load by a simple-query statement needs nothing
-more. A client that checks its connection with an empty extended-protocol
+`session_preload_libraries` or `local_preload_libraries`. It also applies, with
+a preload through `shared_preload_libraries`, to a connection whose first
+statement arrives in the extended protocol, because the Parse of that statement
+comes before the first hook of the backend. A preloaded connection that starts
+with a simple-query statement and a load by a simple-query statement need
+nothing more. A client that checks its connection with an empty extended-protocol
 statement must bind it, replace it with another unnamed statement or run a
 simple-query statement before `BEGIN`. After `arm`, a Parse executes no
 statement and does not count by itself. A Bind is judged with the statement it
@@ -281,6 +289,181 @@ The paired WAL test compares armed and unarmed application writes. T12a and
 T12b also match the completed replay end on separate paused inclusive recovery
 targets. [Evidence and recorded commands](../evidence/TXA-2/result.md)
 
+### Contract negotiation (experimental)
+
+Version 0.7.0 adds `txanchor.negotiate()`. A client calls it before the first
+statement of the protocol to learn which contract the server offers and in which
+state the backend is. The function, the format of its answer and the client
+rules below are experimental and may change.
+
+Send the call as a standalone statement, outside a transaction block and with
+the simple query protocol, as the first statement on a connection:
+
+```sql
+SELECT txanchor.negotiate();
+```
+
+The statement is also the step that loads the library on the backend. The
+answer is one `text` value: a JSON document in ASCII, shorter than 1024 bytes,
+which the server returns on one line. It applies to the database in which it is
+called.
+
+```json
+{"contracts": {"txa-physical/1": {"state": "ready"}},
+ "capabilities": ["token-report"],
+ "arming_modes": ["explicit"],
+ "incarnation": {"system_identifier": "7613482950172846139",
+                 "database_oid": 16384, "backend_pid": 40112,
+                 "backend_start_us": 851677200123456,
+                 "random": "5e1f0c7ab2d94e63a8c1f7d2093b6e4a"},
+ "diagnostics": {"extension_version": "0.7.0", "library_version": "0.7.0",
+                 "library_server_version_num": 190000}}
+```
+
+- `contracts` maps every contract identifier that the server offers to its
+  state. An identifier is a profile name and a major number, without an
+  extension version, a PostgreSQL version or a transport. Version 0.7.0 offers
+  `txa-physical/1`.
+- `capabilities` lists capability words. `token-report` says that this backend
+  can deliver a result with the [token report](#token-report-experimental).
+- `arming_modes` lists the arming modes that the server accepts for the calling
+  role. Contract major 1 has one mode, `explicit`: only a call of `arm` arms a
+  transaction.
+- `incarnation` identifies the backend: `system_identifier` as a decimal
+  string, `database_oid`, `backend_pid`, `backend_start_us`, which is the start
+  of the backend in microseconds since 2000-01-01 00:00:00 UTC, and `random`,
+  32 hexadecimal digits from the strong random source of the server. The
+  backend draws the value once in its life, at its first call of the function
+  and never in a parallel worker. The value is not a configuration parameter.
+  `DISCARD ALL`, `RESET ALL`, a change of the session user and the abort of a
+  transaction or a subtransaction leave it as it is.
+- `diagnostics` holds `extension_version`, `library_version` and
+  `library_server_version_num` for a person who reads the answer. A client must
+  not branch on them. `extension_version` is left out when the catalogue holds
+  no short version string.
+
+The answer has no node identifier. `incarnation` is the only member that can be
+null, and only in the state `BACKEND_INCARNATION_UNAVAILABLE`. A client ignores
+members, capability words and contract identifiers that it does not know.
+
+The state of a contract is `ready` or exactly one reason of a closed list. When
+more than one condition holds, the function reports the first in this order.
+
+| State | Condition | Ends with |
+| --- | --- | --- |
+| `SERVER_VERSION_UNQUALIFIED` | The server reports a release that the library is not qualified for. The library has installed no hooks and `capabilities` is empty. | A library built for the release of the server. |
+| `BACKEND_INCARNATION_UNAVAILABLE` | The backend could not draw its random value. `incarnation` is null. | A later call that draws the value. |
+| `PROTOCOL_UNPROVED` | The backend may hold a statement whose Parse the library did not see, so `arm` refuses a transaction whose `BEGIN` arrives in the extended query protocol. | One top-level statement in the simple query protocol. |
+
+The list is closed for contract major 1, and a client treats every other value
+as unsupported. The function reports the state as data, never as an error. It
+never reports `LATE_LOAD`: the negotiation statement is itself the load step,
+and that condition ends with the transaction of the statement.
+`PROTOCOL_UNPROVED` answers only a call that arrives in the extended query
+protocol: after a load on demand in that protocol, after a load through
+`session_preload_libraries`, and, with the library in
+`shared_preload_libraries`, on a connection whose first statement arrived in
+that protocol. A negotiation statement in the simple query protocol is itself a
+top-level statement of that protocol and is answered `ready` unless one of the
+other two conditions holds.
+
+The state does not cover the role of the node, and it does not cover the
+durability settings `fsync`, `wal_level` and `synchronous_commit`. `arm`
+refuses on a standby as before. The server judges durability at `COMMIT`,
+because a transaction can change `synchronous_commit` itself: after a commit
+without proven durability, `take_commit_token` answers
+`UNAVAILABLE:DURABILITY_UNPROVED`, and the reference client returns
+`COMMITTED_NO_TOKEN` without a token, so that no read can depend on the commit.
+In the laboratory a write with `SET LOCAL synchronous_commit = off`, after a
+negotiation that answered `ready`, ended in exactly this way. The refusals of
+`arm`, `validate` and `history` are unchanged.
+
+`txanchor.negotiate()` is not one of the calls that capture recognises. The
+statement that calls it counts as any other statement. Inside an armed
+transaction it leaves the transaction without a token
+(`UNAVAILABLE:UNSUPPORTED_EFFECT`). Between `COMMIT` and `take_commit_token` it
+discards the pending result (`UNAVAILABLE:NO_TOKEN`). Between `BEGIN` and `arm`
+it makes `arm` return `UNSUPPORTED:ARM_MUST_PRECEDE_EFFECTS`. Negotiate before
+`BEGIN` or after the token has been taken.
+
+The function runs with the privileges of the caller, and EXECUTE on it is
+revoked from `PUBLIC`. Grant EXECUTE on `txanchor.negotiate()` to the roles of
+the writer and the reader sessions; see the
+[role grants](#direct-read-candidate). The function is declared `STABLE` and
+`PARALLEL RESTRICTED`, and it raises an error in a parallel worker.
+
+**Client rules.** `lab/negotiation.py` holds the rules of the laboratory
+client. A session of `lab/direct_client.py` sends the negotiation as its first
+statement, before the identity statement, which calls `validate`. The statement
+returns the document together with the session user, the current user and the
+privileges on `validate`, `arm` and `take_commit_token`, and the server bounds
+the document to 8192 bytes. What the client does not know fails closed, before
+the first statement of the protocol:
+
+| Negotiation | Outcome of the session or the cycle |
+| --- | --- |
+| An error with SQLSTATE 42883 (no function, or a loaded library without its symbol), 3F000 (no schema), 42501 (no privilege) or any other SQLSTATE that the next two rows do not name, such as 58P01 for a missing library file | `UNSUPPORTED` with the SQLSTATE as the reason, for example `UNSUPPORTED:42883` |
+| A cancel, SQLSTATE 57014 | `CANCELLED` |
+| No SQLSTATE, class 08, 57P01, 57P02 or 40001 | `TOPOLOGY_CHANGED` |
+| The deadline of the request has passed | `TIMEOUT` |
+| A document that is not the expected JSON, or is longer than the bound | `UNSUPPORTED:NEGOTIATION_MALFORMED` or `UNSUPPORTED:NEGOTIATION_LIMIT` |
+| No contract identifier that the client knows | `UNSUPPORTED:CONTRACT_UNKNOWN` |
+| A state that concerns the cycle and is not `ready` | `UNSUPPORTED` with the state as the reason; `UNSUPPORTED:STATE_UNKNOWN` for a value outside the list |
+| A session that writes without the arming mode `explicit`, a capability word that the request requires and the answer lacks, or no privilege on a call that the cycle makes | `UNSUPPORTED:ARMING_MODE`, `UNSUPPORTED:CAPABILITY_MISSING` or `UNSUPPORTED:PRIVILEGE_MISSING` |
+
+`SERVER_VERSION_UNQUALIFIED` and `BACKEND_INCARNATION_UNAVAILABLE` concern
+sessions that write and sessions that read. `PROTOCOL_UNPROVED` concerns a
+session that writes: the client sends one `SELECT 1`, repeats the negotiation
+once, and ends with `UNSUPPORTED:PROTOCOL_UNPROVED` when the second answer is
+the same. The client ignores capability words and members that it does not know
+and never branches on the diagnostics.
+
+A result is valid only for the backend incarnation that returned it and for the
+session user and the current user that asked. The client compares the
+incarnation with the identity statement of the session and binds the session to
+it; a later answer with another incarnation gives `TOPOLOGY_CHANGED`. It keeps
+a `ready` result for the life of one session, in which it changes neither user.
+A reply of `arm` or an outcome of `validate` that refuses with a reason of the
+state list ends the kept result, and the next cycle on that backend negotiates
+again before its first statement. The kept result has not been qualified across
+the laboratory suites; that qualification is the scope of work item TXA-61.
+
+A write cycle no longer sends `SELECT txanchor.probe_version()`; the statements
+between `BEGIN` and the delivery of the token are the same as before. The
+[token report](#token-report-experimental) is still negotiated with
+`txanchor.capabilities()`, as that section describes. `txanchor.capabilities()`
+and `txanchor.probe_version()` answer as before.
+
+**Upgrade.** Install the new files, run
+`ALTER EXTENSION pg_txanchor UPDATE TO '0.7.0'` as the extension owner on the
+writer, and grant EXECUTE on `txanchor.negotiate()` to the roles of the writer
+and the reader sessions. The update adds the function and grants it to nobody.
+It drops nothing and changes no existing signature or grant. The states of an
+installation between these steps answer as follows, and in each of them the
+laboratory client refuses the session with `UNSUPPORTED` and the SQLSTATE
+before any statement of the protocol:
+
+- A database that has not been updated, also in a cluster after `pg_upgrade`,
+  has no such function: SQLSTATE 42883.
+- A session that loaded the previous library before the files were replaced
+  keeps that library. Its negotiation fails with 42883
+  (`could not find function "pg_txanchor_negotiate_0_7"`), and so does
+  `ALTER EXTENSION pg_txanchor UPDATE` in such a session, which changes nothing.
+  Such sessions must reconnect.
+- A standby replays the new catalogue. With the previous library it answers
+  42883 in the same way, and without the library file 58P01. Install the new
+  library on every standby.
+- With the previous library in `shared_preload_libraries`, every backend
+  inherits it from the postmaster. In one laboratory run the update and a new
+  `CREATE EXTENSION` failed with 42883 and changed nothing until the server was
+  restarted.
+
+`lab/verify_negotiation.py` checks these states, the library loads, the
+incarnations and the durability case on disposable clusters, and
+`lab/verify_unqualified_server.sh` checks the answer and the client on a server
+of another minor release. The [validation plan](../docs/validation.md#contract-negotiation-checks)
+lists what each check observed and where its evidence ends.
+
 ### Token report (experimental)
 
 Version 0.6.0 adds an experimental way to receive the result without
@@ -380,14 +563,17 @@ or `ALTER EXTENSION pg_txanchor UPDATE`. Give the application login membership i
 CREATE ROLE txanchor_client NOLOGIN;
 CREATE ROLE txanchor_diagnostics NOLOGIN;
 GRANT USAGE ON SCHEMA txanchor TO txanchor_client, txanchor_diagnostics;
-GRANT EXECUTE ON FUNCTION txanchor.probe_version(), txanchor.capabilities(),
+GRANT EXECUTE ON FUNCTION txanchor.negotiate(), txanchor.probe_version(), txanchor.capabilities(),
     txanchor.arm(text), txanchor.arm(text, text), txanchor.capture_write(text, text, text),
     txanchor.take_commit_token(text), txanchor.validate(text) TO txanchor_client;
 GRANT SELECT (request_id, op_id, full_xid) ON txanchor.capture_receipts TO txanchor_client;
 GRANT EXECUTE ON FUNCTION txanchor.history() TO txanchor_diagnostics;
 ```
 
-Version 0.5.0 has no `txanchor.arm(text, text)`; leave it out there.
+Version 0.5.0 has no `txanchor.arm(text, text)`; leave it out there. Versions
+before 0.7.0 have no `txanchor.negotiate()`; leave it out there as well. A
+role that only reads needs `txanchor.negotiate()` and `txanchor.validate(text)`
+of these functions.
 
 `validate(token)` runs with the caller's privileges. It returns a local outcome,
 target identity, two paired replay positions and the normalized history used in
@@ -396,6 +582,8 @@ target's completed replay prefix. A NULL token requests an observation only.
 History reads are limited to 64 KiB from the current timeline's history file.
 `history()` provides current local history to the diagnostics role on writers
 and standbys. `capabilities()` reports the installed candidate library profile.
+`negotiate()` reports the contract, the state of the backend and its
+incarnation; see [contract negotiation](#contract-negotiation-experimental).
 
 The client uses the operator's authority and the same authenticated physical
 connection throughout the attempt. It checks completed coverage before acquiring

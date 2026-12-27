@@ -55,6 +55,9 @@ jobs:
           echo "TXA3_PUBLIC=$RUNNER_TEMP/txa3-lineage-public" >> "$GITHUB_ENV"
           echo "TXA44_CLIENT_ROOT=$RUNNER_TEMP/txa44-report-client" >> "$GITHUB_ENV"
           echo "TXA52_ROOT=$RUNNER_TEMP/txa52-checks" >> "$GITHUB_ENV"
+          echo "TXA60_ROOT=$RUNNER_TEMP/txa60-checks" >> "$GITHUB_ENV"
+          echo "TXA60_PREVIOUS_SRC=$RUNNER_TEMP/txa60-previous-source" >> "$GITHUB_ENV"
+          echo "TXA60_PREVIOUS_PREFIX=$RUNNER_TEMP/txa60-previous-prefix" >> "$GITHUB_ENV"
           echo "TXA_REPOSITORY_ROOT=$RUNNER_TEMP/txa-repository-verification" >> "$GITHUB_ENV"
           echo "UNQUALIFIED_SRC=$RUNNER_TEMP/postgresql-19-1" >> "$GITHUB_ENV"
           echo "UNQUALIFIED_BUILD=$RUNNER_TEMP/postgresql-19-1-build" >> "$GITHUB_ENV"
@@ -312,4 +315,42 @@ jobs:
             ${{ env.TXA52_ROOT }}/*/*.jsonl
             ${{ env.TXA52_ROOT }}/*/*.log
             ${{ env.TXA52_ROOT }}/*/result.json
+          if-no-files-found: error
+
+      - name: Install the previous extension version into a copy of the PostgreSQL installation
+        shell: bash
+        run: |
+          # The mixed upgrade states need a library without negotiate(): the last revision
+          # of main with extension version 0.6.0. The copy first loses the files of this
+          # version, so that it holds what an installation of the previous version holds.
+          cp -a "$PG_PREFIX" "$TXA60_PREVIOUS_PREFIX"
+          make PG_CONFIG="$TXA60_PREVIOUS_PREFIX/bin/pg_config" uninstall
+          mkdir "$TXA60_PREVIOUS_SRC"
+          git archive 5c5203e8dd0c6d076f7605f28cc09fbed1ce7fe4 | tar -x -C "$TXA60_PREVIOUS_SRC"
+          make -C "$TXA60_PREVIOUS_SRC" PG_CONFIG="$TXA60_PREVIOUS_PREFIX/bin/pg_config" install
+          grep -x "default_version = '0.6.0'" \
+            "$("$TXA60_PREVIOUS_PREFIX/bin/pg_config" --sharedir)/extension/pg_txanchor.control"
+
+      - name: Check contract negotiation on mixed upgrade states and library loads
+        id: txa60_checks
+        run: |
+          PG_CONFIG="$PG_PREFIX/bin/pg_config" python3 -B lab/verify_negotiation.py \
+            --root "$TXA60_ROOT" --port 16400 \
+            --old-pg-config "$TXA60_PREVIOUS_PREFIX/bin/pg_config"
+
+      - name: Scan server logs after the TXA-60 checks
+        if: always() && steps.txa60_checks.outcome != 'skipped'
+        run: |
+          python3 lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json \
+            --pg-ref "$PG_TAG" --label "TXA-60 checks" "$TXA60_ROOT"
+
+      - name: Upload the TXA-60 check evidence
+        if: always() && steps.txa60_checks.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pg-txanchor-txa60-evidence${{ matrix.artifact_suffix }}
+          path: |
+            ${{ env.TXA60_ROOT }}/*.jsonl
+            ${{ env.TXA60_ROOT }}/*.log
+            ${{ env.TXA60_ROOT }}/result.json
           if-no-files-found: error

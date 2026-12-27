@@ -160,7 +160,7 @@ class ReportDocumentationTests(unittest.TestCase):
 
     def test_readme_presents_report_delivery_as_experimental(self):
         readme = squeeze(read("README.md"))
-        self.assertIn("Version 0.6.0 on `main`", readme)
+        self.assertIn("SQL extension version 0.6.0", readme)
         self.assertIn("**Experimental token report.**", readme)
         self.assertIn("`pg_txanchor.commit_token`", readme)
         self.assertIn("lab/README.md#token-report-experimental", readme)

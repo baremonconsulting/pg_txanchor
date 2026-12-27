@@ -48,6 +48,14 @@ refusals and exercise report capability negotiation. Bounded legacy v1 tokens
 receive `UNSUPPORTED` from the client preflight and the C validator. The
 exact-v2 parser itself classifies them as `INVALID_TOKEN`.
 
+The fixture also holds the negotiation cases of the experimental
+[contract negotiation](lab/README.md#contract-negotiation-experimental). A
+case is one answer of the negotiation statement, or one error of it, with the
+outcome for a session that writes and for a session that reads.
+`test/test_txa60_negotiation.py` runs the client rules on every case, and
+`test/test_txa60_session.py` checks that each case decides a session before
+any other statement is sent.
+
 After starting the disposable lab, run the C checks with the same fixture.
 
 ```bash
@@ -57,8 +65,9 @@ python3 -B lab/verify_token_vectors.py --root "$LAB_ROOT"
 The checks compile the formatter used by `take` and report delivery against
 the lab's PostgreSQL headers. They compare canonical results byte for byte,
 including an exact-sized output buffer and a short buffer. A read-only session
-on the lab writer checks `txanchor.validate` and the current capability
-negotiation, including the execute privilege. Every syntactically valid
+on the lab writer checks `txanchor.validate`, the current capability
+negotiation, including the execute privilege, and the answer of
+`txanchor.negotiate()` against the negotiation case of a current server. Every syntactically valid
 fixture has a synthetic identity different from the writer and must receive
 `CLUSTER_MISMATCH`. The Python
 and C checks run in CI, which retains the fixture hash and the C test results.
@@ -79,7 +88,7 @@ requires the protocol's separate evidence and trust assumptions.
 PGHOST=127.0.0.1 PGPORT="$PRIMARY_PORT" make installcheck PG_CONFIG="$PG_CONFIG"
 ```
 
-The schedule in `test/serial_schedule` runs seven suites one at a time: `pg_txanchor`, `pg_txanchor_capture`, `pg_txanchor_dml`, `pg_txanchor_relcache`, `pg_txanchor_pipeline`, `pg_txanchor_report` and `pg_txanchor_members`. `pg_txanchor_report` checks the experimental token report. `pg_txanchor_members` checks that a call counts as an API call only while its function belongs to the extension, also when another connection or the same one adds or drops the function, moves it or the schema, or recreates the extension. It creates two databases of its own and drops them at the end. Section 26 of `pg_txanchor_pipeline` records the results for texts of `arm`, of application DML and of `COMMIT` in many forms, in a database of its own. Several suites run libpq cases from `test/libpq_protocol_client.py`. They need the running lab primary, so run `./lab/start_lab.sh` first.
+The schedule in `test/serial_schedule` runs eight suites one at a time: `pg_txanchor`, `pg_txanchor_capture`, `pg_txanchor_dml`, `pg_txanchor_relcache`, `pg_txanchor_pipeline`, `pg_txanchor_report`, `pg_txanchor_members` and `pg_txanchor_negotiate`. `pg_txanchor_report` checks the experimental token report. `pg_txanchor_members` checks that a call counts as an API call only while its function belongs to the extension, also when another connection or the same one adds or drops the function, moves it or the schema, or recreates the extension. It creates two databases of its own and drops them at the end. `pg_txanchor_negotiate` checks the experimental contract negotiation: the update from 0.6.0 and its catalogue, the answer of `txanchor.negotiate()`, the backend incarnation, the library loads and the calls around an armed transaction. It is the last suite of the schedule and also creates and drops two databases of its own. Section 26 of `pg_txanchor_pipeline` records the results for texts of `arm`, of application DML and of `COMMIT` in many forms, in a database of its own. Several suites run libpq cases from `test/libpq_protocol_client.py`. They need the running lab primary, so run `./lab/start_lab.sh` first.
 
 ## 3. Lab checks that also run in CI
 
@@ -96,13 +105,14 @@ Run them in this order, with the environment from the lab guide.
 | Physical replay | `./lab/verify_replay.sh` |
 | Stop the lab | `./lab/stop_lab.sh` |
 | Reference client with the token report, on its own disposable writer | `python3 lab/verify_report_client.py --root "$LAB_ROOT/report-client" --port 16200` |
-| Another PostgreSQL 19 minor release refuses capture and protected reads | `./lab/verify_unqualified_server.sh` |
+| Another PostgreSQL 19 minor release refuses capture and protected reads, and the laboratory client is refused by its negotiation | `./lab/verify_unqualified_server.sh` |
 | Lineage matrix | `./lab/verify_lineage.sh` |
 | Paths of the API call check through its remembered results, and a lock on `pg_depend`, on its own writer | `python3 lab/verify_call_cache.py --root "$LAB_ROOT/call-cache" --port 16340` |
 | History digest of timeline 2 across a promotion and changes of the history file, and when `arm` reads the file, on its own writer and standby | `python3 lab/verify_history_cache.py --root "$LAB_ROOT/history-cache" --port 16300` |
+| Contract negotiation on mixed upgrade states, library loads, backend incarnations and the durability case, on its own clusters. `--old-pg-config` names the `pg_config` of an installation with the previous version of the extension; without it the two cases with the previous library are reported as not run | `python3 -B lab/verify_negotiation.py --root "$LAB_ROOT/negotiation" --port 16400 --old-pg-config "$PREVIOUS_PG_CONFIG"` |
 | Server log scan, after each matrix | `python3 lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json --pg-ref REL_19_0 "$LAB_ROOT"` |
 
-CI runs both capture checks with `CLIENTS=32 TRANSACTIONS_PER_CLIENT=313`. The lineage matrix attaches GDB to the lab's own server processes, and the minor-release check can do so. The lab guide and the [lineage lab](lab/TXA-3.md) describe the environment variables.
+CI runs both capture checks with `CLIENTS=32 TRANSACTIONS_PER_CLIENT=313`. The lineage matrix attaches GDB to the lab's own server processes, and the minor-release check can do so. For the negotiation check, CI installs the previous version of the extension into a copy of the PostgreSQL installation. The case of that check with a failed random draw needs a server and a library built with injection points and does not run in CI. The lab guide and the [lineage lab](lab/TXA-3.md) describe the environment variables.
 
 The application DML fixture settles the catalogues used during admission,
 including `pg_index`, before its isolated writes. Its independent WAL

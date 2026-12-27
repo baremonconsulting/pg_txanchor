@@ -17,10 +17,10 @@ class ServerLogScanWorkflowTests(unittest.TestCase):
 
     def test_server_logs_are_scanned_after_each_matrix(self):
         scans = [match.start() for match in re.finditer(r"python3 lab/scan_server_logs\.py", self.ci)]
-        self.assertEqual(6, len(scans))
+        self.assertEqual(7, len(scans))
         runners = ("./lab/verify_exact_capture.sh", "./lab/verify_report_capture.sh",
                    "./lab/verify_replay.sh", "lab/verify_report_client.py", "./lab/verify_lineage.sh",
-                   "lab/verify_history_cache.py")
+                   "lab/verify_history_cache.py", "lab/verify_negotiation.py")
         self.assertLess(self.ci.index("lab/verify_call_cache.py"),
                         self.ci.index("lab/verify_history_cache.py"))
         for runner, scan in zip(runners, scans):
@@ -31,8 +31,8 @@ class ServerLogScanWorkflowTests(unittest.TestCase):
         # The lab servers keep writing until they stop, so the third scan follows the stop.
         self.assertLess(self.ci.index("./lab/stop_lab.sh"), scans[2])
         self.assertIn("if: always() && steps.lab.outcome != 'skipped'", self.ci)
-        self.assertEqual(6, self.ci.count("--known-issues lab/known_server_log_issues.json"))
-        self.assertEqual(6, self.ci.count('--pg-ref "$PG_TAG"'))
+        self.assertEqual(7, self.ci.count("--known-issues lab/known_server_log_issues.json"))
+        self.assertEqual(7, self.ci.count('--pg-ref "$PG_TAG"'))
 
     def test_lab_evidence_is_uploaded_with_complete_server_logs(self):
         upload = self.ci.index("name: pg-txanchor-lab-evidence")
@@ -89,7 +89,7 @@ class ServerLogScanWorkflowTests(unittest.TestCase):
 
     def test_artifact_uploads_use_the_node24_release(self):
         uses = re.findall(r"(?m)^[ \t]+uses: actions/upload-artifact@([0-9a-f]{40})[ \t]+# (v\d+)$", self.ci)
-        self.assertEqual([(UPLOAD_ARTIFACT_V7, "v7")] * 4, uses)
+        self.assertEqual([(UPLOAD_ARTIFACT_V7, "v7")] * 5, uses)
         self.assertNotIn("upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02", self.ci)
 
     def test_rel_19_stable_runs_as_a_separate_non_blocking_job(self):

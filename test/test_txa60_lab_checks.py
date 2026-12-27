@@ -11,6 +11,7 @@ import unittest
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "test"))
@@ -336,6 +337,40 @@ class CandidateMatrixTests(unittest.TestCase):
         self.assertEqual(self.CLIENT, matrix_audit.WIRE_REFUSALS["T34"])
         self.assertIn(self.CLIENT, matrix_audit.WIRE_OUTCOMES)
         self.assertNotIn("UNSUPPORTED:42883", matrix_audit.WIRE_OUTCOMES)
+
+    def audited(self, outcome):
+        """The counters of the audit for a seed that holds only the row that the matrix saved for T34."""
+        (_, row), = self.read(self.CLIENT)
+        row["observations"][0]["actual"] = outcome
+        result = dict(seed=1, result="PASS", outcomes={outcome: 1}, cases={"T34": 1})
+        fork = 2 ** 24 + 8192
+        records = {
+            "run": dict(seed=1, candidate=True, controls=True, verify_records=True, common_minimum=100,
+                        source_manifest_sha256="0" * 64),
+            "writer": dict(system=1, wal_page_size=8192, wal_segment_size=2 ** 24),
+            "observations": dict(case="T34", target="replica", before=row["oracle_before"], marker=None,
+                                 observations=[dict(request="request", expected="CLUSTER_MISMATCH")]),
+            "candidate-observations": row,
+            "oracle": dict(request="request", token="TXA1:v2:exact:token", observed_receipt=["op-request", 7]),
+            "fork-oracle": dict(fork=f"0/{fork:X}"),
+            "candidate-fork-placement": dict(case="page-end", start=1, boundary=fork, end=fork),
+            "concurrent-writers": dict(commits_during_common_capture=[1, 1]),
+            "storage": dict(verified_archive_files=1),
+            "candidate-result": result,
+        }
+        # The lineage audit of a seed and the cases that a whole seed must hold are not part of this test.
+        lineage = Counter(completed_only_false_acceptances=0)
+        with tempfile.TemporaryDirectory() as path, mock.patch.multiple(
+                matrix_audit, audit_seed=lambda *_args, **_options: (lineage, []), CORE_VIEWS=set(), LOSSY=set()):
+            for name, record in records.items():
+                (Path(path) / f"{name}.jsonl").write_text(json.dumps(record) + "\n")
+            return matrix_audit.candidate_seed(Path(path), result)["verdicts"]
+
+    def test_the_audit_judges_the_row_that_the_matrix_saved(self):
+        self.assertEqual(0, self.audited(self.CLIENT)["outcome_mismatches"])
+        self.assertEqual(1, self.audited("UNSUPPORTED")["outcome_mismatches"])
+        with self.assertRaisesRegex(RuntimeError, "T34: invalid read outcome"):
+            self.audited("UNSUPPORTED:42883")
 
 
 if __name__ == "__main__":

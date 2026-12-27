@@ -18,6 +18,7 @@ and exits 0; an unexpected server response is printed as an ERROR line.
 """
 import ctypes
 import ctypes.util
+import json
 import os
 import select
 import shutil
@@ -211,11 +212,12 @@ class Session:
     def simple(self, step, sql):
         return self.check(step, pq.PQexec(self.conn, sql.encode()))
 
-    def fastpath(self, step, function, args=()):
+    def fastpath(self, step, function, args=(), room=256):
         """Call a function with a FunctionCall message through PQfn.  An int
         argument is sent as a 4-byte integer and a str as text.  Return the
-        result bytes, or None for a null result."""
-        res, out, size = self.function_call(function, args)
+        result bytes, or None for a null result.  The result must fit into
+        room bytes."""
+        res, out, size = self.function_call(function, args, room)
         self.check(step, res)
         return out.raw[:size.value] if size.value >= 0 else None
 
@@ -224,7 +226,7 @@ class Session:
         the first line of the error."""
         return self.error_line(step, self.function_call(function, args)[0])
 
-    def function_call(self, function, args):
+    def function_call(self, function, args, room=256):
         blocks = (PQArgBlock * max(len(args), 1))()
         keep = []
         for block, arg in zip(blocks, args):
@@ -235,8 +237,9 @@ class Session:
                 keep.append(ctypes.create_string_buffer(data, len(data)))
                 block.len, block.isint = len(data), 0
                 block.u.ptr = ctypes.cast(keep[-1], ctypes.POINTER(ctypes.c_int))
-        # PQfn copies the whole result into this buffer; every result here is short.
-        out = ctypes.create_string_buffer(256)
+        # PQfn copies the whole result into this buffer, so the caller gives the
+        # room that the longest result of its function needs.
+        out = ctypes.create_string_buffer(room)
         size = ctypes.c_int(0)
         res = pq.PQfn(self.conn, function, ctypes.cast(out, ctypes.POINTER(ctypes.c_int)),
                       ctypes.byref(size), 0, blocks, len(args))
@@ -2751,6 +2754,39 @@ def negotiate_extended_first(s):
 
 
 NEGOTIATE = "SELECT txanchor.negotiate()"
+# A FunctionCall result needs its room: twice the bound of the document.
+NEGOTIATE_ROOM = 2048
+
+
+def negotiated(document):
+    """The state of the one contract identifier in an answer of negotiate(), and
+    whether the answer offers the capability word token-report."""
+    answer = json.loads(document)
+    return (answer["contracts"]["txa-physical/1"]["state"],
+            "offered" if "token-report" in answer["capabilities"] else "absent")
+
+
+def report_reply(armed):
+    """ARMED:<sequence> for a reply of arm(text, text) that armed with report,
+    else the reply."""
+    if armed is not None and armed.startswith("ARMED:") and kind(armed) == "ARMED":
+        return "ARMED:<sequence>"
+    return armed
+
+
+def negotiate_fastpath_first(s):
+    """TXA-60: the library loads in a FunctionCall message.  No portal runs
+    there, so the load leaves the backend unproved, and another FunctionCall
+    does not end that state; one top-level statement in the simple protocol
+    does.  The lookup of the function is such a statement, but it comes before
+    the load.  The capability word does not depend on the state."""
+    function = s.oid("negotiate oid", "txanchor.negotiate()")
+    first, word = negotiated(s.fastpath("first", function, room=NEGOTIATE_ROOM).decode())
+    second, _ = negotiated(s.fastpath("second", function, room=NEGOTIATE_ROOM).decode())
+    report = report_reply(report_rollback(s, "ng-libpq-fastpath"))
+    third, _ = negotiated(s.fastpath("after simple", function, room=NEGOTIATE_ROOM).decode())
+    return "first=%s second=%s word=%s report=%s after_simple=%s" % (first, second, word, report,
+                                                                    third)
 
 
 def negotiation_statement():
@@ -2932,6 +2968,7 @@ CASES = {
     "c3-rule": c3_rule,
     "negotiate-extended-first": negotiate_extended_first,
     "negotiate-session-preload": negotiate_extended_first,
+    "negotiate-fastpath-first": negotiate_fastpath_first,
     "negotiate-search-path": negotiate_search_path,
 }
 

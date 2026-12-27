@@ -2457,10 +2457,18 @@ txa_installed_version(void)
  * The function only reads capture state.  It is not a call that capture
  * recognises: in an armed transaction, or between COMMIT and take, the
  * statement that calls it counts as any other statement (txa_other_statement).
- * In a statement of the simple protocol txa_executor_start, or _PG_init when
- * this call loads the library, has cleared unproved_parse_since_simple before
- * the function runs, so PROTOCOL_UNPROVED is the answer only to a call that
- * arrives with the extended protocol.
+ *
+ * unproved_parse_since_simple is cleared while the portal of a top-level
+ * statement of the simple protocol is the active one: by txa_executor_start
+ * and txa_process_utility, and by _PG_init when the library loads at such a
+ * moment.  A plain statement of that protocol, such as SELECT
+ * txanchor.negotiate(), runs the function in that portal after one of the
+ * three, so it is never answered PROTOCOL_UNPROVED.  The reason can answer a
+ * call in a statement of the extended protocol or in a FunctionCall message.
+ * It can also answer a call that loads the library in a portal of its own
+ * inside a statement of the simple protocol, as EXECUTE of a prepared
+ * statement does: _PG_init then leaves the value that a load on demand starts
+ * with, and no hook of that statement ran before the load.
  */
 Datum
 pg_txanchor_negotiate_0_7(PG_FUNCTION_ARGS)

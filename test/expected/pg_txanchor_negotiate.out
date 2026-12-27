@@ -448,6 +448,40 @@ SELECT txanchor.take_commit_token('ng-extended-load') AS extended_load_take;
  UNAVAILABLE:ABORTED
 (1 row)
 
+-- A call that loads the library in a portal of its own leaves the backend
+-- unproved as well, also inside a statement of the simple protocol: EXECUTE
+-- runs the prepared statement in another portal than the one of the EXECUTE
+-- statement.  A block with an extended BEGIN is then refused.  The plain
+-- statement that follows is a top-level statement of the simple protocol and
+-- answers ready, and so does a later EXECUTE.
+\c
+PREPARE ng_lazy AS SELECT :ngx_state AS state_in_execute;
+EXECUTE ng_lazy;
+ state_in_execute  
+-------------------
+ PROTOCOL_UNPROVED
+(1 row)
+
+BEGIN \bind \g
+SELECT txanchor.arm($1) \bind 'ng-execute-load' \g
+              arm              
+-------------------------------
+ UNSUPPORTED:PROTOCOL_UNPROVED
+(1 row)
+
+ROLLBACK \bind \g
+SELECT :ngx_state AS plain_statement;
+ plain_statement 
+-----------------
+ ready
+(1 row)
+
+EXECUTE ng_lazy;
+ state_in_execute 
+------------------
+ ready
+(1 row)
+
 -- The negotiation statement itself, sent with the simple protocol, is such a
 -- statement: it answers ready.
 \c
@@ -478,6 +512,15 @@ SELECT :'ng_result' AS session_preload;
                                             session_preload                                             
 --------------------------------------------------------------------------------------------------------
  first=PROTOCOL_UNPROVED second=PROTOCOL_UNPROVED after_simple=ready arm=ARMED take=UNAVAILABLE:ABORTED
+(1 row)
+
+-- A load in a FunctionCall message, which runs no portal, leaves the backend
+-- unproved until one top-level statement in the simple protocol.
+\set ng_result `:ng_client negotiate-fastpath-first`
+SELECT :'ng_result' AS fastpath_first;
+                                              fastpath_first                                              
+----------------------------------------------------------------------------------------------------------
+ first=PROTOCOL_UNPROVED second=PROTOCOL_UNPROVED word=offered report=ARMED:<sequence> after_simple=ready
 (1 row)
 
 -- N7. negotiate() is not one of the calls that capture recognises.

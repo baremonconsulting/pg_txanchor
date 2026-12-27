@@ -90,8 +90,11 @@ simple-query statement first. The same applies to a load through
 a preload through `shared_preload_libraries`, to a connection whose first
 statement arrives in the extended protocol, because the Parse of that statement
 comes before the first hook of the backend. A preloaded connection that starts
-with a simple-query statement and a load by a simple-query statement need
-nothing more. A client that checks its connection with an empty extended-protocol
+with a simple-query statement and a load by a plain simple-query statement need
+nothing more. A load from inside `EXECUTE` of a prepared statement is not such
+a load, also when the `EXECUTE` is a simple-query statement: one more
+simple-query statement must follow. A client that checks its connection with
+an empty extended-protocol
 statement must bind it, replace it with another unnamed statement or run a
 simple-query statement before `BEGIN`. After `arm`, a Parse executes no
 statement and does not count by itself. A Bind is judged with the statement it
@@ -362,13 +365,21 @@ The list is closed for contract major 1, and a client treats every other value
 as unsupported. The function reports the state as data, never as an error. It
 never reports `LATE_LOAD`: the negotiation statement is itself the load step,
 and that condition ends with the transaction of the statement.
-`PROTOCOL_UNPROVED` answers only a call that arrives in the extended query
-protocol: after a load on demand in that protocol, after a load through
-`session_preload_libraries`, and, with the library in
-`shared_preload_libraries`, on a connection whose first statement arrived in
-that protocol. A negotiation statement in the simple query protocol is itself a
-top-level statement of that protocol and is answered `ready` unless one of the
-other two conditions holds.
+
+A backend is unproved after a load of the library on demand or through
+`session_preload_libraries`, and after a Parse that the library did not see.
+With the library in `shared_preload_libraries` that is the case on a connection
+whose first statement arrives in the extended query protocol. The state ends
+with a top-level statement of the simple query protocol that starts after the
+load. A standalone negotiation statement in the simple query protocol ends it
+as well when it is the statement that loads the library. Such a statement is
+therefore never answered `PROTOCOL_UNPROVED`: it is answered `ready` unless one
+of the other two conditions holds. While the backend is unproved,
+`PROTOCOL_UNPROVED` answers a call in the extended query protocol and a call in
+a FunctionCall message, which do not end the state. It also answers a call that
+loads the library from inside `EXECUTE` of a prepared statement, even when the
+`EXECUTE` arrives in the simple query protocol: the prepared statement runs in
+a portal of its own.
 
 The state does not cover the role of the node, and it does not cover the
 durability settings `fsync`, `wal_level` and `synchronous_commit`. `arm`

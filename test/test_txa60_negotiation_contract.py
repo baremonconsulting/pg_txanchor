@@ -238,6 +238,30 @@ class NegotiationDocumentationTests(unittest.TestCase):
         # The order of the two states on a server of another release rests on the code.
         self.assertIn("null incarnation in that state", self.checks())
 
+    def test_descriptions_say_which_calls_protocol_unproved_can_answer(self):
+        """A standalone negotiation statement in the simple protocol is never answered
+        PROTOCOL_UNPROVED.  The reason is not limited to the extended protocol: it also answers a
+        FunctionCall message, and a call that loads the library from inside EXECUTE."""
+        guide, comment, checks = self.guide(), self.function_comment(), self.checks()
+        self.assertNotIn("answers only a call that arrives in the extended query protocol", guide)
+        self.assertNotIn("only to a call that arrives with the extended protocol", comment)
+        self.assertNotIn("only to statements in the extended protocol", checks)
+        self.assertIn("never answered `PROTOCOL_UNPROVED`", guide)
+        self.assertIn("never answered PROTOCOL_UNPROVED", comment)
+        for name, text in (("lab/README.md", guide), ("src/pg_txanchor.c", comment), ("docs/validation.md", checks)):
+            with self.subTest(document=name):
+                self.assertIn("FunctionCall message", text)
+                self.assertRegex(text, "`?EXECUTE`? of a prepared statement")
+                self.assertIn("portal of its own", text)
+        self.assertIn("A load in a FunctionCall message is answered `PROTOCOL_UNPROVED` as well", checks)
+        # The capture protocol of the guide names the same exception for arm.
+        capture = part(read("lab/README.md"), "## Exact capture protocol", "\n## ")
+        self.assertIn("a load by a plain simple-query statement need nothing more", capture)
+        self.assertIn("A load from inside `EXECUTE` of a prepared statement is not such a load", capture)
+        # What ends the state, and what the client sends, stay as they were.
+        self.assertIn("One top-level statement in the simple query protocol", guide)
+        self.assertIn("repetition rule of the client ran only against scripted answers", checks)
+
     def test_validation_plan_records_the_check_of_the_statement_under_a_search_path(self):
         checks = self.checks()
         for fact in ("| Statement and `search_path` |", "names its schema", "in front of `pg_catalog`",

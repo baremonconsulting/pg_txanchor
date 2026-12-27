@@ -229,6 +229,21 @@ SELECT txanchor.arm($1) \bind 'ng-extended-load' \g
 ROLLBACK;
 SELECT txanchor.take_commit_token('ng-extended-load') AS extended_load_take;
 
+-- A call that loads the library in a portal of its own leaves the backend
+-- unproved as well, also inside a statement of the simple protocol: EXECUTE
+-- runs the prepared statement in another portal than the one of the EXECUTE
+-- statement.  A block with an extended BEGIN is then refused.  The plain
+-- statement that follows is a top-level statement of the simple protocol and
+-- answers ready, and so does a later EXECUTE.
+\c
+PREPARE ng_lazy AS SELECT :ngx_state AS state_in_execute;
+EXECUTE ng_lazy;
+BEGIN \bind \g
+SELECT txanchor.arm($1) \bind 'ng-execute-load' \g
+ROLLBACK \bind \g
+SELECT :ngx_state AS plain_statement;
+EXECUTE ng_lazy;
+
 -- The negotiation statement itself, sent with the simple protocol, is such a
 -- statement: it answers ready.
 \c
@@ -242,6 +257,11 @@ SELECT :ngx_state AS simple_negotiation;
 SELECT :'ng_result' AS extended_first;
 \set ng_result `:ng_client negotiate-session-preload`
 SELECT :'ng_result' AS session_preload;
+
+-- A load in a FunctionCall message, which runs no portal, leaves the backend
+-- unproved until one top-level statement in the simple protocol.
+\set ng_result `:ng_client negotiate-fastpath-first`
+SELECT :'ng_result' AS fastpath_first;
 
 -- N7. negotiate() is not one of the calls that capture recognises.
 -- a) Inside an armed transaction it is another statement: no token.

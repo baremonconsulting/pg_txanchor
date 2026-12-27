@@ -2449,6 +2449,11 @@ txa_installed_version(void)
  * the durability settings are not read either; arm, validate and commit
  * decide them.  Every refusal of arm stays where it is.
  *
+ * The incarnation is null exactly when the random value could not be drawn.
+ * The state is then BACKEND_INCARNATION_UNAVAILABLE, or
+ * SERVER_VERSION_UNQUALIFIED on a release that the library is not qualified
+ * for, because that state is reported first.
+ *
  * The function only reads capture state.  It is not a call that capture
  * recognises: in an armed transaction, or between COMMIT and take, the
  * statement that calls it counts as any other statement (txa_other_statement).

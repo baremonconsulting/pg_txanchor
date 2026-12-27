@@ -343,15 +343,18 @@ called.
   no short version string.
 
 The answer has no node identifier. `incarnation` is the only member that can be
-null, and only in the state `BACKEND_INCARNATION_UNAVAILABLE`. A client ignores
-members, capability words and contract identifiers that it does not know.
+null. It is null exactly when the backend could not draw its random value. The
+state is then `BACKEND_INCARNATION_UNAVAILABLE`, or `SERVER_VERSION_UNQUALIFIED`
+on a release that the library is not qualified for, because the function
+reports that state first. A client ignores members, capability words and
+contract identifiers that it does not know.
 
 The state of a contract is `ready` or exactly one reason of a closed list. When
 more than one condition holds, the function reports the first in this order.
 
 | State | Condition | Ends with |
 | --- | --- | --- |
-| `SERVER_VERSION_UNQUALIFIED` | The server reports a release that the library is not qualified for. The library has installed no hooks and `capabilities` is empty. | A library built for the release of the server. |
+| `SERVER_VERSION_UNQUALIFIED` | The server reports a release that the library is not qualified for. The library has installed no hooks and `capabilities` is empty. `incarnation` is null if the backend could not draw its random value. | A library built for the release of the server. |
 | `BACKEND_INCARNATION_UNAVAILABLE` | The backend could not draw its random value. `incarnation` is null. | A later call that draws the value. |
 | `PROTOCOL_UNPROVED` | The backend may hold a statement whose Parse the library did not see, so `arm` refuses a transaction whose `BEGIN` arrives in the extended query protocol. | One top-level statement in the simple query protocol. |
 

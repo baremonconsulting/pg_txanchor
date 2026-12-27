@@ -1006,6 +1006,18 @@
       "kept": false
     },
     {
+      "name": "incarnation-null-with-unqualified",
+      "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"SERVER_VERSION_UNQUALIFIED\"}}, \"capabilities\": [], \"arming_modes\": [\"explicit\"], \"incarnation\": null, \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
+      "privileges": {
+        "validate": true,
+        "arm": true,
+        "take": true
+      },
+      "read": "UNSUPPORTED:SERVER_VERSION_UNQUALIFIED",
+      "write": "UNSUPPORTED:SERVER_VERSION_UNQUALIFIED",
+      "kept": false
+    },
+    {
       "name": "incarnation-not-object",
       "document": "{\"contracts\": {\"txa-physical/1\": {\"state\": \"ready\"}}, \"capabilities\": [\"token-report\"], \"arming_modes\": [\"explicit\"], \"incarnation\": \"00112233445566778899aabbccddeeff\", \"diagnostics\": {\"extension_version\": \"0.7.0\", \"library_version\": \"0.7.0\", \"library_server_version_num\": 190000}}",
       "privileges": {

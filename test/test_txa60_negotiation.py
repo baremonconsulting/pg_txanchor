@@ -60,6 +60,30 @@ class NegotiationVectorTests(unittest.TestCase):
             # The state does not concern a read cycle, whatever came before.
             self.assertEqual("PROCEED", self.outcome(vector, write=False, repeated=True))
 
+    def test_null_incarnation_is_read_only_with_a_state_that_a_failed_draw_can_have(self):
+        """The server answers null exactly when it could not draw the random value.  The state is
+        then BACKEND_INCARNATION_UNAVAILABLE, or SERVER_VERSION_UNQUALIFIED, which it reports first."""
+        def without_incarnation(state):
+            document = json.loads(self.current["document"])
+            document["contracts"][negotiation.CONTRACT]["state"] = state
+            document["incarnation"] = None
+            return dict(self.current, document=json.dumps(document))
+
+        self.assertEqual({"SERVER_VERSION_UNQUALIFIED", "BACKEND_INCARNATION_UNAVAILABLE"},
+                         set(negotiation.WITHOUT_INCARNATION))
+        for state in negotiation.WITHOUT_INCARNATION:
+            with self.subTest(state=state):
+                result = negotiation.parse(answer(without_incarnation(state)))
+                self.assertEqual((state, None, False), (result.state, result.incarnation, result.kept))
+                for write in (False, True):
+                    self.assertEqual("UNSUPPORTED:" + state, negotiation.decide(result, write=write))
+        # With every other state, known or not, a null incarnation is no answer of this server.
+        for state in ("ready", "PROTOCOL_UNPROVED", "LATE_LOAD", "STATE_OF_A_LATER_VERSION", ""):
+            with self.subTest(state=state):
+                with self.assertRaises(Refusal) as refused:
+                    negotiation.parse(answer(without_incarnation(state)))
+                self.assertEqual("UNSUPPORTED:NEGOTIATION_MALFORMED", refused.exception.outcome)
+
     def test_only_a_ready_result_is_kept(self):
         for vector in self.vectors:
             with self.subTest(vector=vector["name"]):

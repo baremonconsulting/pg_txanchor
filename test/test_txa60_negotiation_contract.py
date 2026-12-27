@@ -154,6 +154,15 @@ class NegotiationDocumentationTests(unittest.TestCase):
     def checks(self):
         return part(read("docs/validation.md"), "## Contract negotiation checks", "\n## ")
 
+    def function_comment(self):
+        """The comment in front of the C function, as running text."""
+        comment = read("src/pg_txanchor.c").split("/*\n * negotiate() of version 0.7.0:", 1)[1]
+        return squeeze(re.sub(r"(?m)^ \*", "", comment.split(" */\nDatum\npg_txanchor_negotiate_0_7(", 1)[0]))
+
+    def parser_comment(self):
+        """What the parser of the laboratory client says about the answer that it accepts."""
+        return squeeze(read("lab/negotiation.py").split("def parse(row):", 1)[1].split('"""', 2)[1])
+
     def test_guide_lists_the_new_grant(self):
         grant = part(read("lab/README.md"), "CREATE ROLE txanchor_client NOLOGIN;", "```")
         self.assertIn("txanchor.negotiate()", grant)
@@ -210,6 +219,24 @@ class NegotiationDocumentationTests(unittest.TestCase):
             with self.subTest(document=name):
                 self.assertIn("only member that can be null", text)
                 self.assertIn("no node identifier", text)
+
+    def test_every_description_says_when_the_incarnation_is_null(self):
+        """Null exactly when the random value could not be drawn.  The state is then
+        BACKEND_INCARNATION_UNAVAILABLE, or SERVER_VERSION_UNQUALIFIED, which is reported first."""
+        for name, text in (("lab/README.md", self.guide()), ("docs/architecture.md", self.architecture()),
+                           ("src/pg_txanchor.c", self.function_comment()),
+                           ("lab/negotiation.py", self.parser_comment())):
+            with self.subTest(document=name):
+                self.assertRegex(text, r"null exactly when [^.]*could not [^.]*\. The state is then "
+                                       r"`?BACKEND_INCARNATION_UNAVAILABLE`?, or `?SERVER_VERSION_UNQUALIFIED`?")
+                # No description limits a null incarnation to one state.
+                self.assertNotRegex(text, r"null,? (and )?only (in|with)")
+                self.assertNotIn("null, in the state", text)
+        # The row of the first state says so as well.
+        row = part(read("lab/README.md"), "| `SERVER_VERSION_UNQUALIFIED` |", "\n")
+        self.assertIn("`incarnation` is null", row)
+        # The order of the two states on a server of another release rests on the code.
+        self.assertIn("null incarnation in that state", self.checks())
 
     def test_validation_plan_records_the_check_of_the_statement_under_a_search_path(self):
         checks = self.checks()

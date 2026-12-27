@@ -25,6 +25,10 @@ ARMING_MODE = "explicit"
 READY = "ready"
 # The closed list of state reasons of contract major 1.
 REASONS = ("SERVER_VERSION_UNQUALIFIED", "BACKEND_INCARNATION_UNAVAILABLE", "PROTOCOL_UNPROVED")
+# The states that an answer without an incarnation can have.  The server gives
+# null exactly when it could not draw its random value, and it reports
+# SERVER_VERSION_UNQUALIFIED before BACKEND_INCARNATION_UNAVAILABLE.
+WITHOUT_INCARNATION = frozenset({"SERVER_VERSION_UNQUALIFIED", "BACKEND_INCARNATION_UNAVAILABLE"})
 # The longest answer that the client accepts, in bytes.
 LIMIT = 8192
 # The calls whose privilege a cycle needs.  The identity statement of every
@@ -132,9 +136,11 @@ def parse(row):
 
     Members and capability words that the client does not know are ignored,
     and so are the entries of other contract identifiers and the diagnostics.
-    The incarnation is null only with BACKEND_INCARNATION_UNAVAILABLE; any
-    other null, a missing member, a member of another type or a member given
-    twice makes the answer malformed.
+    The incarnation is null exactly when the server could not draw its random
+    value.  The state is then BACKEND_INCARNATION_UNAVAILABLE, or
+    SERVER_VERSION_UNQUALIFIED, which the server reports first.  A null with
+    another state, a missing member, a member of another type or a member
+    given twice makes the answer malformed.
     """
     try:
         document, octets, session_user, current_user, validate, arm, take = row
@@ -158,7 +164,7 @@ def parse(row):
         state = contract["state"]
         capabilities, modes = _words(answer["capabilities"]), _words(answer["arming_modes"])
         incarnation = answer["incarnation"]
-        if incarnation is not None or state != "BACKEND_INCARNATION_UNAVAILABLE":
+        if incarnation is not None or state not in WITHOUT_INCARNATION:
             incarnation = _incarnation(incarnation)
         for user in (session_user, current_user):
             if type(user) is not str or not user:

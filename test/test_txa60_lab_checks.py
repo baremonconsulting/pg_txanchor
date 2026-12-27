@@ -4,18 +4,22 @@ The checks themselves need servers; these tests cover how they read the statemen
 of a server and how they judge what a session of the client sent.  They need no server.
 """
 
+import json
 import sys
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "test"))
 
 from test_txa28_timeout_diagnostics import load  # noqa: E402  (the psycopg2 stand-in loader)
 
-statement_log, unqualified, negotiation, direct, checks = load(
-    "statement_log", "verify_unqualified_client", "negotiation", "direct_client", "verify_negotiation")
+statement_log, unqualified, negotiation, direct, checks, matrix, matrix_audit = load(
+    "statement_log", "verify_unqualified_client", "negotiation", "direct_client", "verify_negotiation",
+    "verify_candidate_matrix", "audit_candidate_matrix")
 
 NEGOTIATE = " ".join(negotiation.NEGOTIATE_SQL.split())
 IDENTITY = " ".join(direct.IDENTITY_SQL.split())
@@ -280,6 +284,58 @@ class NegotiationCheckTests(unittest.TestCase):
             checks.verdict([dict(case="database-not-updated", result="FAIL")], ("database-not-updated",))
         with self.assertRaisesRegex(RuntimeError, "two results for: database-not-updated"):
             checks.verdict([dict(case="database-not-updated", result="PASS")] * 2, ("database-not-updated",))
+
+
+class CandidateMatrixTests(unittest.TestCase):
+    """Case T34 of the seeded matrix reads from a database that replaced the declared one.
+
+    The replacement has no extension, so the session ends at its negotiation statement.
+    The matrix runs only where a debugger may attach to a server process.
+    """
+
+    CLIENT = negotiation.error_outcome("3F000")
+
+    def read(self, outcome):
+        """Run case T34 against a client whose session is refused with this outcome."""
+        dials, saved = [], []
+
+        def refuse(name):
+            dials.append(name)
+            raise direct.Refusal(outcome)
+
+        with tempfile.TemporaryDirectory() as path:
+            document = Path(path) / "authority.json"
+            document.write_text(json.dumps({"readers": ["replica"]}))
+            fixture = object.__new__(matrix.CandidateFixture)
+            vars(fixture).update(
+                client=SimpleNamespace(dials=dials, open=refuse), document=document,
+                evidence=SimpleNamespace(save=lambda name, row: saved.append((name, row))),
+                authority_writers={("system", "database", "history"): "writer"},
+                candidate_cases=Counter(), candidate_outcomes=Counter(),
+                declare=lambda authority, writer, readers: {"readers": [node.name for node in readers]})
+            fixture.reference_read(
+                "T34", SimpleNamespace(name="replica"),
+                SimpleNamespace(system="system", database="database", history="history"),
+                [SimpleNamespace(request="request", token="TXA1:v2:exact:token", xid=7, watermark=False)],
+                "CLUSTER_MISMATCH", before=matrix.Point(16, 1), gate=None, history_dir=None,
+                unsupported=False, marker=None, missing_receipts=True)
+        return saved
+
+    def test_the_matrix_expects_the_refusal_that_the_client_reports(self):
+        (name, row), = self.read(self.CLIENT)
+        observed, = row["observations"]
+        self.assertEqual(("candidate-observations", "UNSUPPORTED:3F000", "UNSUPPORTED:3F000", None, []),
+                         (name, observed["expected"], observed["actual"], observed["receipt"], observed["trace"]))
+
+    def test_the_matrix_refuses_another_outcome(self):
+        for outcome in ("UNSUPPORTED", "UNSUPPORTED:42883", "CLUSTER_MISMATCH", "AUTHORITY_UNKNOWN"):
+            with self.subTest(outcome=outcome), self.assertRaisesRegex(RuntimeError, "T34 wanted"):
+                self.read(outcome)
+
+    def test_the_audit_expects_the_same_refusal_and_knows_it(self):
+        self.assertEqual(self.CLIENT, matrix_audit.WIRE_REFUSALS["T34"])
+        self.assertIn(self.CLIENT, matrix_audit.WIRE_OUTCOMES)
+        self.assertNotIn("UNSUPPORTED:42883", matrix_audit.WIRE_OUTCOMES)
 
 
 if __name__ == "__main__":

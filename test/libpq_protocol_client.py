@@ -2726,6 +2726,30 @@ def c3_rule(session):
     return "rule=%s" % c3_twice(session, "c3-p9", ["INSERT INTO txa_c3_rule VALUES (1, 'p9')"])
 
 
+NEGOTIATE_STATE = ("SELECT txanchor.negotiate()::pg_catalog.jsonb #>> "
+                   "'{contracts,txa-physical/1,state}'")
+
+
+def negotiate_extended_first(s):
+    """TXA-60: the connection's first message is the negotiation statement in the
+    extended protocol.  After a lazy load, after a load at session start
+    (session_preload_libraries) and, on a server with pg_txanchor in
+    shared_preload_libraries, after a Parse that came before the first hook, the
+    backend cannot prove an extended BEGIN.  A statement in the extended protocol
+    does not end that state; one top-level statement in the simple protocol does,
+    and the block that follows arms."""
+    request = "ng-libpq-extended-first"
+    first = s.extended("first", NEGOTIATE_STATE, [])
+    second = s.extended("second", NEGOTIATE_STATE, [])
+    s.simple("simple", "SELECT 1")
+    third = s.extended("after simple", NEGOTIATE_STATE, [])
+    s.extended("begin", "BEGIN", [])
+    armed = s.extended("arm", "SELECT txanchor.arm($1)", [request])
+    s.simple("rollback", "ROLLBACK")
+    taken = s.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+    return "first=%s second=%s after_simple=%s arm=%s take=%s" % (first, second, third, armed, taken)
+
+
 CASES = {
     "empty-before-begin": lambda s: before_begin(s, "", [INETOID]),
     "comment-before-begin": lambda s: before_begin(s, "/* only a comment */", [INETOID]),
@@ -2868,6 +2892,8 @@ CASES = {
     "c3-long-identifier": c3_long_identifier,
     "c3-text-lengths": c3_text_lengths,
     "c3-rule": c3_rule,
+    "negotiate-extended-first": negotiate_extended_first,
+    "negotiate-session-preload": negotiate_extended_first,
 }
 
 # Cases that connect with extra connection parameters.
@@ -2875,6 +2901,7 @@ CONNECT_OPTIONS = {
     "report-connect-option":
         "options='-c pg_txanchor.commit_token=R1:1:forged:TXA1 -c pg_txanchor.other=1'",
     "report-walsender": "replication=database",
+    "negotiate-session-preload": "options='-c session_preload_libraries=pg_txanchor'",
 }
 
 # Cases whose messages go to the socket directly need a connection without encryption.

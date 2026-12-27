@@ -7,7 +7,7 @@
 -- that a run of captures in one connection stays exact (M-7).  A later change
 -- may make these checks cheaper, but it must not change any of the results.
 --
--- The suite runs in two databases of its own, one with version 0.6.0 and one
+-- The suite runs in two databases of its own, one with the default version and one
 -- with version 0.2.0, which keeps receipts.  Every case of the client puts the
 -- API functions back into schema txanchor and into the extension when it
 -- ends, also when it fails, and the suite checks the members of both
@@ -336,7 +336,7 @@ SELECT split_part(:'mb_token', ':', 1) || ':' || split_part(:'mb_token', ':', 2)
 (1 row)
 
 -- Changes made by a second connection B while connection A calls the API, in
--- version 0.6.0.
+-- the default version.
 \set mb_result `:mb_client members-between`
 SELECT :'mb_result' AS members_between;
                                                                                                                                  members_between                                                                                                                                  
@@ -483,10 +483,11 @@ ORDER BY p.oid::pg_catalog.regprocedure::text;
  txanchor.capabilities()                | t
  txanchor.capture_write(text,text,text) | t
  txanchor.history()                     | t
+ txanchor.negotiate()                   | t
  txanchor.probe_version()               | t
  txanchor.take_commit_token(text)       | t
  txanchor.validate(text)                | t
-(8 rows)
+(9 rows)
 
 SELECT count(*) AS left_behind FROM pg_catalog.pg_proc
 WHERE (proname IN ('arm', 'capture_write', 'take_commit_token') AND

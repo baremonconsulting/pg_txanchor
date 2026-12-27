@@ -2,6 +2,7 @@
 
 #include "access/detoast.h"
 #include "access/genam.h"
+#include "access/parallel.h"
 #include "access/table.h"
 #include "access/transam.h"
 #include "access/xact.h"
@@ -13,6 +14,7 @@
 #include "catalog/pg_authid_d.h"
 #include "catalog/pg_collation_d.h"
 #include "catalog/pg_depend_d.h"
+#include "catalog/pg_extension.h"
 #include "catalog/pg_opfamily_d.h"
 #include "catalog/pg_proc_d.h"
 #include "catalog/pg_type_d.h"
@@ -20,6 +22,7 @@
 #include "executor/executor.h"
 #include "executor/spi.h"
 #include "fmgr.h"
+#include "lib/stringinfo.h"
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
 #include "parser/parser.h"
@@ -33,6 +36,7 @@
 #include "utils/fmgroids.h"
 #include "utils/fmgrprotos.h"
 #include "utils/guc.h"
+#include "utils/injection_point.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
@@ -50,6 +54,25 @@ PG_MODULE_MAGIC;
 
 #define TXA_ID_MAX 64
 #define TXA_PAYLOAD_MAX 4096
+
+/*
+ * The extension version that this library was built from.  negotiate()
+ * reports it as a diagnostic next to the version that a database has
+ * installed, which can be older.
+ */
+#define TXA_LIBRARY_VERSION "0.7.0"
+
+/* The longest installed version that negotiate() reports. */
+#define TXA_VERSION_MAX 32
+
+/* Bytes of the random value of the backend incarnation. */
+#define TXA_INCARNATION_RANDOM_BYTES 16
+
+/*
+ * A bound of the document of negotiate().  Every part of the document has a
+ * fixed longest form, and their sum stays well below this.
+ */
+#define TXA_NEGOTIATE_MAX 1024
 
 /* Characters of the longest uint64 or int64, of a uint32 and of an LSN. */
 #define TXA_U64_CHARS 20
@@ -192,6 +215,17 @@ static Oid published_session = InvalidOid;
 static uint64 report_seq;
 static bool report_seq_started;
 
+/*
+ * The random value of the backend incarnation that negotiate() reports.  The
+ * first negotiate() call of the backend draws it, and it stays until the
+ * backend exits.  It is not drawn in _PG_init: under shared_preload_libraries
+ * every backend would inherit the postmaster's value.  It is process memory
+ * and no configuration parameter, so no statement, no abort of a transaction
+ * or subtransaction and no reset of the session state changes it.
+ */
+static uint8 incarnation_random[TXA_INCARNATION_RANDOM_BYTES];
+static bool incarnation_random_drawn;
+
 /* A result lives only until the next standalone API call on this backend. */
 static bool lifecycle_ready;
 static TxaCapture capture;
@@ -315,6 +349,7 @@ static object_access_hook_type previous_object_access;
 void _PG_init(void);
 
 PG_FUNCTION_INFO_V1(pg_txanchor_probe_version);
+PG_FUNCTION_INFO_V1(pg_txanchor_negotiate_0_7);
 PG_FUNCTION_INFO_V1(pg_txanchor_arm);
 PG_FUNCTION_INFO_V1(pg_txanchor_arm_dml);
 PG_FUNCTION_INFO_V1(pg_txanchor_arm_v2);
@@ -2343,6 +2378,141 @@ Datum
 pg_txanchor_probe_version(PG_FUNCTION_ARGS)
 {
     PG_RETURN_TEXT_P(cstring_to_text("pg_txanchor/0.4.0 pg19-exact-capture-probe"));
+}
+
+/*
+ * Whether this backend has the random value of its incarnation, drawing it if
+ * it has none yet.  A failed draw is not remembered, so a later call tries
+ * again.
+ */
+static bool
+txa_incarnation_random(void)
+{
+    uint8 drawn[TXA_INCARNATION_RANDOM_BYTES];
+
+    if (incarnation_random_drawn)
+        return true;
+#ifdef USE_INJECTION_POINTS
+    /* A test shows the answer of a backend whose random source fails. */
+    if (IS_INJECTION_POINT_ATTACHED("pg-txanchor-incarnation-random"))
+        return false;
+#endif
+    if (!pg_strong_random(drawn, sizeof(drawn)))
+        return false;
+    memcpy(incarnation_random, drawn, sizeof(incarnation_random));
+    incarnation_random_drawn = true;
+    return true;
+}
+
+/*
+ * The version of pg_txanchor that this database has installed, or NULL.  The
+ * value goes into a document that is ASCII and bounded, so a catalogue value
+ * that is not a short string of version characters is left out, and so is the
+ * version of a database in which the extension is not installed.
+ */
+static char *
+txa_installed_version(void)
+{
+    HeapTuple tuple;
+    char *version;
+    size_t length;
+
+    tuple = SearchSysCache1(EXTENSIONNAME, CStringGetDatum("pg_txanchor"));
+    if (!HeapTupleIsValid(tuple))
+        return NULL;
+    version = TextDatumGetCString(SysCacheGetAttrNotNull(EXTENSIONNAME, tuple,
+                                                         Anum_pg_extension_extversion));
+    ReleaseSysCache(tuple);
+    length = strlen(version);
+    if (length == 0 || length > TXA_VERSION_MAX ||
+        strspn(version, "0123456789abcdefghijklmnopqrstuvwxyz"
+               "ABCDEFGHIJKLMNOPQRSTUVWXYZ._-") != length)
+        return NULL;
+    return version;
+}
+
+/*
+ * negotiate() of version 0.7.0: the contract identifier that this version
+ * offers with its effective state, the capability words, the accepted arming
+ * modes, the backend incarnation and diagnostics, as one JSON document.
+ *
+ * The result is a text value, so a later version adds members without a
+ * change of the result type.  A later version that changes the identifiers,
+ * words, modes or members binds the SQL function to a symbol of its own, and
+ * the library keeps this one: the objects of 0.7.0 under a newer library
+ * report only what they have themselves.
+ *
+ * The state is data and never an error.  When more than one condition holds,
+ * the one that concerns the most cycles is reported.  LATE_LOAD is not a
+ * state: this call can be the statement that loads the library, and the
+ * condition ends with that statement's transaction.  The role of the node and
+ * the durability settings are not read either; arm, validate and commit
+ * decide them.  Every refusal of arm stays where it is.
+ *
+ * The function only reads capture state.  It is not a call that capture
+ * recognises: in an armed transaction, or between COMMIT and take, the
+ * statement that calls it counts as any other statement (txa_other_statement).
+ * In a statement of the simple protocol txa_executor_start, or _PG_init when
+ * this call loads the library, has cleared unproved_parse_since_simple before
+ * the function runs, so PROTOCOL_UNPROVED is the answer only to a call that
+ * arrives with the extended protocol.
+ */
+Datum
+pg_txanchor_negotiate_0_7(PG_FUNCTION_ARGS)
+{
+    StringInfoData doc;
+    const char *state;
+    char *version;
+    bool incarnation;
+
+    /*
+     * A parallel worker has a PID, a start time and module state of its own.
+     * The function is declared PARALLEL RESTRICTED; a wrapper with another
+     * label must not make a worker draw a value or answer for the backend
+     * that the client talks to.
+     */
+    if (IsParallelWorker())
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_TRANSACTION_STATE),
+                 errmsg("cannot execute %s in a parallel worker", "txanchor.negotiate()")));
+
+    incarnation = txa_incarnation_random();
+    if (!server_qualified)
+        state = "SERVER_VERSION_UNQUALIFIED";
+    else if (!incarnation)
+        state = "BACKEND_INCARNATION_UNAVAILABLE";
+    else if (unproved_parse_since_simple)
+        state = "PROTOCOL_UNPROVED";
+    else
+        state = "ready";
+
+    initStringInfo(&doc);
+    appendStringInfo(&doc, "{\"contracts\": {\"txa-physical/1\": {\"state\": \"%s\"}}, ", state);
+    /* The word says that this backend can publish the value: see txa_report_ready(). */
+    appendStringInfo(&doc, "\"capabilities\": [%s], ",
+                     commit_token_handle != NULL ? "\"token-report\"" : "");
+    appendStringInfoString(&doc, "\"arming_modes\": [\"explicit\"], ");
+    if (incarnation)
+    {
+        appendStringInfo(&doc,
+                         "\"incarnation\": {\"system_identifier\": \"" UINT64_FORMAT "\", "
+                         "\"database_oid\": %u, \"backend_pid\": %d, "
+                         "\"backend_start_us\": " INT64_FORMAT ", \"random\": \"",
+                         GetSystemIdentifier(), MyDatabaseId, MyProcPid, MyStartTimestamp);
+        for (int i = 0; i < TXA_INCARNATION_RANDOM_BYTES; i++)
+            appendStringInfo(&doc, "%02x", incarnation_random[i]);
+        appendStringInfoString(&doc, "\"}, ");
+    }
+    else
+        appendStringInfoString(&doc, "\"incarnation\": null, ");
+    appendStringInfoString(&doc, "\"diagnostics\": {");
+    version = txa_installed_version();
+    if (version != NULL)
+        appendStringInfo(&doc, "\"extension_version\": \"%s\", ", version);
+    appendStringInfoString(&doc, "\"library_version\": \"" TXA_LIBRARY_VERSION "\", "
+                           "\"library_server_version_num\": " CppAsString2(PG_VERSION_NUM) "}}");
+    Assert(doc.len <= TXA_NEGOTIATE_MAX);
+    PG_RETURN_TEXT_P(cstring_to_text_with_len(doc.data, doc.len));
 }
 
 /*

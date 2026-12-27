@@ -34,7 +34,7 @@ class Txa44ReportContractTests(unittest.TestCase):
 
     def test_package_and_schedule(self):
         control = (ROOT / "pg_txanchor.control").read_text(encoding="utf-8")
-        self.assertIn("default_version = '0.6.0'", control)
+        self.assertIn("default_version = '0.7.0'", control)
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertIn("sql/pg_txanchor--0.5.0--0.6.0.sql", makefile)
         schedule = (ROOT / "test/serial_schedule").read_text(encoding="utf-8")

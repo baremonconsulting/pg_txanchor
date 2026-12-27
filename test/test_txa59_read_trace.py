@@ -86,13 +86,38 @@ class Declarations:
         self.unreadable = True
 
 
+class Unsteady(Declarations):
+    """A provider whose answer changes under one revision.
+
+    The load that a read cycle holds is answered with the declaration in force,
+    every later load with other incarnations.
+    """
+
+    def __init__(self, later):
+        super().__init__()
+        self.later, self.loads = dict(later), None
+
+    def negotiated(self):
+        """The next load is the one of the read cycle."""
+        self.loads = 0
+
+    def load(self):
+        if self.loads is not None:
+            self.loads += 1
+            if self.loads > 1:
+                self.lineage = dict(self.later)
+        return super().load()
+
+
 class Server:
     """One reader backend.  Its answers follow a script; a statement may fail with an SQLSTATE."""
 
     def __init__(self, validations, *, wait="success", fork=FORK, rows=((KEY, 7),), profile_name=None,
-                 failing=None, payload=None):
+                 failing=None, payload=None, negotiated=None):
         self.validations, self.wait, self.fork, self.rows = list(validations), wait, fork, rows
         self.profile, self.failing, self.payload = profile_name or profile.PROFILE, failing or {}, payload
+        # Called when the read has negotiated its profile: its cycle begins with the next statement.
+        self.negotiated = negotiated
         self.backend = BACKEND
         self.file = tempfile.TemporaryFile()
         self.info = SimpleNamespace(ssl_in_use=True, transaction_status=0)
@@ -122,6 +147,8 @@ class Server:
         if sql == direct.IDENTITY_SQL:
             return self.identity()
         if sql == profile.PROFILE_SQL:
+            if self.negotiated is not None:
+                self.negotiated()
             return self.profile, True, False, False, False, False, True, False, False, False
         if sql == direct.VALIDATION_SQL:
             outcome, replayed = self.validations.pop(0)
@@ -385,6 +412,23 @@ class IssuingLineageTests(Refusals, unittest.TestCase):
                      at="issuing_lineage", then=designate_sibling)
         self.refused("TOPOLOGY_CHANGED", "declaration-revision", "initial", Server([BEHIND, COVERED, COVERED]),
                      at="issuing_lineage", then=designate_sibling, wait_ms=1000)
+
+    def test_the_comparison_uses_the_load_that_the_cycle_holds_and_no_later_one(self):
+        # From its second load on the provider supplies the sibling's incarnation, under the same revision.
+        later = {1: INCARNATIONS[1], 2: SIBLING}
+        declarations = Unsteady(later)
+        server = Server([COVERED, COVERED], negotiated=declarations.negotiated)
+        self.refused("AUTHORITY_UNKNOWN", "issuing-lineage", "authority", server, declarations=declarations,
+                     lineage=SIBLING)
+        self.assertEqual((server.trace, declarations.loads), ([dict(self.COMPARED, matched=False)], 1))
+        self.assertEqual(server.statements, [direct.IDENTITY_SQL, profile.PROFILE_SQL])
+        # The designated dependency is compared with the same load, although the later ones differ.
+        declarations = Unsteady(later)
+        server = Server([COVERED, COVERED], negotiated=declarations.negotiated)
+        read(server, declarations=declarations)
+        self.assertEqual(server.trace[0], dict(self.COMPARED, matched=True))
+        self.assertGreater(declarations.loads, 1)
+        self.assertEqual(declarations.lineage, later)
 
     def test_a_refusal_after_other_phases_is_not_named_as_the_comparison(self):
         trace = [dict(phase="before_history", stage="initial"), dict(phase="issuing_lineage", timeline=2,

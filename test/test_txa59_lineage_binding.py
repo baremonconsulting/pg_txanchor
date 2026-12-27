@@ -96,6 +96,23 @@ class CaptureCycleTests(unittest.TestCase):
         self.assertEqual(result, client.CaptureResult("EXACT", TOKEN, lineage=SECOND))
         self.assertIn("COMMIT", connection.statements())
 
+    def test_the_incarnation_is_the_one_of_the_load_that_the_cycle_holds(self):
+        # From its second load on the provider supplies another incarnation, under the same revision.
+        session, _ = self.writer({})
+        supplied = []
+
+        def load():
+            supplied.append(THIRD if supplied else SECOND)
+            return types.SimpleNamespace(authority=POLICY.authority, revision=POLICY.revision,
+                                         lineage={ANCHOR.timeline: supplied[-1]})
+
+        session._policy, session._authority_file = load, types.SimpleNamespace(load=load)
+        # The session's own check of the revision, which loads the declaration again.
+        del session._same_policy
+        result = session._capture_cycle(ANCHOR.request, lambda: None, bind_lineage=True)
+        self.assertEqual(result, client.CaptureResult("EXACT", TOKEN, lineage=SECOND))
+        self.assertEqual((supplied[0], set(supplied[1:])), (SECOND, {THIRD}))
+
     def test_without_an_incarnation_for_its_timeline_the_write_does_not_start(self):
         for lineage in ({}, {ANCHOR.timeline + 1: THIRD}):
             with self.subTest(lineage=lineage):

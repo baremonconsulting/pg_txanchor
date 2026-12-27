@@ -137,6 +137,42 @@ class NegotiationCheckTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "protocol client printed"):
                     checks.protocol_states(line)
 
+    def test_a_node_without_the_library_keeps_every_other_library_of_its_installation(self):
+        # The WAL receiver loads its library through dynamic_library_path as well: a directory
+        # that held nothing would describe a standby that cannot follow its primary.
+        with tempfile.TemporaryDirectory() as directory:
+            installed, node = Path(directory, "installed"), Path(directory, "node")
+            installed.mkdir()
+            node.mkdir()
+            for name in ("libpqwalreceiver.so", "plpgsql.so", "pg_txanchor.so"):
+                (installed / name).write_text(name)
+            checks.link_libraries(installed, node, without="pg_txanchor.so")
+            self.assertEqual(["libpqwalreceiver.so", "plpgsql.so"], sorted(path.name for path in node.iterdir()))
+            self.assertEqual("libpqwalreceiver.so", (node / "libpqwalreceiver.so").read_text())
+
+    def test_a_node_without_the_library_needs_an_installation_that_has_it(self):
+        # Otherwise the case would pass on an installation that never had the file.
+        with tempfile.TemporaryDirectory() as directory:
+            installed, node = Path(directory, "installed"), Path(directory, "node")
+            installed.mkdir()
+            node.mkdir()
+            (installed / "plpgsql.so").touch()
+            with self.assertRaisesRegex(RuntimeError, "pg_txanchor.so is not in"):
+                checks.link_libraries(installed, node, without="pg_txanchor.so")
+
+    def test_the_error_behind_a_refusal_names_what_the_case_is_about(self):
+        cause = Exception('could not find function "pg_txanchor_negotiate_0_7" in file "/lib/pg_txanchor.so"\n')
+        self.assertEqual('could not find function "pg_txanchor_negotiate_0_7" in file "/lib/pg_txanchor.so"',
+                         checks.explained("old-library-in-session", cause, 'could not find function "pg_txanchor_'))
+
+    def test_a_refusal_for_another_reason_with_the_same_sqlstate_fails(self):
+        # A catalogue without the function and a library without the symbol both give 42883.
+        cause = Exception("function txanchor.negotiate() does not exist\nLINE 2: ...")
+        with self.assertRaisesRegex(RuntimeError, "standby-with-older-library: the refusal does not name"):
+            checks.explained("standby-with-older-library", cause, 'could not find function "pg_txanchor_')
+        with self.assertRaisesRegex(RuntimeError, "node-without-library: the refusal does not name"):
+            checks.explained("node-without-library", None, 'could not access file "pg_txanchor"')
+
     def test_every_case_runs_with_an_older_installation_and_injection_points(self):
         self.assertEqual({}, checks.unavailable(old_installation=True, injection_points=True))
 

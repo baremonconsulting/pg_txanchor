@@ -70,6 +70,13 @@ WRITE_CYCLE = (IDENTITY, "BEGIN", "SELECT txanchor.arm('?')", "SELECT txanchor.c
                "SELECT pg_catalog.pg_current_xact_id_if_assigned()", "COMMIT",
                "SELECT txanchor.take_commit_token('?')", IDENTITY)
 PROTOCOL_FIELDS = ("first", "second", "after_simple", "arm", "take")
+# What the error of the negotiation statement names in each refused case, in the messages of
+# the pinned release.  Two different states of a node answer with SQLSTATE 42883.
+MISSING_FUNCTION = "function txanchor.negotiate() does not exist"
+MISSING_SYMBOL = 'could not find function "pg_txanchor_negotiate_'
+MISSING_FILE = 'could not access file "pg_txanchor"'
+MISSING_SCHEMA = 'schema "txanchor" does not exist'
+MISSING_PRIVILEGE = "permission denied for function negotiate"
 
 
 def previous_version(directory, candidate):
@@ -86,6 +93,26 @@ def protocol_states(output):
     require(tuple(name for name, _, _ in pairs) == PROTOCOL_FIELDS and all(found for _, found, _ in pairs),
             f"the protocol client printed: {output!r}")
     return {name: state for name, _, state in pairs}
+
+
+def explained(case, cause, about):
+    """The first line of the error behind a refusal, which must name what the case is about."""
+    message = str(cause).strip().splitlines()[0] if cause is not None else ""
+    require(about in message, f"{case}: the refusal does not name {about!r}: {message!r}")
+    return message
+
+
+def link_libraries(installed, directory, *, without):
+    """Link every file of an installation's library directory but one into a directory.
+
+    A server whose dynamic_library_path is that directory finds what PostgreSQL loads by
+    itself, such as the library of the WAL receiver, and does not find the named file.
+    """
+    names = sorted(path.name for path in installed.iterdir())
+    require(without in names, f"{without} is not in {installed}")
+    for name in names:
+        if name != without:
+            (directory / name).symlink_to(installed / name)
 
 
 def unavailable(*, old_installation, injection_points):
@@ -207,18 +234,23 @@ class Run:
         configure(node.data, **settings)
         self.fixture.start(node)
         self.fixture.ready(node)
+        # A commit that the backup does not hold: the standby has to receive it from the primary.
         with primary.connection() as conn:
+            query(conn, "SELECT pg_current_xact_id()")
             position = value(conn, "SELECT pg_current_wal_flush_lsn()::text")
         self.fixture.wait(node, lambda c: value(c, "SELECT pg_last_wal_replay_lsn() >= %s::pg_lsn", position),
                           f"replay of {position}")
         return node
 
     def library_directory(self, name, source=None):
-        """A directory for dynamic_library_path that holds one library file, or none."""
+        """A directory for dynamic_library_path: one library file in front of the installation's
+        directory, or the installation's directory without the library of the extension."""
         directory = self.fixture.path / name
         directory.mkdir()
         if source is not None:
             shutil.copyfile(source, directory / "pg_txanchor.so")
+        else:
+            link_libraries(self.library.parent, directory, without=self.library.name)
         return directory
 
     # Sessions of the client.
@@ -235,8 +267,12 @@ class Run:
                 stream.seek(offset)
                 sent.extend(sql for _, sql in statements(stream.read().decode("utf-8", "replace")))
 
-    def refused(self, case, node, want, *, writer=True, attempt=None):
-        """A session that the negotiation must refuse with `want`, after that one statement."""
+    def refused(self, case, node, want, about, *, writer=True, attempt=None):
+        """A session that the negotiation must refuse with `want`, after that one statement.
+
+        `about` is what the error of the statement must name; None stands for a refusal by
+        the answer of the function, which has no error behind it.
+        """
         kind = "writer" if writer else "reader"
         sent, outcome, cause = [], None, None
         with self.logged(node, sent):
@@ -249,7 +285,11 @@ class Run:
             except Refusal as refusal:
                 outcome, cause = refusal.outcome, refusal.__cause__
         judge(f"{case}: {kind}", outcome, sent, cause, want=want)
-        message = str(cause).strip().splitlines()[0] if cause is not None else None
+        if about is None:
+            require(cause is None, f"{case}: the refusal has an error behind it: {cause}")
+            message = None
+        else:
+            message = explained(case, cause, about)
         sqlstate = getattr(cause, "pgcode", None)
         self.evidence.save("sessions", dict(case=case, node=node.name, session=kind, outcome=outcome,
                                             sqlstate=sqlstate, message=message, statements=sent))
@@ -291,19 +331,20 @@ class Run:
         previous = replace(primary, db="txa60_previous")
         self.install(previous, self.previous, negotiate=False)
         self.declare(previous)
-        refusal = self.refused("database-not-updated", previous, "UNSUPPORTED:42883")
+        refusal = self.refused("database-not-updated", previous, "UNSUPPORTED:42883", MISSING_FUNCTION)
         state = self.update(previous)
         self.accepted("database-not-updated", previous)
         self.passed("database-not-updated", **refusal, extension=self.previous, after_update=state)
 
         bare = replace(primary, db="txa60_bare")
         self.declare(bare)
-        self.passed("no-extension", **self.refused("no-extension", bare, "UNSUPPORTED:3F000"))
+        self.passed("no-extension", **self.refused("no-extension", bare, "UNSUPPORTED:3F000", MISSING_SCHEMA))
 
         ungranted = replace(primary, db="txa60_ungranted")
         self.install(ungranted, self.candidate, negotiate=False)
         self.declare(ungranted)
-        self.passed("no-privilege", **self.refused("no-privilege", ungranted, "UNSUPPORTED:42501"))
+        self.passed("no-privilege",
+                    **self.refused("no-privilege", ungranted, "UNSUPPORTED:42501", MISSING_PRIVILEGE))
 
     def after_pg_upgrade(self):
         """pg_upgrade keeps the SQL objects of the previous version; the new cluster has this library."""
@@ -331,7 +372,7 @@ class Run:
             version = value(conn, "SELECT extversion FROM pg_extension WHERE extname = 'pg_txanchor'")
             require(version == self.previous, f"pg_upgrade left extension version {version}")
         self.declare(after)
-        refusal = self.refused("after-pg-upgrade", after, "UNSUPPORTED:42883")
+        refusal = self.refused("after-pg-upgrade", after, "UNSUPPORTED:42883", MISSING_FUNCTION)
         state = self.update(after)
         self.accepted("after-pg-upgrade", after)
         self.passed("after-pg-upgrade", **refusal, extension=self.previous,
@@ -356,7 +397,7 @@ class Run:
         shutil.copyfile(self.library, directory / "pg_txanchor.so.new")
         os.replace(directory / "pg_txanchor.so.new", directory / "pg_txanchor.so")
         state = self.update(node)
-        refusal = self.refused("old-library-in-session", node, "UNSUPPORTED:42883",
+        refusal = self.refused("old-library-in-session", node, "UNSUPPORTED:42883", MISSING_SYMBOL,
                                attempt=lambda: fixture.client._new_session(held, endpoint, declaration, True))
         # A new backend loads the new file.
         self.accepted("old-library-in-session", node)
@@ -374,12 +415,13 @@ class Run:
             older = self.standby(base, "standby-older", primary, dynamic_library_path=f"{directory}:$libdir")
             self.declare(primary, [older])
             self.passed("standby-with-older-library",
-                        **self.refused("standby-with-older-library", older, "UNSUPPORTED:42883", writer=False))
+                        **self.refused("standby-with-older-library", older, "UNSUPPORTED:42883", MISSING_SYMBOL,
+                                       writer=False))
         bare = self.standby(base, "standby-bare", primary,
                             dynamic_library_path=str(self.library_directory("library-none")))
         self.declare(primary, [bare])
         self.passed("node-without-library",
-                    **self.refused("node-without-library", bare, "UNSUPPORTED:58P01", writer=False))
+                    **self.refused("node-without-library", bare, "UNSUPPORTED:58P01", MISSING_FILE, writer=False))
         self.declare(primary, [standby])
 
     def incarnations(self, primary, standby):
@@ -475,7 +517,7 @@ class Run:
                 require(state == "BACKEND_INCARNATION_UNAVAILABLE" and document["incarnation"] is None,
                         f"a failed draw was answered with {document}")
                 self.declare(primary)
-                outcome = self.refused("incarnation-unavailable", primary, f"UNSUPPORTED:{state}")["outcome"]
+                outcome = self.refused("incarnation-unavailable", primary, f"UNSUPPORTED:{state}", None)["outcome"]
                 # It comes before PROTOCOL_UNPROVED, which a lazy load in the extended protocol reports.
                 extended = self.protocol_client(primary)["first"]
                 require(extended == state, f"the extended protocol was answered with {extended}")

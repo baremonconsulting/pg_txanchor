@@ -1253,6 +1253,22 @@ class QualificationFindingTests(unittest.TestCase):
         self.assertTrue(all("HISTORY_UNKNOWN decided by client-coverage, where the case requires DIVERGED by "
                             "client-coverage" in finding for finding in report["findings"]))
 
+    def test_every_negative_family_has_its_required_answers_and_no_other(self):
+        # Written out in full: an answer added to a family lets a run pass that has to fail.
+        lineage, revision = ("AUTHORITY_UNKNOWN", "issuing-lineage"), ("TOPOLOGY_CHANGED", "declaration-revision")
+        self.assertEqual(audit.REQUIRED, {
+            "sibling-branch": {lineage},
+            "mirror": {lineage},
+            "binding-changed": {lineage},
+            "binding-missing": {("INVALID_TOKEN", "dependency")},
+            "excluded-target": {("AUTHORITY_UNKNOWN", "designation")},
+            "stable-fork": {("DIVERGED", "client-coverage")},
+            "authority-replaced": {revision},
+            "declaration-replaced": {revision, lineage}})
+        scheduled = {entry["family"] for seed in SEEDS for group in GROUPS[QUALIFICATION]
+                     for entry in plan(QUALIFICATION, group, seed)["reads"] if entry["kind"] == "negative"}
+        self.assertEqual(set(audit.REQUIRED), scheduled)
+
     def test_a_replaced_declaration_allows_either_refusal_and_no_other(self):
         self.assertEqual(audit.REQUIRED["declaration-replaced"],
                          {("TOPOLOGY_CHANGED", "declaration-revision"), ("AUTHORITY_UNKNOWN", "issuing-lineage")})

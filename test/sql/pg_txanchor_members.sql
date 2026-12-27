@@ -7,7 +7,7 @@
 -- that a run of captures in one connection stays exact (M-7).  A later change
 -- may make these checks cheaper, but it must not change any of the results.
 --
--- The suite runs in two databases of its own, one with version 0.6.0 and one
+-- The suite runs in two databases of its own, one with the default version and one
 -- with version 0.2.0, which keeps receipts.  Every case of the client puts the
 -- API functions back into schema txanchor and into the extension when it
 -- ends, also when it fails, and the suite checks the members of both
@@ -177,7 +177,7 @@ SELECT split_part(:'mb_token', ':', 1) || ':' || split_part(:'mb_token', ':', 2)
        split_part(:'mb_token', ':', 3) AS m7_3_token;
 
 -- Changes made by a second connection B while connection A calls the API, in
--- version 0.6.0.
+-- the default version.
 \set mb_result `:mb_client members-between`
 SELECT :'mb_result' AS members_between;
 \set mb_result `:mb_client members-bind-execute`

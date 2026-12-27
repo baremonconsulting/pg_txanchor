@@ -18,6 +18,7 @@ and exits 0; an unexpected server response is printed as an ERROR line.
 """
 import ctypes
 import ctypes.util
+import json
 import os
 import select
 import shutil
@@ -211,11 +212,12 @@ class Session:
     def simple(self, step, sql):
         return self.check(step, pq.PQexec(self.conn, sql.encode()))
 
-    def fastpath(self, step, function, args=()):
+    def fastpath(self, step, function, args=(), room=256):
         """Call a function with a FunctionCall message through PQfn.  An int
         argument is sent as a 4-byte integer and a str as text.  Return the
-        result bytes, or None for a null result."""
-        res, out, size = self.function_call(function, args)
+        result bytes, or None for a null result.  The result must fit into
+        room bytes."""
+        res, out, size = self.function_call(function, args, room)
         self.check(step, res)
         return out.raw[:size.value] if size.value >= 0 else None
 
@@ -224,7 +226,7 @@ class Session:
         the first line of the error."""
         return self.error_line(step, self.function_call(function, args)[0])
 
-    def function_call(self, function, args):
+    def function_call(self, function, args, room=256):
         blocks = (PQArgBlock * max(len(args), 1))()
         keep = []
         for block, arg in zip(blocks, args):
@@ -235,8 +237,9 @@ class Session:
                 keep.append(ctypes.create_string_buffer(data, len(data)))
                 block.len, block.isint = len(data), 0
                 block.u.ptr = ctypes.cast(keep[-1], ctypes.POINTER(ctypes.c_int))
-        # PQfn copies the whole result into this buffer; every result here is short.
-        out = ctypes.create_string_buffer(256)
+        # PQfn copies the whole result into this buffer, so the caller gives the
+        # room that the longest result of its function needs.
+        out = ctypes.create_string_buffer(room)
         size = ctypes.c_int(0)
         res = pq.PQfn(self.conn, function, ctypes.cast(out, ctypes.POINTER(ctypes.c_int)),
                       ctypes.byref(size), 0, blocks, len(args))
@@ -2726,6 +2729,156 @@ def c3_rule(session):
     return "rule=%s" % c3_twice(session, "c3-p9", ["INSERT INTO txa_c3_rule VALUES (1, 'p9')"])
 
 
+NEGOTIATE_STATE = ("SELECT txanchor.negotiate()::pg_catalog.jsonb #>> "
+                   "'{contracts,txa-physical/1,state}'")
+
+
+def negotiate_extended_first(s):
+    """TXA-60: the connection's first message is the negotiation statement in the
+    extended protocol.  After a lazy load, after a load at session start
+    (session_preload_libraries) and, on a server with pg_txanchor in
+    shared_preload_libraries, after a Parse that came before the first hook, the
+    backend cannot prove an extended BEGIN.  A statement in the extended protocol
+    does not end that state; one top-level statement in the simple protocol does,
+    and the block that follows arms."""
+    request = "ng-libpq-extended-first"
+    first = s.extended("first", NEGOTIATE_STATE, [])
+    second = s.extended("second", NEGOTIATE_STATE, [])
+    s.simple("simple", "SELECT 1")
+    third = s.extended("after simple", NEGOTIATE_STATE, [])
+    s.extended("begin", "BEGIN", [])
+    armed = s.extended("arm", "SELECT txanchor.arm($1)", [request])
+    s.simple("rollback", "ROLLBACK")
+    taken = s.simple("take", "SELECT txanchor.take_commit_token('%s')" % request)
+    return "first=%s second=%s after_simple=%s arm=%s take=%s" % (first, second, third, armed, taken)
+
+
+NEGOTIATE = "SELECT txanchor.negotiate()"
+# A FunctionCall result needs its room: twice the bound of the document.
+NEGOTIATE_ROOM = 2048
+
+
+def negotiated(document):
+    """The state of the one contract identifier in an answer of negotiate(), and
+    whether the answer offers the capability word token-report."""
+    answer = json.loads(document)
+    return (answer["contracts"]["txa-physical/1"]["state"],
+            "offered" if "token-report" in answer["capabilities"] else "absent")
+
+
+def report_reply(armed):
+    """ARMED:<sequence> for a reply of arm(text, text) that armed with report,
+    else the reply."""
+    if armed is not None and armed.startswith("ARMED:") and kind(armed) == "ARMED":
+        return "ARMED:<sequence>"
+    return armed
+
+
+def negotiate_report(first):
+    """TXA-60: the capability word token-report says that this backend can publish
+    the value, so it agrees with what arm(text, 'report') answers about the
+    delivery.  The connection's first message is the negotiation, sent by
+    `first`; it loads the library unless the backend has it already.  The
+    block that follows opens with a simple BEGIN."""
+    def case(s):
+        state, word = negotiated(first(s))
+        return "state=%s word=%s report=%s" % (
+            state, word, report_reply(report_rollback(s, "ng-libpq-report")))
+    return case
+
+
+def negotiate_report_preloaded(s):
+    """TXA-60: the same agreement on a backend that loaded the library at session
+    start (session_preload_libraries).  The report arm comes first: without the
+    preload it would load the library inside its block and answer LATE_LOAD."""
+    report = report_reply(report_rollback(s, "ng-libpq-report-preloaded"))
+    state, word = negotiated(s.simple("negotiate", NEGOTIATE))
+    return "report=%s state=%s word=%s" % (report, state, word)
+
+
+def negotiate_report_walsender(s):
+    """TXA-60: a logical walsender runs SQL without the message watch.  It cannot
+    publish the value, so its answer has no capability word; report_walsender
+    shows that arm(text, 'report') refuses there and that arm(text) arms."""
+    state, word = negotiated(s.simple("negotiate", NEGOTIATE))
+    return "state=%s word=%s %s" % (state, word, report_walsender(s))
+
+
+def negotiate_fastpath_first(s):
+    """TXA-60: the library loads in a FunctionCall message.  No portal runs
+    there, so the load leaves the backend unproved, and another FunctionCall
+    does not end that state; one top-level statement in the simple protocol
+    does.  The lookup of the function is such a statement, but it comes before
+    the load.  The capability word does not depend on the state."""
+    function = s.oid("negotiate oid", "txanchor.negotiate()")
+    first, word = negotiated(s.fastpath("first", function, room=NEGOTIATE_ROOM).decode())
+    second, _ = negotiated(s.fastpath("second", function, room=NEGOTIATE_ROOM).decode())
+    report = report_reply(report_rollback(s, "ng-libpq-fastpath"))
+    third, _ = negotiated(s.fastpath("after simple", function, room=NEGOTIATE_ROOM).decode())
+    return "first=%s second=%s word=%s report=%s after_simple=%s" % (first, second, word, report,
+                                                                    third)
+
+
+def negotiate_first_block_arm(s):
+    """TXA-60: the connection's first statements are a simple BEGIN and arm.
+    A backend that has the library by then arms: one that loaded it at session
+    start (session_preload_libraries) or inherited it from the postmaster
+    (shared_preload_libraries).  Without a preload, arm is the statement that
+    loads the library, inside the block, and refuses with LATE_LOAD: the two
+    answers tell a backend with a preload from one without it."""
+    s.simple("begin", "BEGIN")
+    armed = s.simple("arm", "SELECT txanchor.arm('ng-libpq-first-block')")
+    s.simple("rollback", "ROLLBACK")
+    return "arm=%s" % armed
+
+
+def negotiate_session_preload(s):
+    """TXA-60: negotiate_extended_first on a backend that loaded the library at
+    session start (session_preload_libraries).  The block in front of it shows
+    that load: opened in the extended protocol as the connection's first
+    message, it is refused for the protocol.  A backend without the preload
+    would load the library inside that block and answer LATE_LOAD."""
+    s.extended("first begin", "BEGIN", [])
+    armed = s.extended("first arm", "SELECT txanchor.arm($1)", ["ng-libpq-session-preload"])
+    s.extended("first rollback", "ROLLBACK", [])
+    return "first_block_arm=%s %s" % (armed, negotiate_extended_first(s))
+
+
+def negotiation_statement():
+    """The negotiation statement of the laboratory client."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                    "lab"))
+    import negotiation
+    return negotiation.NEGOTIATE_SQL
+
+
+def negotiate_search_path(s):
+    """TXA-60: the negotiation statement of the laboratory client does not depend
+    on search_path.  A schema in front of pg_catalog has an operator
+    <= (integer, integer) that answers false for every pair, and an unqualified
+    <= resolves to it.  The statement still applies its bound with the operator
+    of pg_catalog and returns the document that the plain call returns.
+    Everything that the case creates is rolled back."""
+    statement = negotiation_statement()
+    s.simple("begin", "BEGIN")
+    s.simple("schema", "CREATE SCHEMA ng_operators")
+    s.simple("function", "CREATE FUNCTION ng_operators.never(integer, integer) RETURNS boolean "
+             "LANGUAGE sql IMMUTABLE RETURN false")
+    s.simple("operator", "CREATE OPERATOR ng_operators.<= (LEFTARG = integer, RIGHTARG = integer, "
+             "FUNCTION = ng_operators.never)")
+    s.simple("path", "SET LOCAL search_path = ng_operators, pg_catalog")
+    other = s.simple("unqualified", "SELECT 1 <= 2")
+    row = s.row("statement", statement)
+    plan = " ".join(s.rows("plan", "EXPLAIN (VERBOSE, COSTS OFF) " + statement))
+    plain = s.simple("plain", NEGOTIATE)
+    s.simple("rollback", "ROLLBACK")
+    return "unqualified_operator=%s document=%s octets=%s plan=%s" % (
+        "other" if other == "f" else "pg_catalog",
+        "same" if row[0] == plain else "differs",
+        "same" if row[1] == str(len(plain.encode())) else "differ",
+        "bounded" if "OPERATOR(pg_catalog.<=) 8192" in plan else "unbounded")
+
+
 CASES = {
     "empty-before-begin": lambda s: before_begin(s, "", [INETOID]),
     "comment-before-begin": lambda s: before_begin(s, "/* only a comment */", [INETOID]),
@@ -2868,13 +3021,32 @@ CASES = {
     "c3-long-identifier": c3_long_identifier,
     "c3-text-lengths": c3_text_lengths,
     "c3-rule": c3_rule,
+    "negotiate-extended-first": negotiate_extended_first,
+    "negotiate-session-preload": negotiate_session_preload,
+    "negotiate-fastpath-first": negotiate_fastpath_first,
+    "negotiate-report-simple": negotiate_report(lambda s: s.simple("negotiate", NEGOTIATE)),
+    "negotiate-report-extended": negotiate_report(lambda s: s.extended("negotiate", NEGOTIATE, [])),
+    "negotiate-report-session-preload": negotiate_report_preloaded,
+    "negotiate-report-walsender": negotiate_report_walsender,
+    "negotiate-session-preload-arm": negotiate_first_block_arm,
+    "negotiate-first-block-arm": negotiate_first_block_arm,
+    "negotiate-search-path": negotiate_search_path,
 }
+
+# The connection option of the cases whose backend loads the library at session
+# start.  Each of them has an answer that a backend without the preload does
+# not give, so a case that loses the option fails.
+SESSION_PRELOAD = "options='-c session_preload_libraries=pg_txanchor'"
 
 # Cases that connect with extra connection parameters.
 CONNECT_OPTIONS = {
     "report-connect-option":
         "options='-c pg_txanchor.commit_token=R1:1:forged:TXA1 -c pg_txanchor.other=1'",
     "report-walsender": "replication=database",
+    "negotiate-session-preload": SESSION_PRELOAD,
+    "negotiate-session-preload-arm": SESSION_PRELOAD,
+    "negotiate-report-session-preload": SESSION_PRELOAD,
+    "negotiate-report-walsender": "replication=database",
 }
 
 # Cases whose messages go to the socket directly need a connection without encryption.

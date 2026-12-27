@@ -8,7 +8,7 @@ import threading
 import time
 from contextlib import contextmanager, closing
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import count
 from pathlib import Path
 from threading import Lock
@@ -19,9 +19,10 @@ from psycopg2.extensions import TRANSACTION_STATUS_IDLE
 from admission_gate import AdmissionGate
 from direct_authority import Refusal
 from lineage import (
-    COVERED, TOKEN_LIMIT, HistoryError, Observation, Point, TokenError, ancestry_digest,
+    COVERED, PG_EPOCH, TOKEN_LIMIT, HistoryError, Observation, Point, TokenError, ancestry_digest,
     coverage, eligibility, parse_exact_token, parse_history, parse_lsn, release,
 )
+import negotiation
 import token_report
 from timeout_record import fingerprint
 
@@ -345,6 +346,14 @@ class DirectSession:
     _reserve = READ_RESERVE_S
     # Statements after a COMMIT that returned may run past the deadline, under the watchdog.
     _late = False
+    # The capability words that the requests of this session require.  The
+    # laboratory workloads require none: every server of the contract delivers
+    # by take, and report delivery falls back to take.
+    _required = frozenset()
+    # The negotiation result that the next cycle may rest on, if any, and the
+    # backend incarnation that the session is bound to (TXA-60, experimental).
+    _negotiation = None
+    _incarnation = None
 
     def __init__(self, authority_file, connection, endpoint, declaration, writer, *, diagnostics=None):
         self._authority_file = authority_file
@@ -361,12 +370,66 @@ class DirectSession:
         if not connection.info.ssl_in_use:
             raise Refusal("AUTHORITY_UNKNOWN")
         self._socket = _socket_identity(connection)
+        # The first statement of the session negotiates the contract and loads
+        # the library.  The identity statement calls validate, so it comes after.
+        self._negotiation = self._negotiate(connection)
         system, database, pid, started, recovery = _identity_fields(_send(connection, IDENTITY_SQL))
         if (system, database) != (declaration.authority.system, declaration.authority.database):
             raise Refusal("CLUSTER_MISMATCH")
         if pid != connection.get_backend_pid() or started is None or recovery == writer:
             raise Refusal("TOPOLOGY_CHANGED")
         self._identity = (system, database, pid, started, recovery)
+        # The answer came from the backend that the identity statement names.
+        incarnation = self._negotiation.incarnation
+        if ((incarnation.system, incarnation.database, incarnation.pid, incarnation.started_us) !=
+                (system, database, pid, (started - PG_EPOCH) // timedelta(microseconds=1))):
+            raise Refusal("TOPOLOGY_CHANGED")
+        self._incarnation = incarnation
+
+    def _negotiate(self, connection):
+        """Negotiate the contract on this backend: the result, or a refusal.
+
+        The statement is sent standalone, outside a transaction block and with
+        the simple query protocol.  A writer that is answered PROTOCOL_UNPROVED
+        sends one more top-level statement and asks once more.  An error of
+        these statements ends the session: a cancel and a lost connection keep
+        their codes, every other error is UNSUPPORTED with its SQLSTATE.
+        """
+        repeated = False
+        while True:
+            try:
+                result = negotiation.parse(_send(connection, negotiation.NEGOTIATE_SQL))
+                decision = negotiation.decide(result, write=self._writer, required=self._required,
+                                              repeated=repeated)
+                if decision == negotiation.REPEAT:
+                    _send(connection, negotiation.REPEAT_SQL)
+            except psycopg2.Error as error:
+                connection.close()
+                raise Refusal(negotiation.error_outcome(error.pgcode)) from error
+            if decision == negotiation.PROCEED:
+                break
+            if decision != negotiation.REPEAT:
+                raise Refusal(decision)
+            repeated = True
+        # A result is valid only for the backend incarnation that returned it.
+        if self._incarnation is not None and result.incarnation != self._incarnation:
+            raise Refusal("TOPOLOGY_CHANGED")
+        return result
+
+    def _negotiated(self):
+        """The negotiation result that the cycle which starts here rests on.
+
+        The session keeps a ready result for its later cycles.  Another
+        result serves one cycle, and a refusal of arm or validate with a
+        reason of the state list ends a kept one; the next cycle then
+        negotiates again before its first statement.
+        """
+        result = self._negotiation
+        if result is None:
+            self._idle()
+            result = self._negotiate(self._bound())
+        self._negotiation = result if result.kept else None
+        return result
 
     def _phase(self, name, **details):
         """A synchronous observation point for the disposable lab driver."""
@@ -406,6 +469,8 @@ class DirectSession:
         row = _send(self._bound(), VALIDATION_SQL, token)
         self._require_identity(_identity_fields(row))
         outcome, completed, completed_tli, started, started_tli, timeline, raw = row[5:]
+        if negotiation.ends_kept_result(outcome):
+            self._negotiation = None
         history = None
         if timeline is not None and raw is not None:
             try:
@@ -562,6 +627,7 @@ class DirectSession:
                 self._phase("issuing_lineage", timeline=anchor.timeline, matched=matched)
                 if not matched:
                     return _ReadCycle("AUTHORITY_UNKNOWN")
+            self._negotiated()
             before, local_outcome = self._observe("initial", token)
             pre_snapshot = coverage(authority, before, anchor)
             self._phase("preliminary", verdict=pre_snapshot, observation=before)
@@ -694,8 +760,9 @@ class DirectSession:
             incarnation = policy.lineage.get(policy.authority.history.tli) if bind_lineage else None
             if bind_lineage and incarnation is None:
                 raise Refusal("AUTHORITY_UNKNOWN")
+            # Read before BEGIN; the session's first statement loaded the library.
+            self._negotiated()
             self._require_identity(_identity_fields(_send(self._bound(), IDENTITY_SQL)))
-            _send(self._bound(), "SELECT txanchor.probe_version()")
             report = delivery == "report" and self._report_delivery()
             _send(self._bound(), "BEGIN")
             write_started = True
@@ -703,12 +770,15 @@ class DirectSession:
             if report:
                 armed, = _send(self._bound(), token_report.ARM_SQL, request)
                 sequence = token_report.armed_sequence(armed)
-                if sequence is None:
-                    raise Refusal(armed)
+                refused = sequence is None
             else:
                 armed, = _send(self._bound(), "SELECT txanchor.arm(%s)", request)
-                if armed != "ARMED":
-                    raise Refusal(armed)
+                refused = armed != "ARMED"
+            if refused:
+                # A refusal with a reason of the state list ends the kept result.
+                if negotiation.ends_kept_result(armed):
+                    self._negotiation = None
+                raise Refusal(armed)
             self._phase("before_write", request=request)
             write()
             xid, = _send(self._bound(), "SELECT pg_catalog.pg_current_xact_id_if_assigned()")

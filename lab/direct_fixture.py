@@ -92,7 +92,7 @@ class ProtocolFixture(Fixture):
             query(conn, "GRANT SELECT (request_id, op_id, full_xid) ON txanchor.capture_receipts TO txanchor_client")
             query(conn, """
                 GRANT EXECUTE ON FUNCTION txanchor.probe_version(), txanchor.capabilities(),
-                    txanchor.validate(text), txanchor.arm(text), txanchor.arm(text, text),
+                    txanchor.negotiate(), txanchor.validate(text), txanchor.arm(text), txanchor.arm(text, text),
                     txanchor.capture_write(text, text, text), txanchor.take_commit_token(text)
                 TO txanchor_client
             """)

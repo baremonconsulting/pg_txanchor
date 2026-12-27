@@ -12,6 +12,7 @@ import subprocess
 from hashlib import sha256
 from pathlib import Path
 
+import negotiation
 from token_report import NEGOTIATE_SQL, report_supported
 
 
@@ -24,6 +25,18 @@ def load_vectors():
     if fixture["schema_version"] != 1 or fixture["token_format"] != "TXA v2 exact":
         raise ValueError("unsupported token vector schema")
     return fixture
+
+
+def negotiation_row(vector):
+    """The row of the negotiation statement that a negotiation vector stands for."""
+    document, privileges = vector["document"], vector["privileges"]
+    if "octets" in vector:
+        octets = vector["octets"]
+    else:
+        octets = None if document is None else len(document.encode("utf-8"))
+    return (document, octets, vector.get("session_user", "txa_writer"),
+            vector.get("current_user", "txa_writer"),
+            privileges["validate"], privileges["arm"], privileges["take"])
 
 
 def formatter_initializers(vectors):
@@ -111,10 +124,21 @@ def verify_validator(root, port, fixture):
                 raise AssertionError("current capability negotiation differs from the fixture")
             if report_supported(advertised, allowed) != current["report"]:
                 raise AssertionError("current report capability differs from the fixture")
+
+            # The answer of this backend has its own incarnation; the rest is the fixture's.
+            current = next(case for case in fixture["negotiation"] if case["name"] == "current")
+            expected = negotiation.parse(negotiation_row(current))
+            cursor.execute(negotiation.NEGOTIATE_SQL)
+            live = negotiation.parse(cursor.fetchone())
+            if ((live.state, live.capabilities, live.modes, live.privileges) !=
+                    (expected.state, expected.capabilities, expected.modes, expected.privileges) or
+                    negotiation.decide(live, write=True) != current["write"]):
+                raise AssertionError("current contract negotiation differs from the fixture")
     finally:
         connection.close()
 
-    print(f"PASS: {len(fixture['tokens'])} validator vectors and current capability negotiation")
+    print(f"PASS: {len(fixture['tokens'])} validator vectors, current capability negotiation "
+          "and current contract negotiation")
 
 
 def main():

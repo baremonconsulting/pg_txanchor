@@ -207,7 +207,9 @@ class CandidateFixture(ProtocolFixture):
                     if refused_route:
                         want = "AUTHORITY_UNKNOWN"
                     if missing_receipts:
-                        want = "UNSUPPORTED"
+                        # The replacement database has no extension: the negotiation,
+                        # the first statement of the session, finds no schema.
+                        want = "UNSUPPORTED:3F000"
                     trace = []
                     if session:
                         session.trace.clear()

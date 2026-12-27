@@ -13,9 +13,11 @@ from lineage import parse_exact_token
 WIRE_REFUSALS = {
     "T23": "AUTHORITY_UNKNOWN",
     "T27": "INVALID_TOKEN",
-    "T34": "UNSUPPORTED",
+    "T34": "UNSUPPORTED:3F000",
     "T34b": "AUTHORITY_UNKNOWN",
 }
+# The client adds a reason to some refusals; the audit knows only those that a case expects.
+WIRE_OUTCOMES = READ_OUTCOMES | set(WIRE_REFUSALS.values())
 
 
 def check_release(path, name, response, proof, receipt, oracle, marker, authority, target):
@@ -159,7 +161,7 @@ def candidate_seed(path, summary):
             check(observed["expected"] == wanted and observed["expected_receipt"] == expected_receipt and
                   observed["token"] == expected_token, f"{path.name}/{name}: inconsistent fixture expectation")
             actual, receipt = observed["actual"], observed["receipt"]
-            check(actual in READ_OUTCOMES, f"{path.name}/{name}: invalid read outcome")
+            check(actual in WIRE_OUTCOMES, f"{path.name}/{name}: invalid read outcome")
             outcomes[actual] += 1
             verdicts["false_satisfied"] += actual == "SATISFIED" and (wanted != actual or receipt != exact)
             verdicts["false_diverged"] += actual == "DIVERGED" and (

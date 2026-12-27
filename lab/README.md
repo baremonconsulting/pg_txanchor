@@ -608,14 +608,54 @@ of equal history share all of them.
 
 The capture of the application profile returns, with the dependency, the
 incarnation that the file supplies for the writer's timeline. Without one
-it answers `AUTHORITY_UNKNOWN` before the write starts. A read compares the
-recorded incarnation with the one that the file supplies for the token's
-timeline before it observes replay on the read node or uses a position of
-the token. If they differ, or the file supplies none, the read answers
-`AUTHORITY_UNKNOWN` and never `DIVERGED`. A dependency without an
-incarnation is `INVALID_TOKEN`. The extension, the token and the statements
-sent to the server are unchanged. The receipt client does not use the
-incarnation.
+it answers `AUTHORITY_UNKNOWN` before the write starts. A dependency without
+an incarnation is `INVALID_TOKEN`. After the request and the profile are
+admitted, a read loads the file for its cycle and decides in this order:
+
+1. The system identifier and the database of the token are those of the
+   file. Otherwise the read answers `CLUSTER_MISMATCH`.
+2. The recorded incarnation is the one that the file supplies for the
+   token's timeline. If they differ, or the file supplies none, the read
+   answers `AUTHORITY_UNKNOWN` and never `DIVERGED`.
+3. The checks that a read made before the binding, unchanged and in the
+   order they had: the observation of the read node, the comparison of the
+   token with the declared history, the server's validation, the wait, the
+   snapshot and the release.
+
+The first two checks send no statement that carries the token and use no
+position of it. The extension, the token and the statements sent to the
+server are unchanged. The receipt client does not use the incarnation.
+
+The binding changes these answers of the application profile:
+
+- A token of another deployment or database is `CLUSTER_MISMATCH` before
+  the read node is observed, so that it is named as such whatever its
+  incarnation. Before the binding the observation came first, and for a
+  read node that was not eligible the read returned the refusal of the
+  node, such as `HISTORY_UNKNOWN` for a node with another history.
+- Any other dependency for whose timeline the file supplies no
+  incarnation, or another one than the dependency carries, is
+  `AUTHORITY_UNKNOWN`. Two branches can agree in everything that a token
+  carries, so no later check is consulted for it. Before the binding the
+  read went on to those checks and ended in one of their answers:
+  `SATISFIED` or `BEHIND`, `DIVERGED`, `HISTORY_UNKNOWN` for another switch
+  point or for a read node with another history, an answer of the server's
+  validation, or a refusal of the wait or of the observation of the read
+  node.
+- A token whose timeline is outside the declared history is therefore
+  `AUTHORITY_UNKNOWN`, where it was `HISTORY_UNKNOWN`: the file supplies an
+  incarnation only for a timeline of its history.
+- `DIVERGED` is returned only for a dependency that carries the declared
+  incarnation. The file says nothing about another branch, not even that
+  it diverged.
+- A file without `lineage` stops the application profile, which cannot tell
+  two branches apart without it: capture and read answer
+  `AUTHORITY_UNKNOWN`. The receipt client reads such a file as before.
+- A malformed `lineage` makes the whole file unusable for every client,
+  the receipt client included, with `AUTHORITY_UNKNOWN`: a value that is
+  not an object, a key that is not a timeline of the declared history, an
+  incarnation of another form, or one incarnation for two timelines. A
+  file that is ambiguous in one member is not used in part.
 
 The suite runs seeded reads on new loopback clusters of the stock build,
 with seeds `59001` and `59002` by default. Every case runs in READ COMMITTED

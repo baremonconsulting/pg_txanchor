@@ -5,6 +5,7 @@ of a server and how they judge what a session of the client sent.  They need no 
 """
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -13,8 +14,8 @@ sys.path.insert(0, str(ROOT / "test"))
 
 from test_txa28_timeout_diagnostics import load  # noqa: E402  (the psycopg2 stand-in loader)
 
-statement_log, unqualified, negotiation, direct = load(
-    "statement_log", "verify_unqualified_client", "negotiation", "direct_client")
+statement_log, unqualified, negotiation, direct, checks = load(
+    "statement_log", "verify_unqualified_client", "negotiation", "direct_client", "verify_negotiation")
 
 NEGOTIATE = " ".join(negotiation.NEGOTIATE_SQL.split())
 IDENTITY = " ".join(direct.IDENTITY_SQL.split())
@@ -90,10 +91,86 @@ class UnqualifiedClientTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "writer session: sent"):
                     unqualified.judge("writer", self.REFUSED, sent)
 
+    def test_another_expected_refusal_is_judged_the_same_way(self):
+        unqualified.judge("reader", "UNSUPPORTED:42883", [NEGOTIATE], want="UNSUPPORTED:42883")
+        with self.assertRaisesRegex(RuntimeError, "reader session: expected UNSUPPORTED:42883, got UNSUPPORTED:58P01"):
+            unqualified.judge("reader", "UNSUPPORTED:58P01", [NEGOTIATE], want="UNSUPPORTED:42883")
+
     def test_the_identity_statement_calls_validate(self):
         # The reason the negotiation comes first: the next statement of a session calls validate.
         self.assertIn("txanchor.validate(", IDENTITY)
         self.assertNotIn("txanchor.validate(NULL", NEGOTIATE)
+
+
+class NegotiationCheckTests(unittest.TestCase):
+    """The parts of lab/verify_negotiation.py that need no server."""
+
+    def test_the_previous_version_is_the_source_of_the_update_script_to_the_candidate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name in ("pg_txanchor--0.1.0.sql", "pg_txanchor--0.1.0--0.2.0.sql", "pg_txanchor--0.2.0--0.3.0.sql",
+                         "pg_txanchor--0.3.0.sql"):
+                (Path(directory) / name).touch()
+            self.assertEqual("0.2.0", checks.previous_version(Path(directory), "0.3.0"))
+            self.assertEqual("0.1.0", checks.previous_version(Path(directory), "0.2.0"))
+            with self.assertRaisesRegex(RuntimeError, "one update script to version 0.1.0"):
+                checks.previous_version(Path(directory), "0.1.0")
+            (Path(directory) / "pg_txanchor--0.1.0--0.3.0.sql").touch()
+            with self.assertRaisesRegex(RuntimeError, "one update script to version 0.3.0"):
+                checks.previous_version(Path(directory), "0.3.0")
+
+    def test_the_previous_version_of_this_tree_is_the_released_one(self):
+        # The candidate adds negotiate(); the version before it does not have the function.
+        self.assertEqual("0.7.0", checks.candidate_version())
+        self.assertEqual("0.6.0", checks.previous_version(ROOT / "sql", "0.7.0"))
+
+    def test_the_line_of_the_protocol_client_is_read_by_field(self):
+        line = "first=PROTOCOL_UNPROVED second=PROTOCOL_UNPROVED after_simple=ready arm=ARMED take=UNAVAILABLE:NO_TOKEN\n"
+        self.assertEqual(dict(first="PROTOCOL_UNPROVED", second="PROTOCOL_UNPROVED", after_simple="ready",
+                              arm="ARMED", take="UNAVAILABLE:NO_TOKEN"), checks.protocol_states(line))
+
+    def test_another_line_of_the_protocol_client_is_refused(self):
+        for line in ("", "first=ready second=ready after_simple=ready arm=ARMED",
+                     "first=ready second=ready after_simple=ready arm=ARMED take=x extra=1",
+                     "second=ready first=ready after_simple=ready arm=ARMED take=x",
+                     "first=ready second=ready after_simple=ready arm=ARMED take=x\nfirst=ready"):
+            with self.subTest(line=line):
+                with self.assertRaisesRegex(RuntimeError, "protocol client printed"):
+                    checks.protocol_states(line)
+
+    def test_every_case_runs_with_an_older_installation_and_injection_points(self):
+        self.assertEqual({}, checks.unavailable(old_installation=True, injection_points=True))
+
+    def test_cases_that_need_an_older_library_are_named_as_not_run_without_one(self):
+        missing = checks.unavailable(old_installation=False, injection_points=True)
+        self.assertEqual({"old-library-in-session", "standby-with-older-library"}, set(missing))
+        for reason in missing.values():
+            self.assertIn("--old-pg-config", reason)
+
+    def test_the_failed_draw_is_named_as_not_run_without_injection_points(self):
+        missing = checks.unavailable(old_installation=True, injection_points=False)
+        self.assertEqual({"incarnation-unavailable"}, set(missing))
+        self.assertIn("injection points", missing["incarnation-unavailable"])
+
+    def test_cases_that_cannot_run_are_cases_of_the_check(self):
+        self.assertLessEqual(set(checks.unavailable(old_installation=False, injection_points=False)),
+                             set(checks.CASES))
+        self.assertEqual(len(checks.CASES), len(set(checks.CASES)))
+
+    def test_the_verdict_counts_passed_cases_and_names_those_not_run(self):
+        cases = [dict(case="database-not-updated", result="PASS", sqlstate="42883"),
+                 dict(case="incarnation-unavailable", result="NOT RUN", reason="needs injection points")]
+        self.assertEqual("PASS 1 case(s); NOT RUN 1: incarnation-unavailable (needs injection points)",
+                         checks.verdict(cases, ("database-not-updated", "incarnation-unavailable")))
+        self.assertEqual("PASS 1 case(s)", checks.verdict(cases[:1], ("database-not-updated",)))
+
+    def test_the_verdict_fails_when_a_case_has_no_result_or_another_result(self):
+        with self.assertRaisesRegex(RuntimeError, "no result for: node-without-library"):
+            checks.verdict([dict(case="database-not-updated", result="PASS")],
+                           ("database-not-updated", "node-without-library"))
+        with self.assertRaisesRegex(RuntimeError, "database-not-updated: FAIL"):
+            checks.verdict([dict(case="database-not-updated", result="FAIL")], ("database-not-updated",))
+        with self.assertRaisesRegex(RuntimeError, "two results for: database-not-updated"):
+            checks.verdict([dict(case="database-not-updated", result="PASS")] * 2, ("database-not-updated",))
 
 
 if __name__ == "__main__":

@@ -34,9 +34,9 @@ REFUSED = "UNSUPPORTED:SERVER_VERSION_UNQUALIFIED"
 NEGOTIATE = " ".join(negotiation.NEGOTIATE_SQL.split())
 
 
-def judge(kind, outcome, sent, cause=None):
+def judge(kind, outcome, sent, cause=None, want=REFUSED):
     """One session: refused by its negotiation, the only statement that it sent."""
-    require(outcome == REFUSED, f"{kind} session: expected {REFUSED}, got {outcome}" +
+    require(outcome == want, f"{kind} session: expected {want}, got {outcome}" +
             (f" ({str(cause).strip()})" if cause else ""))
     require(sent == [NEGOTIATE],
             f"{kind} session: sent {len(sent)} statement(s), expected the negotiation statement alone")

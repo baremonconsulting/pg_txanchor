@@ -35,10 +35,13 @@ PROCEED = "PROCEED"
 REPEAT = "REPEAT"
 
 # One evaluation of the function, and the bound applies before the answer is
-# sent.  Without parameters: psycopg2 sends the text as it is.
+# sent.  Without parameters: psycopg2 sends the text as it is.  Every function,
+# type and operator names its schema, so the statement means the same under
+# any search_path.
 NEGOTIATE_SQL = f"""
     WITH answer AS MATERIALIZED (SELECT txanchor.negotiate() AS document)
-    SELECT CASE WHEN pg_catalog.octet_length(document) <= {LIMIT} THEN document END,
+    SELECT CASE WHEN pg_catalog.octet_length(document) OPERATOR(pg_catalog.<=) {LIMIT}
+                THEN document END,
            pg_catalog.octet_length(document),
            session_user::pg_catalog.text, current_user::pg_catalog.text,
            pg_catalog.has_function_privilege('txanchor.validate(pg_catalog.text)', 'EXECUTE'),

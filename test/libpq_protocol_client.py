@@ -2750,6 +2750,44 @@ def negotiate_extended_first(s):
     return "first=%s second=%s after_simple=%s arm=%s take=%s" % (first, second, third, armed, taken)
 
 
+NEGOTIATE = "SELECT txanchor.negotiate()"
+
+
+def negotiation_statement():
+    """The negotiation statement of the laboratory client."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                    "lab"))
+    import negotiation
+    return negotiation.NEGOTIATE_SQL
+
+
+def negotiate_search_path(s):
+    """TXA-60: the negotiation statement of the laboratory client does not depend
+    on search_path.  A schema in front of pg_catalog has an operator
+    <= (integer, integer) that answers false for every pair, and an unqualified
+    <= resolves to it.  The statement still applies its bound with the operator
+    of pg_catalog and returns the document that the plain call returns.
+    Everything that the case creates is rolled back."""
+    statement = negotiation_statement()
+    s.simple("begin", "BEGIN")
+    s.simple("schema", "CREATE SCHEMA ng_operators")
+    s.simple("function", "CREATE FUNCTION ng_operators.never(integer, integer) RETURNS boolean "
+             "LANGUAGE sql IMMUTABLE RETURN false")
+    s.simple("operator", "CREATE OPERATOR ng_operators.<= (LEFTARG = integer, RIGHTARG = integer, "
+             "FUNCTION = ng_operators.never)")
+    s.simple("path", "SET LOCAL search_path = ng_operators, pg_catalog")
+    other = s.simple("unqualified", "SELECT 1 <= 2")
+    row = s.row("statement", statement)
+    plan = " ".join(s.rows("plan", "EXPLAIN (VERBOSE, COSTS OFF) " + statement))
+    plain = s.simple("plain", NEGOTIATE)
+    s.simple("rollback", "ROLLBACK")
+    return "unqualified_operator=%s document=%s octets=%s plan=%s" % (
+        "other" if other == "f" else "pg_catalog",
+        "same" if row[0] == plain else "differs",
+        "same" if row[1] == str(len(plain.encode())) else "differ",
+        "bounded" if "OPERATOR(pg_catalog.<=) 8192" in plan else "unbounded")
+
+
 CASES = {
     "empty-before-begin": lambda s: before_begin(s, "", [INETOID]),
     "comment-before-begin": lambda s: before_begin(s, "/* only a comment */", [INETOID]),
@@ -2894,6 +2932,7 @@ CASES = {
     "c3-rule": c3_rule,
     "negotiate-extended-first": negotiate_extended_first,
     "negotiate-session-preload": negotiate_extended_first,
+    "negotiate-search-path": negotiate_search_path,
 }
 
 # Cases that connect with extra connection parameters.

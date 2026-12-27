@@ -1,6 +1,7 @@
 """The laboratory client's contract negotiation follows the shared vectors."""
 
 import json
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -135,8 +136,8 @@ class NegotiationStatementTests(unittest.TestCase):
         self.assertEqual(1, statement.count("txanchor.negotiate()"))
         # One evaluation, and the bound applies before the answer is sent.
         self.assertIn("AS MATERIALIZED (SELECT txanchor.negotiate() AS document)", statement)
-        self.assertIn(f"CASE WHEN pg_catalog.octet_length(document) <= {negotiation.LIMIT} "
-                      "THEN document END", statement)
+        self.assertIn("CASE WHEN pg_catalog.octet_length(document) OPERATOR(pg_catalog.<=) "
+                      f"{negotiation.LIMIT} THEN document END", statement)
         self.assertEqual(8192, negotiation.LIMIT)
         for column in ("session_user", "current_user",
                        "pg_catalog.has_function_privilege('txanchor.validate(pg_catalog.text)', 'EXECUTE')",
@@ -144,6 +145,28 @@ class NegotiationStatementTests(unittest.TestCase):
                        "pg_catalog.has_function_privilege('txanchor.take_commit_token(pg_catalog.text)', "
                        "'EXECUTE')"):
             self.assertIn(column, statement)
+
+    def test_statement_does_not_depend_on_the_search_path(self):
+        """Every function, type and operator of the statement names its schema, so a
+        search_path that puts another schema before pg_catalog changes nothing."""
+        statement = " ".join(negotiation.NEGOTIATE_SQL.split())
+        # A string literal is data.  The names inside the privilege literals are checked below.
+        literals = re.findall(r"'([^']*)'", statement)
+        bare = re.sub(r"'[^']*'", "''", statement)
+        operators = re.findall(r"OPERATOR\(([^)]*)\)", bare)
+        self.assertEqual(["pg_catalog.<="], operators)
+        # What is left after the qualified operators and the casts holds no operator character.
+        rest = re.sub(r"OPERATOR\([^)]*\)", " ", bare).replace("::", " ")
+        self.assertEqual([], re.findall(r"[-+*/<>=~!@#%^&|`?]", rest))
+        # A name in front of a parenthesis is a function with its schema, or one of two keywords.
+        calls = re.findall(r"([A-Za-z_][A-Za-z_0-9.]*)\s*\(", bare)
+        self.assertEqual({"MATERIALIZED", "OPERATOR", "txanchor.negotiate", "pg_catalog.octet_length",
+                          "pg_catalog.has_function_privilege"}, set(calls))
+        # Every cast names a type of pg_catalog.
+        self.assertEqual({"pg_catalog.text"}, set(re.findall(r"::\s*([A-Za-z_0-9.]+)", bare)))
+        # The functions that the privilege columns name carry their schema and that of their argument.
+        self.assertEqual({"EXECUTE", "txanchor.validate(pg_catalog.text)", "txanchor.arm(pg_catalog.text)",
+                          "txanchor.take_commit_token(pg_catalog.text)"}, set(literals))
 
     def test_statement_does_not_use_the_experimental_identifiers(self):
         for call in ("capabilities(", "probe_version("):

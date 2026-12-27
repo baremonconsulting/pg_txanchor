@@ -289,6 +289,15 @@ RESET debug_parallel_query;
 SELECT ng_wrapper() = txanchor.negotiate() AS wrapper_in_leader;
 DROP FUNCTION ng_wrapper();
 
+-- N9. The negotiation statement of the laboratory client names the schema of
+-- everything it uses.  With an operator <= (integer, integer) of another
+-- schema in front of pg_catalog, which an unqualified <= resolves to, it
+-- still applies its bound and returns the document of the plain call.  The
+-- case rolls back what it creates; it is the last one, so that no arm reads a
+-- catalogue page that it left to prune.
+\set ng_result `:ng_client negotiate-search-path`
+SELECT :'ng_result' AS statement_under_search_path;
+
 DROP EXTENSION pg_txanchor CASCADE;
 \c regression_txa_negotiate_old
 DROP EXTENSION pg_txanchor CASCADE;

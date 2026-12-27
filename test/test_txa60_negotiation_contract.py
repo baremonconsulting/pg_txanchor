@@ -211,6 +211,12 @@ class NegotiationDocumentationTests(unittest.TestCase):
                 self.assertIn("only member that can be null", text)
                 self.assertIn("no node identifier", text)
 
+    def test_validation_plan_records_the_check_of_the_statement_under_a_search_path(self):
+        checks = self.checks()
+        for fact in ("| Statement and `search_path` |", "names its schema", "in front of `pg_catalog`",
+                     "keeps the bound"):
+            self.assertIn(fact, checks, fact)
+
     def test_durability_settings_are_named_as_outside_the_state(self):
         readme = part(read("README.md"), "**Contract negotiation.**", "\n- **")
         for name, text in (("lab/README.md", self.guide()), ("README.md", readme),

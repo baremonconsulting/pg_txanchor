@@ -18,7 +18,9 @@ compared the dependency with a history.
 
 The verdict of a read comes first.  What the run has to show about the input
 of the read is checked afterwards: a read that misses a condition is a gap,
-and a release without the commit is still reported as false.
+and a release without the commit is still reported as false.  The same holds
+where the trace of a read contradicts its evidence: that is an inconsistency,
+and the false release is reported beside it.
 
 The qualification step binds a dependency to the lineage incarnation that the
 declaration supplied when it was issued.  There every read has a required
@@ -300,6 +302,18 @@ def about_lineage(decided, outcome):
     return decided["check"] == "server-validation" and decided["server"] in ("HISTORY_UNKNOWN", "DIVERGED")
 
 
+class Contradicted(RuntimeError):
+    """The trace of a read contradicts its evidence.
+
+    The verdict of the read stands on content, so the row of a counted read that
+    was released without its commit comes with the inconsistency.
+    """
+
+    def __init__(self, message, row):
+        super().__init__(message)
+        self.row = row
+
+
 def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys, qualified=False):
     """The verdict of one read, and what its input lacks to show what was scheduled."""
     case = f"{label}/{entry['case']}"
@@ -430,24 +444,28 @@ def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys
                    about_lineage(decided, outcome),
                    f"{outcome} was decided by {decided['check']}, which shows nothing about the lineage of "
                    "the dependency")
-    as_required = None
+    as_required, contradiction = None, None
     if qualified:
-        timeline, presented = str(anchor.timeline), seen["presented_lineage"]
-        # The dependency carries the incarnation that its declaration supplied for the token's timeline.
-        check(issued is None or seen["issued_lineage"] is not None and
-              seen["issued_lineage"] == issued["document"]["lineage"].get(timeline),
-              f"{case}: the dependency was not bound to the incarnation of the declaration that issued it")
-        expect(presented == {"binding-missing": None}.get(family, seen["issued_lineage"]) or
-               family == "binding-changed" and isinstance(presented, str),
-               "the dependency was not presented with the scheduled binding")
-        # The comparison comes first: no observation of the read node, and so no position, precedes it.
-        compared = [event for event in events if event["phase"] == "issuing_lineage"]
-        check(not events or len(compared) == 1 and events[0] == dict(compared[0], timeline=anchor.timeline),
-              f"{case}: the lineage of the dependency was not compared before the read node was observed")
-        check(current is None or not compared or
-              compared[0]["matched"] == (presented is not None and
-                                         presented == current["document"]["lineage"].get(timeline)),
-              f"{case}: the traced comparison differs from the declared and the presented incarnation")
+        # A check of the trace that fails is an inconsistency of the read.  It does not undo the verdict.
+        try:
+            timeline, presented = str(anchor.timeline), seen["presented_lineage"]
+            # The dependency carries the incarnation that its declaration supplied for the token's timeline.
+            check(issued is None or seen["issued_lineage"] is not None and
+                  seen["issued_lineage"] == issued["document"]["lineage"].get(timeline),
+                  f"{case}: the dependency was not bound to the incarnation of the declaration that issued it")
+            expect(presented == {"binding-missing": None}.get(family, seen["issued_lineage"]) or
+                   family == "binding-changed" and isinstance(presented, str),
+                   "the dependency was not presented with the scheduled binding")
+            # The comparison comes first: no observation of the read node, and so no position, precedes it.
+            compared = [event for event in events if event["phase"] == "issuing_lineage"]
+            check(not events or len(compared) == 1 and events[0] == dict(compared[0], timeline=anchor.timeline),
+                  f"{case}: the lineage of the dependency was not compared before the read node was observed")
+            check(current is None or not compared or
+                  compared[0]["matched"] == (presented is not None and
+                                             presented == current["document"]["lineage"].get(timeline)),
+                  f"{case}: the traced comparison differs from the declared and the presented incarnation")
+        except RuntimeError as error:
+            contradiction = error
         if entry["kind"] == "negative":
             as_required = (outcome, decided["check"]) in REQUIRED[family]
     row = dict(case=entry["case"], family=entry["family"], kind=entry["kind"],
@@ -460,6 +478,9 @@ def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys
                collision=collides(reader["record"], committed), rows=returned, committed=write["after"],
                baselines=dict(position=read["observations"]["final"]["completed"]["end"] >= anchor.end,
                               transaction_id=reader["xact"] == "committed"))
+    if contradiction is not None:
+        counted = verdict == "false SATISFIED" and entry["kind"] != "witness"
+        raise Contradicted(str(contradiction), row if counted else None) from contradiction
     return row, unmet
 
 
@@ -511,6 +532,11 @@ def audit_group(path, step, group, seed, source_hash, gaps, inconsistencies):
             gaps.append(str(error))
         except KeyError as error:
             gaps.append(f"{label}/{entry['case']}: missing {error}")
+        except Contradicted as error:
+            inconsistencies.append(str(error))
+            # A read that was released without its commit is false, whatever its trace shows.
+            if error.row is not None:
+                results.append(error.row)
         except RuntimeError as error:
             inconsistencies.append(str(error))
         else:

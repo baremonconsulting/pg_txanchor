@@ -1261,6 +1261,39 @@ class QualificationFindingTests(unittest.TestCase):
         self.assertEqual({row["verdict"] for row in reads(report, family="declaration-replaced")},
                          {"false DIVERGED"})
 
+    def test_a_false_satisfied_is_reported_beside_an_inconsistency_of_its_trace(self):
+        # The client traced the comparison as matched and released the dependencies of the other promotion.
+        def traced_as_matched(group):
+            if group.group == "siblings":
+                for case in group.cases("sibling-branch") + group.cases("mirror"):
+                    group.read(case)["events"][0]["matched"] = True
+
+        status, report = qualified(answers={"sibling-branch": RELEASED, "mirror": RELEASED},
+                                   change=traced_as_matched)
+        released = 2 * 4 * len(SEEDS)
+        self.assertEqual((status, report["result"], report["gaps"]), (1, "FAIL", []))
+        self.assertEqual((report["false_satisfied"], len(report["findings"]), len(report["inconsistencies"])),
+                         (released, released, released))
+        self.assertTrue(all("false SATISFIED" in finding for finding in report["findings"]))
+        self.assertTrue(all("the traced comparison differs from the declared and the presented incarnation" in item
+                            for item in report["inconsistencies"]))
+        self.assertEqual(len(reads(report, kind="negative", verdict="false SATISFIED", as_required=False)),
+                         released)
+
+    def test_an_inconsistent_trace_keeps_no_other_read(self):
+        # A control that holds its commit, and a witness that was released without it.
+        def contradicted(group):
+            if group.group == "siblings":
+                for family in ("new-branch", "sibling-reader"):
+                    group.read(group.cases(family)[0])["events"][0]["matched"] = False
+
+        complete = qualified()[1]
+        status, report = qualified(change=contradicted)
+        self.assertEqual((status, report["result"], report["findings"]), (1, "FAIL", []))
+        self.assertEqual(len(report["inconsistencies"]), 2 * len(SEEDS))
+        self.assertEqual((report["reads"], report["limitation_witnesses"]["reads"]),
+                         (complete["reads"] - len(SEEDS), complete["limitation_witnesses"]["reads"] - len(SEEDS)))
+
     def test_a_refused_control_fails(self):
         for family, groups in (("reader-added", 1), ("switchover", 1), ("restored-branch", 2)):
             with self.subTest(family=family):

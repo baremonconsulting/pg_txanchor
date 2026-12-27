@@ -262,6 +262,12 @@ class NegotiationDocumentationTests(unittest.TestCase):
         self.assertIn("One top-level statement in the simple query protocol", guide)
         self.assertIn("repetition rule of the client ran only against scripted answers", checks)
 
+    def test_validation_plan_says_how_each_preload_case_shows_its_preload(self):
+        checks = self.checks()
+        for fact in ("an answer that a backend without the preload does not give", "`UNSUPPORTED:LATE_LOAD`",
+                     "which the check requires", "shows the preload itself with a first block that arms"):
+            self.assertIn(fact, checks, fact)
+
     def test_validation_plan_records_the_check_of_the_statement_under_a_search_path(self):
         checks = self.checks()
         for fact in ("| Statement and `search_path` |", "names its schema", "in front of `pg_catalog`",

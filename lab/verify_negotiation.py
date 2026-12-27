@@ -88,13 +88,35 @@ def previous_version(directory, candidate):
     return found[0]
 
 
-def protocol_states(output):
-    """The fields of the line that test/libpq_protocol_client.py prints for negotiate-extended-first."""
+def protocol_states(output, fields=PROTOCOL_FIELDS):
+    """The fields of the one line that a case of test/libpq_protocol_client.py prints; without
+    `fields`, those of negotiate-extended-first."""
     lines = output.splitlines()
     pairs = [item.partition("=") for item in lines[0].split()] if len(lines) == 1 else []
-    require(tuple(name for name, _, _ in pairs) == PROTOCOL_FIELDS and all(found for _, found, _ in pairs),
+    require(tuple(name for name, _, _ in pairs) == fields and all(found for _, found, _ in pairs),
             f"the protocol client printed: {output!r}")
     return {name: state for name, _, state in pairs}
+
+
+def preloaded_states(states, simple, first_block):
+    """Judge the answers of a backend that has the library in shared_preload_libraries.
+
+    `states` are the answers on a connection whose first statement arrived in the extended
+    protocol, `simple` is the answer to a first statement in the simple protocol.  The Parse
+    of a first extended statement comes before the first hook of the backend, so that
+    connection must be answered PROTOCOL_UNPROVED until one statement in the simple protocol.
+    A load on demand in the extended protocol gives the same states, so `first_block` shows
+    the preload: it is the answer of arm in a block that a connection opens with a simple
+    BEGIN as its first statement.  A backend that loads the library inside that block answers
+    LATE_LOAD.
+    """
+    require(first_block == "ARMED",
+            f"the backend did not preload the library: arm in a first block answered {first_block!r}")
+    require(states["first"] == "PROTOCOL_UNPROVED" and states["second"] == "PROTOCOL_UNPROVED",
+            f"the extended protocol was answered with {states}")
+    require(states["after_simple"] == "ready" and states["arm"] == "ARMED",
+            f"one simple statement did not prove the protocol: {states}")
+    require(simple == "ready", f"a first statement in the simple protocol was answered with {simple}")
 
 
 def explained(case, cause, about):
@@ -326,16 +348,16 @@ class Run:
                                             state=result.state, statements=sent))
         return result
 
-    def protocol_client(self, node):
-        """Run the case of the libpq client whose first message is the negotiation in the extended protocol."""
+    def protocol_client(self, node, case="negotiate-extended-first", fields=PROTOCOL_FIELDS):
+        """Run a case of the libpq client on a connection of its own; without a case, the one
+        whose first message is the negotiation in the extended protocol."""
         environment = dict(os.environ, PGHOST="127.0.0.1", PGPORT=str(node.port))
         for name in ("PGUSER", "PGDATABASE", "PGOPTIONS", "PGSERVICE", "PGAPPNAME"):
             environment.pop(name, None)
         done = subprocess.run([sys.executable, "-B", str(REPOSITORY / "test" / "libpq_protocol_client.py"),
-                               node.db, "negotiate-extended-first"], env=environment, capture_output=True,
-                              text=True, timeout=60)
+                               node.db, case], env=environment, capture_output=True, text=True, timeout=60)
         require(done.returncode == 0, f"the protocol client failed: {done.stderr.strip()}")
-        return protocol_states(done.stdout)
+        return protocol_states(done.stdout, fields)
 
     # The cases.
 
@@ -526,15 +548,12 @@ class Run:
         with node.connection() as conn:
             query(conn, "CREATE EXTENSION pg_txanchor")
             query(conn, "VACUUM (FREEZE, DISABLE_PAGE_SKIPPING)")
+        first_block = self.protocol_client(node, "negotiate-first-block-arm", ("arm",))["arm"]
         states = self.protocol_client(node)
-        require(states["first"] in ("PROTOCOL_UNPROVED", "ready") and states["second"] == states["first"],
-                f"the extended protocol was answered with {states}")
-        require(states["after_simple"] == "ready" and states["arm"] == "ARMED",
-                f"one simple statement did not prove the protocol: {states}")
         with node.connection() as conn:
             simple = value(conn, STATE_SQL)
-        require(simple == "ready", f"a first statement in the simple protocol was answered with {simple}")
-        self.passed("shared-preload-extended-first", **states, simple_first=simple)
+        preloaded_states(states, simple, first_block)
+        self.passed("shared-preload-extended-first", **states, simple_first=simple, first_block_arm=first_block)
 
     def incarnation_unavailable(self, primary):
         """A test-only injection point makes the random draw fail while it is attached."""

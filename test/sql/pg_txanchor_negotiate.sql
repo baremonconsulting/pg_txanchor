@@ -252,11 +252,21 @@ SELECT :ngx_state AS simple_negotiation;
 
 -- The same after a load at session start (session_preload_libraries).  The
 -- first case runs on any server: its first message is the extended
--- negotiation.
+-- negotiation.  The second shows the preload with a block in front: opened
+-- with the extended protocol as the first message, it is refused for the
+-- protocol, where a backend that loads the library inside the block answers
+-- LATE_LOAD.
 \set ng_result `:ng_client negotiate-extended-first`
 SELECT :'ng_result' AS extended_first;
 \set ng_result `:ng_client negotiate-session-preload`
 SELECT :'ng_result' AS session_preload;
+
+-- After a load at session start a first block with a simple BEGIN arms.
+-- Without the preload, arm loads the library inside the block and refuses.
+\set ng_result `:ng_client negotiate-session-preload-arm`
+SELECT :'ng_result' AS session_preload_first_block;
+\set ng_result `:ng_client negotiate-first-block-arm`
+SELECT :'ng_result' AS lazy_first_block;
 
 -- A load in a FunctionCall message, which runs no portal, leaves the backend
 -- unproved until one top-level statement in the simple protocol.

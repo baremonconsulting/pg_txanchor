@@ -2789,6 +2789,31 @@ def negotiate_fastpath_first(s):
                                                                     third)
 
 
+def negotiate_first_block_arm(s):
+    """TXA-60: the connection's first statements are a simple BEGIN and arm.
+    A backend that has the library by then arms: one that loaded it at session
+    start (session_preload_libraries) or inherited it from the postmaster
+    (shared_preload_libraries).  Without a preload, arm is the statement that
+    loads the library, inside the block, and refuses with LATE_LOAD: the two
+    answers tell a backend with a preload from one without it."""
+    s.simple("begin", "BEGIN")
+    armed = s.simple("arm", "SELECT txanchor.arm('ng-libpq-first-block')")
+    s.simple("rollback", "ROLLBACK")
+    return "arm=%s" % armed
+
+
+def negotiate_session_preload(s):
+    """TXA-60: negotiate_extended_first on a backend that loaded the library at
+    session start (session_preload_libraries).  The block in front of it shows
+    that load: opened in the extended protocol as the connection's first
+    message, it is refused for the protocol.  A backend without the preload
+    would load the library inside that block and answer LATE_LOAD."""
+    s.extended("first begin", "BEGIN", [])
+    armed = s.extended("first arm", "SELECT txanchor.arm($1)", ["ng-libpq-session-preload"])
+    s.extended("first rollback", "ROLLBACK", [])
+    return "first_block_arm=%s %s" % (armed, negotiate_extended_first(s))
+
+
 def negotiation_statement():
     """The negotiation statement of the laboratory client."""
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -2967,17 +2992,25 @@ CASES = {
     "c3-text-lengths": c3_text_lengths,
     "c3-rule": c3_rule,
     "negotiate-extended-first": negotiate_extended_first,
-    "negotiate-session-preload": negotiate_extended_first,
+    "negotiate-session-preload": negotiate_session_preload,
     "negotiate-fastpath-first": negotiate_fastpath_first,
+    "negotiate-session-preload-arm": negotiate_first_block_arm,
+    "negotiate-first-block-arm": negotiate_first_block_arm,
     "negotiate-search-path": negotiate_search_path,
 }
+
+# The connection option of the cases whose backend loads the library at session
+# start.  Each of them has an answer that a backend without the preload does
+# not give, so a case that loses the option fails.
+SESSION_PRELOAD = "options='-c session_preload_libraries=pg_txanchor'"
 
 # Cases that connect with extra connection parameters.
 CONNECT_OPTIONS = {
     "report-connect-option":
         "options='-c pg_txanchor.commit_token=R1:1:forged:TXA1 -c pg_txanchor.other=1'",
     "report-walsender": "replication=database",
-    "negotiate-session-preload": "options='-c session_preload_libraries=pg_txanchor'",
+    "negotiate-session-preload": SESSION_PRELOAD,
+    "negotiate-session-preload-arm": SESSION_PRELOAD,
 }
 
 # Cases whose messages go to the socket directly need a connection without encryption.

@@ -137,6 +137,43 @@ class NegotiationCheckTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "protocol client printed"):
                     checks.protocol_states(line)
 
+    PRELOADED = dict(first="PROTOCOL_UNPROVED", second="PROTOCOL_UNPROVED", after_simple="ready", arm="ARMED",
+                     take="UNAVAILABLE:ABORTED")
+
+    def test_a_preloaded_backend_that_answers_as_every_run_saw_passes(self):
+        checks.preloaded_states(self.PRELOADED, "ready", "ARMED")
+
+    def test_a_preloaded_backend_must_answer_unproved_to_a_first_extended_statement(self):
+        # The Parse of that statement comes before the first hook of the backend.  An answer
+        # ready would mean that the backend lost the rule.
+        for changed in (dict(first="ready", second="ready"), dict(first="ready"), dict(second="ready")):
+            with self.subTest(changed=changed):
+                with self.assertRaisesRegex(RuntimeError, "the extended protocol was answered with"):
+                    checks.preloaded_states(dict(self.PRELOADED, **changed), "ready", "ARMED")
+
+    def test_a_preloaded_backend_must_be_proved_by_one_simple_statement(self):
+        for changed in (dict(after_simple="PROTOCOL_UNPROVED"), dict(arm="UNSUPPORTED:PROTOCOL_UNPROVED")):
+            with self.subTest(changed=changed):
+                with self.assertRaisesRegex(RuntimeError, "one simple statement did not prove the protocol"):
+                    checks.preloaded_states(dict(self.PRELOADED, **changed), "ready", "ARMED")
+        with self.assertRaisesRegex(RuntimeError, "a first statement in the simple protocol was answered with"):
+            checks.preloaded_states(self.PRELOADED, "PROTOCOL_UNPROVED", "ARMED")
+
+    def test_a_backend_that_loads_the_library_on_demand_does_not_pass_as_preloaded(self):
+        # A load on demand in the extended protocol gives the same states.  Only a backend that
+        # has the library when its first block opens arms there; the other answers LATE_LOAD.
+        for first_block in ("UNSUPPORTED:LATE_LOAD", "UNSUPPORTED:PROTOCOL_UNPROVED", "ARMED:7", ""):
+            with self.subTest(first_block=first_block):
+                with self.assertRaisesRegex(RuntimeError, "did not preload the library"):
+                    checks.preloaded_states(self.PRELOADED, "ready", first_block)
+
+    def test_a_line_of_another_case_of_the_protocol_client_is_read_by_its_own_fields(self):
+        self.assertEqual(dict(arm="UNSUPPORTED:LATE_LOAD"),
+                         checks.protocol_states("arm=UNSUPPORTED:LATE_LOAD\n", ("arm",)))
+        # Without its fields a line is read as the one of negotiate-extended-first.
+        with self.assertRaisesRegex(RuntimeError, "protocol client printed"):
+            checks.protocol_states("arm=ARMED\n")
+
     def test_a_node_without_the_library_keeps_every_other_library_of_its_installation(self):
         # The WAL receiver loads its library through dynamic_library_path as well: a directory
         # that held nothing would describe a standby that cannot follow its primary.

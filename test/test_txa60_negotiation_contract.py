@@ -246,7 +246,7 @@ class NegotiationDocumentationTests(unittest.TestCase):
         portal that is active when the library loads decides, not the kind of statement: the
         EXECUTE case of the suite is an example, not the rule."""
         guide, comment, checks = self.guide(), self.function_comment(), self.checks()
-        capture = part(read("lab/README.md"), "## Exact capture protocol", "\n## ")
+        capture = part(read("lab/README.md"), "## Exact capture protocol", "\n### ")
         self.assertNotIn("answers only a call that arrives in the extended query protocol", guide)
         self.assertNotIn("only to a call that arrives with the extended protocol", comment)
         self.assertNotIn("only to statements in the extended protocol", checks)

@@ -273,6 +273,21 @@ SELECT :'ng_result' AS lazy_first_block;
 \set ng_result `:ng_client negotiate-fastpath-first`
 SELECT :'ng_result' AS fastpath_first;
 
+-- The capability word token-report says that this backend can publish the
+-- value, and arm(text, 'report') answers accordingly.  A regular backend
+-- offers the word and arms with a sequence number: after a lazy load in the
+-- simple and in the extended protocol, and after a load at session start.  A
+-- logical walsender runs no message watch: it offers no word, and its report
+-- arm is refused for the delivery.
+\set ng_result `:ng_client negotiate-report-simple`
+SELECT :'ng_result' AS report_simple;
+\set ng_result `:ng_client negotiate-report-extended`
+SELECT :'ng_result' AS report_extended;
+\set ng_result `:ng_client negotiate-report-session-preload`
+SELECT :'ng_result' AS report_session_preload;
+\set ng_result `:ng_client negotiate-report-walsender`
+SELECT :'ng_result' AS report_walsender;
+
 -- N7. negotiate() is not one of the calls that capture recognises.
 -- a) Inside an armed transaction it is another statement: no token.
 BEGIN;

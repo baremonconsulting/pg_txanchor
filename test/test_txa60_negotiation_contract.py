@@ -262,6 +262,26 @@ class NegotiationDocumentationTests(unittest.TestCase):
         self.assertIn("One top-level statement in the simple query protocol", guide)
         self.assertIn("repetition rule of the client ran only against scripted answers", checks)
 
+    def test_guide_says_what_the_capability_word_means(self):
+        """The word is about the backend that answers, and about publishing: the server does not
+        know whether a published value reaches the client."""
+        guide = self.guide()
+        self.assertIn("`token-report` says that this backend can publish", guide)
+        self.assertNotIn("can deliver a result", guide)
+        self.assertIn("A regular backend offers the word", guide)
+        self.assertIn("logical replication connection (`replication=database`)", guide)
+        self.assertIn("`UNSUPPORTED:TOKEN_DELIVERY`", guide)
+        self.assertIn("depends on the route", guide)
+        # The function keeps the experimental identifier of the validator unchanged.
+        self.assertIn("`txanchor.capabilities()`", guide)
+
+    def test_validation_plan_records_the_checks_of_the_capability_word(self):
+        checks = self.checks()
+        for fact in ("| Capability word |", "`ARMED:`", "`UNSUPPORTED:TOKEN_DELIVERY`",
+                     "logical replication connection", "`shared_preload_libraries`",
+                     "A server of another minor release offers no word", "background worker"):
+            self.assertIn(fact, checks, fact)
+
     def test_validation_plan_says_how_each_preload_case_shows_its_preload(self):
         checks = self.checks()
         for fact in ("an answer that a backend without the preload does not give", "`UNSUPPORTED:LATE_LOAD`",

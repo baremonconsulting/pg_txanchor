@@ -2477,6 +2477,7 @@ pg_txanchor_negotiate_0_7(PG_FUNCTION_ARGS)
     const char *state;
     char *version;
     bool incarnation;
+    bool report;
 
     /*
      * A parallel worker has a PID, a start time and module state of its own.
@@ -2503,11 +2504,17 @@ pg_txanchor_negotiate_0_7(PG_FUNCTION_ARGS)
     appendStringInfo(&doc, "{\"contracts\": {\"txa-physical/1\": {\"state\": \"%s\"}}, ", state);
 
     /*
-     * The word says that this backend can publish the value: see
-     * txa_report_ready().
+     * The word says that this backend can publish the value: the parameter
+     * exists, and the backend is a regular one, the only kind in which
+     * txa_observe_message starts the message watch.  Neither changes in the
+     * life of the backend, so the word holds for a result that a client
+     * keeps.  arm asks txa_report_ready(), which also needs the watch to run
+     * at that moment; in a regular backend a hook has started it before a
+     * function called in a message runs.
      */
+    report = AmRegularBackendProcess() && commit_token_handle != NULL;
     appendStringInfo(&doc, "\"capabilities\": [%s], ",
-                     commit_token_handle != NULL ? "\"token-report\"" : "");
+                     report ? "\"token-report\"" : "");
     appendStringInfoString(&doc, "\"arming_modes\": [\"explicit\"], ");
     if (incarnation)
     {

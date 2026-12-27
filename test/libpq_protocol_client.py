@@ -2774,6 +2774,36 @@ def report_reply(armed):
     return armed
 
 
+def negotiate_report(first):
+    """TXA-60: the capability word token-report says that this backend can publish
+    the value, so it agrees with what arm(text, 'report') answers about the
+    delivery.  The connection's first message is the negotiation, sent by
+    `first`; it loads the library unless the backend has it already.  The
+    block that follows opens with a simple BEGIN."""
+    def case(s):
+        state, word = negotiated(first(s))
+        return "state=%s word=%s report=%s" % (
+            state, word, report_reply(report_rollback(s, "ng-libpq-report")))
+    return case
+
+
+def negotiate_report_preloaded(s):
+    """TXA-60: the same agreement on a backend that loaded the library at session
+    start (session_preload_libraries).  The report arm comes first: without the
+    preload it would load the library inside its block and answer LATE_LOAD."""
+    report = report_reply(report_rollback(s, "ng-libpq-report-preloaded"))
+    state, word = negotiated(s.simple("negotiate", NEGOTIATE))
+    return "report=%s state=%s word=%s" % (report, state, word)
+
+
+def negotiate_report_walsender(s):
+    """TXA-60: a logical walsender runs SQL without the message watch.  It cannot
+    publish the value, so its answer has no capability word; report_walsender
+    shows that arm(text, 'report') refuses there and that arm(text) arms."""
+    state, word = negotiated(s.simple("negotiate", NEGOTIATE))
+    return "state=%s word=%s %s" % (state, word, report_walsender(s))
+
+
 def negotiate_fastpath_first(s):
     """TXA-60: the library loads in a FunctionCall message.  No portal runs
     there, so the load leaves the backend unproved, and another FunctionCall
@@ -2994,6 +3024,10 @@ CASES = {
     "negotiate-extended-first": negotiate_extended_first,
     "negotiate-session-preload": negotiate_session_preload,
     "negotiate-fastpath-first": negotiate_fastpath_first,
+    "negotiate-report-simple": negotiate_report(lambda s: s.simple("negotiate", NEGOTIATE)),
+    "negotiate-report-extended": negotiate_report(lambda s: s.extended("negotiate", NEGOTIATE, [])),
+    "negotiate-report-session-preload": negotiate_report_preloaded,
+    "negotiate-report-walsender": negotiate_report_walsender,
     "negotiate-session-preload-arm": negotiate_first_block_arm,
     "negotiate-first-block-arm": negotiate_first_block_arm,
     "negotiate-search-path": negotiate_search_path,
@@ -3011,6 +3045,8 @@ CONNECT_OPTIONS = {
     "report-walsender": "replication=database",
     "negotiate-session-preload": SESSION_PRELOAD,
     "negotiate-session-preload-arm": SESSION_PRELOAD,
+    "negotiate-report-session-preload": SESSION_PRELOAD,
+    "negotiate-report-walsender": "replication=database",
 }
 
 # Cases whose messages go to the socket directly need a connection without encryption.

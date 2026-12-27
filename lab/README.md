@@ -328,7 +328,12 @@ called.
   extension version, a PostgreSQL version or a transport. Version 0.7.0 offers
   `txa-physical/1`.
 - `capabilities` lists capability words. `token-report` says that this backend
-  can deliver a result with the [token report](#token-report-experimental).
+  can publish a result as the reported parameter of the
+  [token report](#token-report-experimental). A regular backend offers the word
+  on a release that the library is qualified for. A logical replication
+  connection (`replication=database`), where `arm(text, text)` refuses with
+  `UNSUPPORTED:TOKEN_DELIVERY`, does not. Whether a published value reaches the
+  client depends on the route, which the server does not know.
 - `arming_modes` lists the arming modes that the server accepts for the calling
   role. Contract major 1 has one mode, `explicit`: only a call of `arm` arms a
   transaction.

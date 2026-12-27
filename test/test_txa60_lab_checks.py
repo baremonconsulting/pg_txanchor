@@ -174,6 +174,23 @@ class NegotiationCheckTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "protocol client printed"):
             checks.protocol_states("arm=ARMED\n")
 
+    def test_the_line_of_a_report_case_is_read_by_its_fields(self):
+        line = "state=ready word=offered report=ARMED:<sequence>\n"
+        self.assertEqual(dict(state="ready", word="offered", report="ARMED:<sequence>"),
+                         checks.protocol_states(line, checks.REPORT_FIELDS))
+        with self.assertRaisesRegex(RuntimeError, "protocol client printed"):
+            checks.protocol_states(line)
+
+    def test_a_regular_backend_must_offer_the_capability_word_and_arm_with_report(self):
+        offered = dict(state="ready", word="offered", report="ARMED:<sequence>")
+        checks.report_offered("simple first", offered, "ready")
+        checks.report_offered("extended first", dict(offered, state="PROTOCOL_UNPROVED"), "PROTOCOL_UNPROVED")
+        for changed in (dict(word="absent"), dict(report="UNSUPPORTED:TOKEN_DELIVERY"), dict(report="ARMED"),
+                        dict(state="PROTOCOL_UNPROVED")):
+            with self.subTest(changed=changed):
+                with self.assertRaisesRegex(RuntimeError, "simple first: the capability word and the report arm"):
+                    checks.report_offered("simple first", dict(offered, **changed), "ready")
+
     def test_a_node_without_the_library_keeps_every_other_library_of_its_installation(self):
         # The WAL receiver loads its library through dynamic_library_path as well: a directory
         # that held nothing would describe a standby that cannot follow its primary.

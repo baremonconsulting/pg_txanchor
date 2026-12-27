@@ -11,7 +11,8 @@ A session that is refused must have sent one statement, the negotiation statemen
   old-library-in-session        a backend that loaded the previous library before the update
   standby-with-older-library    a standby whose library is older than the replicated catalogue
   node-without-library          a standby without the library file
-  shared-preload-extended-first the library preloaded, the first statement in the extended protocol
+  shared-preload-extended-first the library preloaded, the first statement in the extended protocol;
+                                the capability word of a preloaded backend
   incarnations                  two backends, and a primary and its standby
   durability-not-in-state       a write with SET LOCAL synchronous_commit = off after a ready answer
   incarnation-unavailable       a backend whose random source fails
@@ -72,6 +73,8 @@ WRITE_CYCLE = (IDENTITY, "BEGIN", "SELECT txanchor.arm('?')", "SELECT txanchor.c
                "SELECT pg_catalog.pg_current_xact_id_if_assigned()", "COMMIT",
                "SELECT txanchor.take_commit_token('?')", IDENTITY)
 PROTOCOL_FIELDS = ("first", "second", "after_simple", "arm", "take")
+# The fields of the cases negotiate-report-simple and negotiate-report-extended.
+REPORT_FIELDS = ("state", "word", "report")
 # What the error of the negotiation statement names in each refused case, in the messages of
 # the pinned release.  Two different states of a node answer with SQLSTATE 42883.
 MISSING_FUNCTION = "function txanchor.negotiate() does not exist"
@@ -117,6 +120,13 @@ def preloaded_states(states, simple, first_block):
     require(states["after_simple"] == "ready" and states["arm"] == "ARMED",
             f"one simple statement did not prove the protocol: {states}")
     require(simple == "ready", f"a first statement in the simple protocol was answered with {simple}")
+
+
+def report_offered(name, answer, state):
+    """Judge what a regular backend answered about the token report: it offers the capability
+    word with the expected state, and a report arm returned a sequence number."""
+    require(answer == dict(state=state, word="offered", report="ARMED:<sequence>"),
+            f"{name}: the capability word and the report arm were answered with {answer}")
 
 
 def explained(case, cause, about):
@@ -553,7 +563,11 @@ class Run:
         with node.connection() as conn:
             simple = value(conn, STATE_SQL)
         preloaded_states(states, simple, first_block)
-        self.passed("shared-preload-extended-first", **states, simple_first=simple, first_block_arm=first_block)
+        # The capability word of a preloaded backend goes with what its report arm answers.
+        for case, state in (("negotiate-report-simple", "ready"), ("negotiate-report-extended", "PROTOCOL_UNPROVED")):
+            report_offered(case, self.protocol_client(node, case, REPORT_FIELDS), state)
+        self.passed("shared-preload-extended-first", **states, simple_first=simple, first_block_arm=first_block,
+                    word="offered", report="ARMED:<sequence>")
 
     def incarnation_unavailable(self, primary):
         """A test-only injection point makes the random draw fail while it is attached."""

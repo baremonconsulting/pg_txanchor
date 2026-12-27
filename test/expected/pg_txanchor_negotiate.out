@@ -542,6 +542,40 @@ SELECT :'ng_result' AS fastpath_first;
  first=PROTOCOL_UNPROVED second=PROTOCOL_UNPROVED word=offered report=ARMED:<sequence> after_simple=ready
 (1 row)
 
+-- The capability word token-report says that this backend can publish the
+-- value, and arm(text, 'report') answers accordingly.  A regular backend
+-- offers the word and arms with a sequence number: after a lazy load in the
+-- simple and in the extended protocol, and after a load at session start.  A
+-- logical walsender runs no message watch: it offers no word, and its report
+-- arm is refused for the delivery.
+\set ng_result `:ng_client negotiate-report-simple`
+SELECT :'ng_result' AS report_simple;
+                  report_simple                   
+--------------------------------------------------
+ state=ready word=offered report=ARMED:<sequence>
+(1 row)
+
+\set ng_result `:ng_client negotiate-report-extended`
+SELECT :'ng_result' AS report_extended;
+                       report_extended                        
+--------------------------------------------------------------
+ state=PROTOCOL_UNPROVED word=offered report=ARMED:<sequence>
+(1 row)
+
+\set ng_result `:ng_client negotiate-report-session-preload`
+SELECT :'ng_result' AS report_session_preload;
+              report_session_preload              
+--------------------------------------------------
+ report=ARMED:<sequence> state=ready word=offered
+(1 row)
+
+\set ng_result `:ng_client negotiate-report-walsender`
+SELECT :'ng_result' AS report_walsender;
+                                             report_walsender                                              
+-----------------------------------------------------------------------------------------------------------
+ state=ready word=absent report=UNSUPPORTED:TOKEN_DELIVERY status=None take_mode=ARMED/UNAVAILABLE:ABORTED
+(1 row)
+
 -- N7. negotiate() is not one of the calls that capture recognises.
 -- a) Inside an armed transaction it is another statement: no token.
 BEGIN;

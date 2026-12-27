@@ -228,6 +228,9 @@ UNSET = ["(post_parse_analyze_hook_type) 0x0", "(planner_hook_type) 0x0", "(Exec
          "(object_access_hook_type) 0x0", "(needs_fmgr_hook_type) 0x0", "(fmgr_hook_type) 0x0",
          "(XactCallbackItem *) 0x0", "(SubXactCallbackItem *) 0x0", "false"]
 WARNING = "WARNING:  TXAnchor capture is disabled on this PostgreSQL release"
+# negotiate() of extension version 0.7.0: the state, the capability words, the arming modes,
+# whether the incarnation names the backend, and the release that the library was built for.
+NEGOTIATED = 'SERVER_VERSION_UNQUALIFIED|[]|["explicit"]|t|190000'
 
 
 class UnqualifiedServerVerdictTests(unittest.TestCase):
@@ -289,6 +292,8 @@ if sql == "SHOW server_version_num":
     print(plan["version"])
 elif sql == "SHOW shared_preload_libraries":
     print("")
+elif "txanchor.negotiate()" in sql:
+    print(plan["negotiate"])
 elif "txanchor.validate(NULL" in sql:
     print(plan["observe"])
 elif "txanchor.validate(" in sql:
@@ -317,6 +322,12 @@ sys.exit(plan["gdb_status"])
 script = Path(sys.argv[1]).name
 if script == "loopback_ports.py":
     sys.exit(0)
+if script == "verify_unqualified_client.py":
+    with (state / "client.jsonl").open("a") as calls:
+        calls.write(json.dumps(sys.argv[2:]) + "\\n")
+    phase = sys.argv[sys.argv.index("--phase") + 1]
+    print(f"laboratory client ({phase}): refused")
+    sys.exit(plan["client_status"].get(phase, 0))
 if script != "scan_server_logs.py":
     sys.exit(99)
 print("unqualified server: scanned 1 log file(s)")
@@ -328,7 +339,7 @@ sys.exit(plan["scan_status"])
         plan = dict(version="190001", arm=REFUSED, late=REFUSED, late_warning=True, warning=WARNING,
                     log_warning=True, observe="UNSUPPORTED|t|t|t|f|6", validate="UNSUPPORTED",
                     history="HISTORY_UNKNOWN|2", gdb=UNSET, gdb_status=0, scan_status=0,
-                    report=REFUSED, parameter_absent="t")
+                    report=REFUSED, parameter_absent="t", negotiate=NEGOTIATED, client_status={})
         plan.update(changes)
         (self.state / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
         qualified = self.installation("qualified", 190000)
@@ -374,6 +385,52 @@ sys.exit(plan["scan_status"])
         result = self.run_script(parameter_absent="f")
         self.assertEqual(1, result.returncode, result.stdout + result.stderr)
         self.assertIn(f"FAIL: report delivery of extension version 0.6.0 returned: {REFUSED} f", result.stderr)
+
+    def test_script_records_the_negotiated_state_of_the_release(self):
+        # TXA-60: negotiate() reports the release as the state of the contract; it is no error.
+        result = self.run_script()
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertIn("negotiate() (extension 0.7.0): state SERVER_VERSION_UNQUALIFIED, no capability word, "
+                      "library built for server_version_num 190000\n", self.result())
+
+    def test_script_fails_when_negotiate_reports_another_state(self):
+        for answer in ('ready|[]|["explicit"]|t|190000', 'SERVER_VERSION_UNQUALIFIED|["token-report"]|["explicit"]|t|190000',
+                       'SERVER_VERSION_UNQUALIFIED|[]|["explicit"]|f|190000',
+                       'SERVER_VERSION_UNQUALIFIED|[]|["explicit"]|t|190001'):
+            with self.subTest(answer=answer):
+                self.setUp()
+                result = self.run_script(negotiate=answer)
+                self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+                self.assertIn(f"FAIL: negotiate() returned: {answer}", result.stderr)
+
+    def client_calls(self):
+        path = self.state / "client.jsonl"
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+    def test_script_runs_the_laboratory_client_with_the_library_preloaded_and_after_a_late_load(self):
+        # TXA-60: the client is refused by its negotiation, before it calls arm or validate.
+        result = self.run_script()
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        calls = self.client_calls()
+        self.assertEqual(["preload", "late-load"], [call[call.index("--phase") + 1] for call in calls])
+        for call in calls:
+            options = {call[index]: call[index + 1] for index in range(0, len(call), 2)}
+            self.assertEqual(str(self.unqualified_root / "client"), options["--root"])
+            self.assertEqual(str(self.unqualified_root / "data"), options["--data"])
+            self.assertEqual(str(self.unqualified_root / "log/server.log"), options["--log"])
+            self.assertEqual("txa60_v070", options["--database"])
+            self.assertEqual(str(self.root / "server/bin/pg_config"), options["--pg-config"])
+        self.assertIn("laboratory client (preload): refused\n", self.result())
+        self.assertIn("laboratory client (late-load): refused\n", self.result())
+
+    def test_script_fails_when_the_laboratory_client_is_not_refused(self):
+        for phase in ("preload", "late-load"):
+            with self.subTest(phase=phase):
+                self.setUp()
+                result = self.run_script(client_status={phase: 1})
+                self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+                self.assertIn(f"FAIL: the laboratory client was not refused by its negotiation ({phase})",
+                              result.stderr)
 
     def test_script_fails_when_history_answers(self):
         result = self.run_script(history="OBSERVED|0")

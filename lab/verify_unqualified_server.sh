@@ -6,8 +6,10 @@
 # QUALIFIED_PG_CONFIG names, where the extension was built and installed, and stay there. The
 # check fails unless every arm call returns UNSUPPORTED:SERVER_VERSION_UNQUALIFIED, also after
 # a late load without preload, validate() returns UNSUPPORTED without replay or history, and
-# history() returns HISTORY_UNKNOWN. With UNQUALIFIED_GDB_PREFIX set, it also checks with gdb
-# that the postmaster holds no hook and no transaction callback of the library.
+# history() returns HISTORY_UNKNOWN. negotiate() must report the release as the state of the
+# contract, and the laboratory client must be refused by its negotiation statement, before it
+# calls arm or validate. With UNQUALIFIED_GDB_PREFIX set, it also checks with gdb that the
+# postmaster holds no hook and no transaction callback of the library.
 set -euo pipefail
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -146,6 +148,30 @@ SQL
 printf 'report delivery (extension 0.6.0): %s, pg_txanchor.commit_token absent\n' "$REFUSED" \
   >> "$UNQUALIFIED_ROOT/result.txt"
 
+# Extension version 0.7.0 adds negotiate(). It reports the release as the state of the
+# contract, as data and not as an error, offers no capability word, and still names the
+# backend. Its diagnostics name the release that the library was built for.
+query postgres "CREATE DATABASE txa60_v070" > /dev/null
+query txa60_v070 "CREATE EXTENSION pg_txanchor VERSION '0.7.0'" > /dev/null
+negotiated=$(query txa60_v070 "SELECT answer #>> '{contracts,txa-physical/1,state}', answer -> 'capabilities',
+    answer -> 'arming_modes', (answer #>> '{incarnation,backend_pid}')::integer = pg_backend_pid(),
+    answer #>> '{diagnostics,library_server_version_num}'
+  FROM (SELECT txanchor.negotiate()::jsonb AS answer) AS negotiation")
+[[ $negotiated == "SERVER_VERSION_UNQUALIFIED|[]|[\"explicit\"]|t|$qualified" ]] ||
+  fail "negotiate() returned: $negotiated"
+printf 'negotiate() (extension 0.7.0): state SERVER_VERSION_UNQUALIFIED, no capability word, library built for server_version_num %s\n' \
+  "$qualified" >> "$UNQUALIFIED_ROOT/result.txt"
+
+# The laboratory client opens a writer session and a reader session. Each must be refused with
+# UNSUPPORTED:SERVER_VERSION_UNQUALIFIED after one statement, the negotiation statement.
+check_client() {
+  "$PYTHON" "$REPO_ROOT/lab/verify_unqualified_client.py" --pg-config "$PG_CONFIG" --data "$DATA" --log "$LOG" \
+    --port "$UNQUALIFIED_PORT" --database txa60_v070 --root "$UNQUALIFIED_ROOT/client" --phase "$1" \
+    >> "$UNQUALIFIED_ROOT/result.txt" || fail "the laboratory client was not refused by its negotiation ($1)"
+}
+
+check_client preload
+
 # The read functions do not use the internals that the version check protects.
 # The read functions refuse as well, because their replay and history reads rest on recovery
 # behaviour that was verified only on the qualified release. validate() still reports the
@@ -205,6 +231,8 @@ SQL
 [[ $late == "$REFUSED" ]] || fail "a late load returned: $late"
 grep -Fq "$WARNING" "$UNQUALIFIED_ROOT/late-load.err" || fail "a late load did not warn its client"
 printf 'late load: %s\n' "$late" >> "$UNQUALIFIED_ROOT/result.txt"
+# Here the negotiation statement of each session is the statement that loads the library.
+check_client late-load
 
 "$BIN/pg_ctl" -D "$DATA" -m fast -w stop > /dev/null
 "$PYTHON" "$REPO_ROOT/lab/scan_server_logs.py" --known-issues "$REPO_ROOT/lab/known_server_log_issues.json" \

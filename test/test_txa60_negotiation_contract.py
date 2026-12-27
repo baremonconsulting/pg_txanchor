@@ -241,8 +241,12 @@ class NegotiationDocumentationTests(unittest.TestCase):
     def test_descriptions_say_which_calls_protocol_unproved_can_answer(self):
         """A standalone negotiation statement in the simple protocol is never answered
         PROTOCOL_UNPROVED.  The reason is not limited to the extended protocol: it also answers a
-        FunctionCall message, and a call that loads the library from inside EXECUTE."""
+        FunctionCall message, and it can answer a call that loads the library in a portal of its
+        own inside a statement of the simple protocol.  As the comment of the function says, the
+        portal that is active when the library loads decides, not the kind of statement: the
+        EXECUTE case of the suite is an example, not the rule."""
         guide, comment, checks = self.guide(), self.function_comment(), self.checks()
+        capture = part(read("lab/README.md"), "## Exact capture protocol", "\n## ")
         self.assertNotIn("answers only a call that arrives in the extended query protocol", guide)
         self.assertNotIn("only to a call that arrives with the extended protocol", comment)
         self.assertNotIn("only to statements in the extended protocol", checks)
@@ -251,13 +255,32 @@ class NegotiationDocumentationTests(unittest.TestCase):
         for name, text in (("lab/README.md", guide), ("src/pg_txanchor.c", comment), ("docs/validation.md", checks)):
             with self.subTest(document=name):
                 self.assertIn("FunctionCall message", text)
-                self.assertRegex(text, "`?EXECUTE`? of a prepared statement")
+                self.assertIn("EXECUTE", text)
                 self.assertIn("portal of its own", text)
         self.assertIn("A load in a FunctionCall message is answered `PROTOCOL_UNPROVED` as well", checks)
-        # The capture protocol of the guide names the same exception for arm.
-        capture = part(read("lab/README.md"), "## Exact capture protocol", "\n## ")
-        self.assertIn("a load by a plain simple-query statement need nothing more", capture)
-        self.assertIn("A load from inside `EXECUTE` of a prepared statement is not such a load", capture)
+        for name, text in (("lab/README.md", guide), ("src/pg_txanchor.c", comment)):
+            with self.subTest(document=name):
+                self.assertIn("It can also answer a call that loads the library in a portal of its own", text)
+        # No description makes the EXECUTE case of the suite the rule for every EXECUTE.
+        for name, text in (("lab/README.md", guide), ("lab/README.md, capture protocol", capture),
+                           ("docs/validation.md", checks)):
+            with self.subTest(document=name):
+                self.assertIn("the portal that is active when the library loads", text)
+                self.assertIn("the kind of statement", text)
+                self.assertNotIn("from inside `EXECUTE`", text)
+        # The guide names a load in a portal of its own that EXECUTE does not make, and the
+        # negotiation statement as a statement that needs nothing more.
+        for name, text in (("lab/README.md", guide), ("lab/README.md, capture protocol", capture)):
+            with self.subTest(document=name):
+                self.assertIn("calls the function directly", text)
+                self.assertIn("the portal in which `EXECUTE` runs a prepared statement", text)
+                self.assertIn("the cursor portal in which a PL/pgSQL `FOR` loop runs its query", text)
+        # The capture protocol no longer exempts every other simple-query statement, and a load in
+        # a portal of its own still needs one more.
+        self.assertNotIn("a load by a plain simple-query statement need nothing more", capture)
+        self.assertIn("one more simple-query statement", capture)
+        # The suite case calls the function in the target list of its prepared statement.
+        self.assertIn("target list of a prepared statement", checks)
         # What ends the state, and what the client sends, stay as they were.
         self.assertIn("One top-level statement in the simple query protocol", guide)
         self.assertIn("repetition rule of the client ran only against scripted answers", checks)

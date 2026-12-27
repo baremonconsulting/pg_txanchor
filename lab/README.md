@@ -90,11 +90,15 @@ simple-query statement first. The same applies to a load through
 a preload through `shared_preload_libraries`, to a connection whose first
 statement arrives in the extended protocol, because the Parse of that statement
 comes before the first hook of the backend. A preloaded connection that starts
-with a simple-query statement and a load by a plain simple-query statement need
-nothing more. A load from inside `EXECUTE` of a prepared statement is not such
-a load, also when the `EXECUTE` is a simple-query statement: one more
-simple-query statement must follow. A client that checks its connection with
-an empty extended-protocol
+with a simple-query statement needs nothing more, and neither does a load on
+demand while the portal of a top-level simple-query statement is the active
+portal, such as a load by the negotiation statement, which calls the function
+directly. What decides is the portal that is active when the library loads, not
+the kind of statement. A load in a portal of its own, also inside a
+simple-query statement, must be followed by one more simple-query statement:
+for example a load in the portal in which `EXECUTE` runs a prepared statement,
+or in the cursor portal in which a PL/pgSQL `FOR` loop runs its query. A client
+that checks its connection with an empty extended-protocol
 statement must bind it, replace it with another unnamed statement or run a
 simple-query statement before `BEGIN`. After `arm`, a Parse executes no
 statement and does not count by itself. A Bind is judged with the statement it
@@ -376,15 +380,22 @@ A backend is unproved after a load of the library on demand or through
 With the library in `shared_preload_libraries` that is the case on a connection
 whose first statement arrives in the extended query protocol. The state ends
 with a top-level statement of the simple query protocol that starts after the
-load. A standalone negotiation statement in the simple query protocol ends it
-as well when it is the statement that loads the library. Such a statement is
-therefore never answered `PROTOCOL_UNPROVED`: it is answered `ready` unless one
-of the other two conditions holds. While the backend is unproved,
+load. A load on demand while the portal of a top-level statement of the simple
+query protocol is the active portal ends the state at once, so after a load on
+demand the portal that is active when the library loads decides, not the kind
+of statement. A standalone negotiation statement in the simple query protocol
+calls the function directly in the portal of that statement, so it ends the
+state as well when it is the statement that loads the library. Such a statement
+is therefore never answered `PROTOCOL_UNPROVED`: it is answered `ready` unless
+one of the other two conditions holds. While the backend is unproved,
 `PROTOCOL_UNPROVED` answers a call in the extended query protocol and a call in
-a FunctionCall message, which do not end the state. It also answers a call that
-loads the library from inside `EXECUTE` of a prepared statement, even when the
-`EXECUTE` arrives in the simple query protocol: the prepared statement runs in
-a portal of its own.
+a FunctionCall message, which do not end the state. It can also answer a call
+that loads the library in a portal of its own inside a statement of the simple
+query protocol, for example in the portal in which `EXECUTE` runs a prepared
+statement, or in the cursor portal in which a PL/pgSQL `FOR` loop runs its
+query. Such a load can leave the backend unproved after the statement: until
+one more top-level statement of the simple query protocol ends the state, `arm`
+refuses a transaction whose `BEGIN` arrives in the extended query protocol.
 
 The state does not cover the role of the node, and it does not cover the
 durability settings `fsync`, `wal_level` and `synchronous_commit`. `arm`

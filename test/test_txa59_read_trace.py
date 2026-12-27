@@ -45,11 +45,14 @@ def history_text(fork):
     return f"1\t{lsn_text(fork)}\tno recovery target specified\n"
 
 
-TOKEN = (f"TXA1:v2:exact:{SYSTEM}:{DATABASE}:2:761:{lsn_text(START)}:{lsn_text(END)}:820000000001000000:"
-         f"{ancestry_digest(((1, FORK),))}:dependency")
+def exact_token(request, *, system=SYSTEM, database=DATABASE, timeline=2, forks=((1, FORK),)):
+    return (f"TXA1:v2:exact:{system}:{database}:{timeline}:761:{lsn_text(START)}:{lsn_text(END)}:"
+            f"820000000001000000:{ancestry_digest(forks)}:{request}")
+
+
+TOKEN = exact_token("dependency")
 # A commit of the parent timeline beyond the point at which the declared history left it.
-LOST = (f"TXA1:v2:exact:{SYSTEM}:{DATABASE}:1:761:{lsn_text(START)}:{lsn_text(END)}:820000000001000000:"
-        f"{ancestry_digest(())}:lost")
+LOST = exact_token("lost", timeline=1, forks=())
 AUTHORITY = Authority(SYSTEM, DATABASE, History(2, ((1, FORK),)), frozenset({"reader"}))
 # The lineage incarnations of the declared history, and the one of another branch on timeline 2.
 INCARNATIONS = {1: "a1" * 16, 2: "b2" * 16}
@@ -343,6 +346,32 @@ class IssuingLineageTests(Refusals, unittest.TestCase):
         server = Server(answer)
         self.refused("AUTHORITY_UNKNOWN", "issuing-lineage", "authority", server, token=LOST, lineage=SIBLING)
         self.assertEqual(server.trace, [dict(phase="issuing_lineage", timeline=1, matched=False)])
+
+    def test_a_dependency_of_another_deployment_or_database_is_refused_as_such_before_the_comparison(self):
+        elsewhere = dict(system=exact_token("elsewhere", system=SYSTEM + 1),
+                         database=exact_token("elsewhere", database=DATABASE + 1))
+        for field, token in elsewhere.items():
+            # With an incarnation that the declaration does not supply, and with the declared one.
+            for lineage in (SIBLING, INCARNATIONS[2]):
+                with self.subTest(field=field, lineage=lineage):
+                    server = Server([COVERED, COVERED])
+                    decided = self.refused("CLUSTER_MISMATCH", "dependency-identity", "admission", server,
+                                           token=token, lineage=lineage)
+                    self.assertFalse(audit.about_lineage(decided, "CLUSTER_MISMATCH"))
+                    # Nothing was compared, and the token has not been sent to the server.
+                    self.assertEqual((server.trace, server.statements),
+                                     ([], [direct.IDENTITY_SQL, profile.PROFILE_SQL]))
+
+    def test_a_timeline_outside_the_declared_history_is_refused_by_the_comparison(self):
+        # The declaration supplies an incarnation only for a timeline of its history.
+        outside = exact_token("outside", timeline=3, forks=((1, FORK), (2, END + 0x1000)))
+        for lineage in (SIBLING, INCARNATIONS[2]):
+            with self.subTest(lineage=lineage):
+                server = Server([COVERED, COVERED])
+                self.refused("AUTHORITY_UNKNOWN", "issuing-lineage", "authority", server, token=outside,
+                             lineage=lineage)
+                self.assertEqual(server.trace, [dict(phase="issuing_lineage", timeline=3, matched=False)])
+                self.assertEqual(server.statements, [direct.IDENTITY_SQL, profile.PROFILE_SQL])
 
     def test_the_comparison_is_made_under_the_declaration_that_the_cycle_holds(self):
         def designate_sibling(server, declarations):

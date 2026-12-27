@@ -194,6 +194,12 @@ def deciding_check(read, authority):
         if "dials" in read:
             # No session: the client refuses a read node that the declaration does not designate.
             return dict(check="designation" if outcome == "AUTHORITY_UNKNOWN" else UNNAMED, stage="open")
+        if outcome == "CLUSTER_MISMATCH":
+            # The client refuses a dependency of another deployment or database before it compares the
+            # lineage, and traces no phase for it.  The comparison is repeated here.
+            anchor = parse_exact_token(read["token"])
+            elsewhere = (anchor.system, anchor.database) != (authority.system, authority.database)
+            return dict(check="dependency-identity" if elsewhere else UNNAMED, stage="admission")
         return dict(check=ADMISSION.get(outcome, UNNAMED), stage="admission")
     last = events[-1]
     phase = last["phase"]

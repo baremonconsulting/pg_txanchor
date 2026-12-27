@@ -1610,13 +1610,29 @@ class DecidingCheckTests(unittest.TestCase):
 
     def test_refusals_before_the_first_observation(self):
         # Several checks refuse with UNSUPPORTED or TOPOLOGY_CHANGED before the first phase is traced:
-        # the outcome alone names none of them.  A cluster mismatch is found when the session opens.
+        # the outcome alone names none of them.  The dependency is one of the declared deployment and
+        # database, so nothing explains a cluster mismatch.
         for outcome, check in (("INVALID_TOKEN", "dependency"), ("UNSUPPORTED", "admission"),
                                ("AUTHORITY_UNKNOWN", "declaration"), ("TOPOLOGY_CHANGED", "admission"),
                                ("CLUSTER_MISMATCH", audit.UNNAMED), ("HISTORY_UNKNOWN", "session-error"),
                                ("TIMEOUT", "deadline"), ("BEHIND", audit.UNNAMED)):
             with self.subTest(outcome=outcome):
                 self.assertEqual(self.decide(outcome, []), dict(check=check, stage="admission"))
+
+    def test_a_dependency_of_another_deployment_or_database_is_refused_before_the_first_phase(self):
+        read = dict(case="read", outcome="CLUSTER_MISMATCH", events=[], token=TOKEN, wait_ms=None,
+                    policy_before=REVISION, policy_after=REVISION)
+        for field in ("system", "database"):
+            with self.subTest(field=field):
+                elsewhere = replace(AUTHORITY, **{field: getattr(AUTHORITY, field) + 1})
+                self.assertEqual(audit.deciding_check(read, elsewhere),
+                                 dict(check="dependency-identity", stage="admission"))
+                # The client compares the two under a session; no other outcome is explained by them.
+                self.assertEqual(audit.deciding_check(dict(read, dials=[3, 3]), elsewhere),
+                                 dict(check=audit.UNNAMED, stage="open"))
+                self.assertEqual(audit.deciding_check(dict(read, outcome="AUTHORITY_UNKNOWN"), elsewhere),
+                                 dict(check="declaration", stage="admission"))
+                self.assertFalse(audit.about_lineage(audit.deciding_check(read, elsewhere), "CLUSTER_MISMATCH"))
 
     def test_a_statement_error_names_the_phase_it_followed(self):
         events = self.until("transaction_open") + [dict(phase="read_error", sqlstate="57014")]

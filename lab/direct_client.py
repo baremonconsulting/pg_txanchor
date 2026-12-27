@@ -550,6 +550,10 @@ class DirectSession:
             initial_policy = self._policy()
             authority = initial_policy.authority
             if issuing_lineage is not None:
+                # A dependency of another deployment or database is refused as such, before its
+                # lineage is compared.  Neither check uses a position of the token.
+                if (anchor.system, anchor.database) != (authority.system, authority.database):
+                    return _ReadCycle("CLUSTER_MISMATCH")
                 # The declaration that this cycle holds has to supply the same incarnation for
                 # the token's timeline.  Two branches can agree in everything that the token
                 # carries, so this is decided before any position of the token is used, and

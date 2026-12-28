@@ -9,6 +9,7 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import scripted_backend as sb  # noqa: E402  (the loader of the lab modules)
+import whole_results as whole  # noqa: E402
 
 # The audit shares constants with the laboratory driver, which needs psycopg2 or its stand-in.
 audit, schedule, lineage_audit = sb.load("audit_fault_timing", "fault_schedule", "audit_lineage")
@@ -94,14 +95,12 @@ class IndependentWitnessTests(unittest.TestCase):
 class CycleTests(unittest.TestCase):
     """What the audit asks of a result besides its outcome."""
 
-    HOME = dict(system=7, database=5, pid=4242, started_us=81, random="ab" * 16)
+    HOME = whole.home(4242)
 
-    def read(self, **changes):
-        results, row = Results(), dict(outcome="HISTORY_UNKNOWN", core="HISTORY_UNKNOWN", reason=None, in_time=True,
-                                       binding="issuing-lineage", receipt=None, incarnation=self.HOME)
-        row.update(changes)
+    def read(self, *steps, **changes):
+        results, row = Results(), dict(whole.envelope("HISTORY_UNKNOWN", 4242, **changes), receipt=None)
         results.compare("sibling", row["outcome"], equal_fork_oracle(row["outcome"]), "SATISFIED", lost="sibling")
-        results.follows("sibling", row, row["receipt"], [dict(phase="issuing_lineage")], 4242)
+        results.follows("sibling", row, row["receipt"], [dict(phase="issuing_lineage"), *steps], 4242)
         return results.summary()
 
     def test_a_refusal_of_the_cycle_passes(self):
@@ -111,7 +110,8 @@ class CycleTests(unittest.TestCase):
 
     def test_a_refusal_by_the_check_of_the_receipt_alone_fails(self):
         # The outcome is as required, and a caller without such a check would have received the rows.
-        summary = self.read(core="SATISFIED", reason="RECEIPT_MISMATCH")
+        covered = [whole.observed(stage, "COVERED", 4242) for stage in ("initial", "release")]
+        summary = self.read(*covered, core="SATISFIED", reason="RECEIPT_MISMATCH")
         self.assertEqual((summary["result"], summary["outcome_mismatches"], summary["core_disagreements"]),
                          ("FAIL", 0, 1))
         self.assertEqual("workload-refusal", summary["disagreements"][0]["finding"])
@@ -129,10 +129,16 @@ class CycleTests(unittest.TestCase):
     def written(self, state, wanted, rows, outcome="COMMIT_UNKNOWN", token=None, **changes):
         results = Results()
         reached = dict(NOT_COMMITTED=1, UNKNOWN=2, COMMITTED=3)[wanted]
-        steps = [dict(phase=name) for name in ("before_write", "before_commit", "committed")[:reached]]
-        results.wrote("during", dict(dict(outcome=outcome, core=outcome, state=state, token=token, reason="WHY",
-                                          in_time=True, incarnation=self.HOME), **changes), wanted, rows, steps, 4242)
+        steps = [whole.write_step(name, "r1", 700) for name in ("before_write", "before_commit", "committed")[:reached]]
+        written = whole.envelope(outcome, 4242, **{**dict(state=state, reason="WHY"), **changes})
+        results.wrote("during", dict(written, token=token), wanted, rows, steps, 4242)
         return [found["finding"] for found in results.disagreements]
+
+    def test_the_last_event_of_a_capture_is_not_a_step_of_the_client(self):
+        steps = [dict(phase="before_commit"), dict(phase="captured")]
+        self.assertEqual(steps, audit.client_steps([*steps, dict(phase="capture-returned")]))
+        with self.assertRaisesRegex(RuntimeError, "after its capture had returned"):
+            audit.client_steps([dict(phase="capture-returned"), *steps])
 
     def test_a_refused_write_says_why_and_where(self):
         for changes, finding in ((dict(reason=None), "no-reason"), (dict(core=None), "no-decision"),

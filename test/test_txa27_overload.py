@@ -15,6 +15,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 sys.path.insert(0, str(ROOT / "test"))
 import scripted_backend as sb  # noqa: E402  (the loader of the lab modules)
+import whole_results as whole  # noqa: E402
 
 
 def load_driver(name="direct_overload_cases"):
@@ -239,15 +240,12 @@ class PlanTests(unittest.TestCase):
             self.assertLessEqual(arm["delay_ms"] / 1000, arm["budget_s"] - arm["reserve_s"])
 
 
-def home(pid):
-    """The whole identity of the backend with this process ID."""
-    return dict(system=7, database=5, pid=pid, started_us=81, random="ab" * 16)
+home = whole.home
 
 
 def envelope(core, pid, state=None):
     """What the client says about a finished request besides its outcome."""
-    return types.SimpleNamespace(core=core, reason=None, in_time=True, binding="issuing-lineage", state=state,
-                                 warnings=(), incarnation=home(pid))
+    return types.SimpleNamespace(**whole.envelope(core, pid, state=state))
 
 
 class FakeSession:
@@ -468,10 +466,9 @@ def simulate(arm, repetition=1, caller="receipt"):
         name = f"o2-r{repetition}-{arm['name']}-{index}"
         record = dict(index=index, request=name, scheduled=offset, started=offset + 0.001, outcome=None,
                       writer_opened=offset + 0.001, writer_pid=10000 + index, captured=offset + 0.011,
-                      capture="EXACT", token=f"TXA2:{name}", xid=1000 + index, writer_closed=offset + 0.012,
-                      submitted=offset + 0.013, core=None, end=0x100000 + index * 0x100,
-                      write=dict(core="EXACT", state="COMMITTED", reason=None, in_time=True,
-                                 binding="issuing-lineage", incarnation=home(10000 + index)))
+                      capture="EXACT", token=whole.token(name, 1000 + index), xid=1000 + index,
+                      writer_closed=offset + 0.012, submitted=offset + 0.013, core=None, end=0x100000 + index * 0x100,
+                      write=whole.envelope("EXACT", 10000 + index, state="COMMITTED"))
         row, record["snapshot"] = own_row(caller, name, index, record["xid"])
         record["effects"] = [dict(value=row, xid=str(record["xid"]))]
         record["write_trace"] = [dict(phase="before_commit", t=offset + 0.010, request=name, xid=record["xid"]),
@@ -499,32 +496,33 @@ def simulate(arm, repetition=1, caller="receipt"):
         if wait_ms < 1:
             record.update(outcome="BUDGET_EXHAUSTED", finished=decided, left=decided + 0.0001)
         else:
-            observation = dict(completed="0/0", completed_tli=1, started="0/0", started_tli=1,
-                               backend=20000 + record["index"], recovery=True, endpoint="reader",
-                               incarnation=home(20000 + record["index"]))
-            record.update(wait_ms=wait_ms, reader_pid=20000 + record["index"], opened=decided + 0.002)
-            trace = [dict(phase="replay", t=decided + 0.003, stage="initial", observation=observation)]
+            pid = 20000 + record["index"]
+
+            def seen(stage, answer, t):
+                return dict(whole.observed(stage, answer, pid, completed="0/0", completed_tli=1, started="0/0",
+                                           started_tli=1, backend=pid, recovery=True, endpoint="reader"), t=t)
+
+            record.update(wait_ms=wait_ms, reader_pid=pid, opened=decided + 0.002)
             start = decided + 0.004
+            trace = [seen("initial", "BEHIND" if record["covered"] > start else "COVERED", decided + 0.003)]
             if record["covered"] > start:
                 finish = min(record["covered"], start + wait_ms / 1000)
                 trace += [dict(phase="wait_started", t=start, target=text_lsn(record["end"]), timeout_ms=wait_ms),
                           dict(phase="wait_finished", t=finish,
                                status="success" if finish >= record["covered"] else "timeout")]
+                trace += [seen("after_wait", "COVERED", finish + 0.001)] * (finish >= record["covered"])
                 record.update(wait_started=start, wait_finished=finish)
             else:
                 finish = start
             if finish >= record["covered"]:
-                trace += [dict(record["snapshot"], t=finish + 0.002),
-                          dict(phase="replay", t=finish + 0.004, stage="release", observation=observation)]
+                trace += [dict(record["snapshot"], t=finish + 0.002), seen("release", "COVERED", finish + 0.004)]
                 record.update(outcome="SATISFIED", value=record["effects"][0]["value"], released=finish + 0.005)
             else:
                 # Some timed-out reads take long to finish, so that waiters behind them run out of time.
                 slow = 0.25 if record["index"] % 2 == 0 else 0.001
                 record.update(outcome="TIMEOUT", value=None, released=finish + slow)
-            record.update(core=record["outcome"], reason=None, in_time=True, binding="issuing-lineage",
-                          incarnation=home(record["reader_pid"]),
-                          finished=record["released"], closed=record["released"] + 0.001,
-                          left=record["released"] + 0.0015, read_trace=trace)
+            record.update(whole.envelope(record["outcome"], pid), finished=record["released"],
+                          closed=record["released"] + 0.001, left=record["released"] + 0.0015, read_trace=trace)
         record["queued_s"] = round(decided - record["submitted"], 6)
         heapq.heappush(heap, (record["left"], 0, "leave", record["index"]))
 
@@ -673,7 +671,18 @@ class AuditTests(unittest.TestCase):
     def test_a_read_that_does_not_say_what_the_cycle_decided(self):
         evidence = simulate(TINY)
         del self.records(evidence, "TIMEOUT")[0]["core"]
-        self.assert_finds(evidence, "no-decision", "check_core")
+        self.assert_finds(evidence, "no-envelope", "check_core")
+
+    def test_a_read_that_the_gate_of_the_harness_refused_has_no_result_of_the_client(self):
+        for change in (dict(core="REJECTED"), dict(reader_pid=20000)):
+            evidence = simulate(TINY)
+            self.records(evidence, "REJECTED")[0].update(change)
+            self.assert_finds(evidence, "no-decision", "check_core")
+
+    def test_a_result_that_came_late_where_no_deadline_was_near(self):
+        evidence = simulate(TINY)
+        next(r for r in self.records(evidence, "TIMEOUT") if "reader_pid" in r)["in_time"] = False
+        self.assert_finds(evidence, "in-time-untrue", "check_core")
 
     def test_a_refused_read_that_hides_the_decision_of_its_cycle(self):
         evidence = simulate(TINY)

@@ -154,11 +154,11 @@ class Run:
             if got != self.plan[part]:
                 self.find("outcome", f"{part} {got}, planned {self.plan[part]}")
             if got is not None:
-                for code, detail in read_findings(entry, entry["trace"], backend=entry["pid"]):
+                for code, detail in read_findings(entry, entry["trace"], backend=entry["pid"], timed=True):
                     self.find(code, f"{part}: {detail}")
         if capture.get("outcome") is not None:
             for code, detail in write_findings(capture, capture["trace"], self.run["server"]["effects"] or [],
-                                               state=STATES[self.plan["capture"]], backend=capture["pid"]):
+                                               state=STATES[self.plan["capture"]], backend=capture["pid"], timed=True):
                 self.find(code, f"capture: {detail}")
         for part in ("capture", "read", "control"):
             entry = self.run.get(part)
@@ -217,6 +217,8 @@ class Run:
         elif self.case == "b-write-blocked":
             if self.waited("Lock", "relation", deadline) is None:
                 self.find("stall-unseen", "the write was never seen waiting on the lock")
+            if not phases(capture, "before_write"):
+                self.find("condition", "the write was not sent")
             if phases(capture, "before_commit"):
                 self.find("commit-sent", "COMMIT was sent")
             if capture.get("finished", deadline) < deadline:

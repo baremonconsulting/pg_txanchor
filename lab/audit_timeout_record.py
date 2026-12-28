@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import timeout_record
-from audit_core import UNTRACED, own_write_findings, read_findings, write_findings
+from audit_core import UNTRACED, own_write_findings, read_findings, token_fields, write_findings
 
 APPLICATION = "txa28-diagnostics"
 CLIENT_APPLICATION = "txa4-direct"
@@ -245,6 +245,10 @@ class Audit:
                  write_findings(run["write"], UNTRACED, run["effects"], state="COMMITTED"))
         if run["outcome"] == "SATISFIED":
             found += own_write_findings(run, run["trace"], run["effects"], run["xid"])
+        token = run["token"]
+        if token != run["write"]["token"] or token_fields(token)[2:] != (str(run["xid"]), run["request"]) or \
+                timeout_record.fingerprint(token) != run["token_sha256"]:
+            found.append(("token-differs", f"the read did not depend on its own write: {token}"))
         for code, detail in found:
             self.problem("core", "FAIL", f"{label}: {code}: {detail}")
 

@@ -1084,8 +1084,9 @@ accepts.
 | Cancelled write | A write waits for a lock until its deadline, for a login whose `search_path` names other functions, types and operators first |
 | Cascading standby | A standby behind another standby is read. Its upstream is promoted before the read, once the read has proved its coverage, or while the read holds its row, and the operator designates the promoted node or does not |
 
-The driver compares every result with the plan in `lab/shared_core_plan.py`.
-The independent audit takes only the names of the cases from that plan. It
+The driver and the independent audit both compare every result with the plan in
+`lab/shared_core_plan.py`: a case that answered otherwise does not show what it
+is there for. Whether a result is true, the audit decides without the plan. It
 reads from the server logs which backend ran which statement, and from the
 rows, `pg_xact_status` and the decoded COMMIT records what is committed. It
 requires that every `EXACT` ran as one transaction on one backend with the

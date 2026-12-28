@@ -97,9 +97,10 @@ class PlanTests(unittest.TestCase):
         self.assertLessEqual(set(cases.EXTENDED), set(plan.LOADING))
         # A caller is spared a case only where its table cannot hold what the case needs, or where it has
         # no use for a report.
-        self.assertEqual({"commit-twin", "take-twin"}, plan.write_cases("application") - plan.write_cases("receipt"))
+        application, receipt = (set(plan.write_cases(caller)) for caller in ("application", "receipt"))
+        self.assertEqual({"commit-twin", "take-twin"}, application - receipt)
         self.assertEqual({name for name, swap in plan.SWAPPED_WRITES.items() if swap.options == plan.REPORT},
-                         plan.write_cases("receipt") - plan.write_cases("application"))
+                         receipt - application)
 
     def test_only_the_relayed_client_waives_the_authentication(self):
         plain = mock.Mock()

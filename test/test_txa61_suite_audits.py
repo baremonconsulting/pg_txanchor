@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "test"))
 
 import scripted_backend as sb  # noqa: E402  (the loader of the lab modules)
+import whole_results as whole  # noqa: E402
 
 direct, diagnostics = sb.load("audit_direct_protocol", "runtime_diagnostics")
 TOKEN = sb.exact_token("dependency")
@@ -20,17 +21,16 @@ TOKEN = sb.exact_token("dependency")
 class DirectAuditTests(unittest.TestCase):
     """audit_reads of the direct profile, for one refused case."""
 
-    HOME = dict(system=7, database=5, pid=4242, started_us=81, random="ab" * 16)
+    HOME = whole.home(4242)
 
     def verdicts(self, case="T36-replace-snapshot", outcome="TOPOLOGY_CHANGED", **changes):
-        row = dict(case=case, request="dependency", token=TOKEN, expected=outcome, expected_receipt=None,
-                   isolation="read committed", policy_before=[1], policy_after=[1], outcome=outcome, receipt=None,
-                   reason=None, core=outcome, in_time=True, binding="issuing-lineage", incarnation=self.HOME)
+        row = whole.envelope(outcome, 4242, case=case, request="dependency", token=TOKEN, expected=outcome,
+                             expected_receipt=None, isolation="read committed", policy_before=[1], policy_after=[1],
+                             receipt=None)
         row.update(changes)
         row = {name: value for name, value in row.items() if value is not ...}
         with tempfile.TemporaryDirectory() as path:
-            traces = dict(case=case, backend=4242, events=[
-                dict(phase="replay", stage="initial", observation=dict(incarnation=self.HOME))])
+            traces = dict(case=case, backend=4242, events=[whole.observed("initial", "COVERED", 4242)])
             for name, record in (("reads", row), ("traces", traces)):
                 (Path(path) / f"{name}.jsonl").write_text(json.dumps(record) + "\n")
             _, _, verdicts = direct.audit_reads(Path(path), {case: outcome}, {case: {}})

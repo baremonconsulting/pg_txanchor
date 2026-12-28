@@ -20,6 +20,7 @@ from unittest import mock
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "test"))
 import test_txa27_overload as o2  # noqa: E402  (loaders, simulator and the TXA-27 arms)
+import whole_results as whole  # noqa: E402
 
 driver, audit, AdmissionGate = o2.driver, o2.audit, o2.AdmissionGate
 
@@ -37,8 +38,10 @@ def simulate_deadline(arm, repetition=1):
     evidence["meta"]["arm"] = arm
     for record in evidence["records"]:
         record["deadline_at"] = round(record["started"] + arm["budget_s"], 6)
-        if record["outcome"] in ("QUEUE_TIMEOUT", "BUDGET_EXHAUSTED"):
-            record["outcome"] = "TIMEOUT"
+        if "reader_pid" not in record:
+            # The client itself refused the read before it opened a session.
+            outcome, reason = ("REJECTED", "READ_QUEUE") if record["outcome"] == "REJECTED" else ("TIMEOUT", None)
+            record.update(whole.unopened(outcome, reason=reason))
         if "wait_ms" in record:
             record["wait_ms"] = driver.MAX_WAIT_MS
             for phase in record["read_trace"]:

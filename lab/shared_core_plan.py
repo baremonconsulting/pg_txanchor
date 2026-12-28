@@ -1,12 +1,14 @@
 """The cases of the shared-core suite: where a cycle is disturbed, how, and what it has to answer.
 
 An expected write is its outcome, its state and its reason; an expected read its outcome and its
-reason.  The driver compares every result with this plan.  The audit takes only the names from here:
-what a result claims, it judges from the server logs and from the data."""
+reason.  The driver and the audit each compare every result with this plan.  Whether a result is true
+is not in the plan: that, the audit judges from the server logs and from the data."""
 
 from typing import NamedTuple
 
 CALLERS = ("receipt", "application")
+# What a write and a read answer that nothing has kept from its end.
+EXACT, RELEASED = ("EXACT", "COMMITTED", None), ("SATISFIED", None)
 
 # --- The session of a cycle is replaced and its adapter can tell. ----------------------------------
 # Another live connection takes its place, the connection is lost and opened again, or the socket
@@ -24,9 +26,6 @@ REPLACED_READS = {"between-requests": None, "before-observation": "before_histor
                   "in-transaction": "transaction_open", "after-read": "snapshot", "before-release": "before_release"}
 
 # --- The backend behind the connection is another one, and nothing on the connection tells it. -------
-EXACT = ("EXACT", "COMMITTED", None)
-
-
 def _refused(reason, outcome="TOPOLOGY_CHANGED"):
     return outcome, "NOT_COMMITTED", reason
 
@@ -139,9 +138,9 @@ SWAPPED_READS = {
     "read": ("read", 0, MOVED),
     "release": ("observe", 1, MOVED),
     # The statement has returned on the leased backend; only the end of its transaction is lost.
-    "commit": ("commit", 0, ("SATISFIED", None)),
+    "commit": ("commit", 0, RELEASED),
     # The answer of WAIT is no evidence: the observation after it decides.
-    "wait": ("wait", 0, ("SATISFIED", None)),
+    "wait": ("wait", 0, RELEASED),
     "wait-elsewhere": ("wait", 0, ("BEHIND", None)),
     "observation-after-wait": ("observe", 1, MOVED),
     "read-elsewhere": ("read", 0, MOVED),
@@ -204,7 +203,10 @@ AFTER_CHECKPOINT = 5
 # the table that they write, or on the catalog that already their first statement needs.  Only two of
 # their cancels find a place at a time.
 EXPIRED, EXPIRED_BUDGET = 30, 2.0
-EXPIRED_WRITES = {"expired-writes": "NOT_COMMITTED", "expired-openings": "NOT_STARTED"}
+# The state of each of these writes, and what it can name as its reason: the cancel that ended its
+# statement, or the connection that the client gave up.  An opening ends before there is either.
+EXPIRED_WRITES = {"expired-writes": ("NOT_COMMITTED", {"57014", "CONNECTION_LOST"}),
+                  "expired-openings": ("NOT_STARTED", {None})}
 
 # --- The upstream of a cascading standby is promoted. --------------------------------------------------
 # Whether the operator designated the promoted node, whether its history is the designated one, and
@@ -212,16 +214,16 @@ EXPIRED_WRITES = {"expired-writes": "NOT_COMMITTED", "expired-openings": "NOT_ST
 # observation points: its coverage is proved and it has read nothing, or it holds its row.
 MOMENTS = {"during": "pre_snapshot", "at-release": "before_release"}
 TOPOLOGY = {
-    "cascade": ("SATISFIED", None),
-    "several-standbys": ("SATISFIED", None),
+    "cascade": RELEASED,
+    "several-standbys": RELEASED,
     "designated-during": ("TOPOLOGY_CHANGED", "GENERATION"),
     "designated-at-release": ("TOPOLOGY_CHANGED", "GENERATION"),
-    "designated-before": ("SATISFIED", None),
-    "designated-after": ("SATISFIED", None),
+    "designated-before": RELEASED,
+    "designated-after": RELEASED,
     "undesignated-during": ("HISTORY_UNKNOWN", None),
     "undesignated-at-release": ("HISTORY_UNKNOWN", None),
     "undesignated-before": ("HISTORY_UNKNOWN", None),
-    "equal-history-shared": ("SATISFIED", None),
+    "equal-history-shared": RELEASED,
 }
 # A promotion that nobody designated, with the history of the designated one: nothing that a token or
 # a declaration carries tells the two apart.
@@ -236,18 +238,32 @@ UNDISTURBED_READS = {*(f"kept-{number}" for number in range(REQUESTS)), *(f"befo
                      *ENVIRONMENTS, "second-request", "reader-user-before", f"role-{SWITCH}"}
 
 
+def _exchanged(swaps, caller):
+    return {name: getattr(swap, caller) for name, swap in swaps.items() if getattr(swap, caller) is not None}
+
+
 def write_cases(caller):
-    """The names of all writes of the suite for one caller."""
-    swaps = [name for name, swap in SWAPPED_WRITES.items() if getattr(swap, caller) is not None]
-    return {*(f"{way}-{boundary}" for way in WAYS for boundary in REPLACED_WRITES), *swaps, *LOST_WRITES,
-            *UNDISTURBED_WRITES, "writer-user", "hostile-path"}
+    """Every write of the suite for one caller, with what it has to answer."""
+    return {**{f"{way}-{boundary}": expected for way in WAYS for boundary, (_, expected) in REPLACED_WRITES.items()},
+            **_exchanged(SWAPPED_WRITES, caller), **{name: expected for name, (_, expected) in LOST_WRITES.items()},
+            **dict.fromkeys(UNDISTURBED_WRITES, EXACT), "writer-user": USERS["writer-user"], "hostile-path": HOSTILE}
 
 
 def witness_cases(caller):
-    return {name for name, swap in WITNESSES.items() if getattr(swap, caller) is not None}
+    return _exchanged(WITNESSES, caller)
 
 
 def read_cases():
-    return {*(f"{way}-{boundary}" for way in WAYS for boundary in REPLACED_READS),
-            *(f"moved-{name}" for name in SWAPPED_READS),
-            *UNDISTURBED_READS, *(f"role-{name}" for name in ROLES), "lost-read", "reader-user"}
+    """Every read of the sessions, with what it has to answer: both callers get the same."""
+    return {**{f"{way}-{boundary}": ("TOPOLOGY_CHANGED", "CONNECTION") for way in WAYS for boundary in REPLACED_READS},
+            **{f"moved-{name}": expected for name, (_, _, expected) in SWAPPED_READS.items()},
+            **{f"role-{name}": (outcome, outcome.partition(":")[2] or None) for name, outcome in ROLES.items()},
+            **dict.fromkeys(UNDISTURBED_READS, RELEASED), "reader-user": USERS["reader-user"],
+            "lost-read": ("TOPOLOGY_CHANGED", "CONNECTION_LOST")}
+
+
+def topology_cases(caller):
+    """Every read on a cascading standby.  Only the receipt that a write leaves tells the client that a
+    node with an equal history does not hold the write."""
+    lost = ("HISTORY_UNKNOWN", "RECEIPT_MISMATCH") if caller == "receipt" else RELEASED
+    return {**TOPOLOGY, EQUAL_HISTORY: lost}

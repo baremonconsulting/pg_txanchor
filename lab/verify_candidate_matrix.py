@@ -15,8 +15,7 @@ from threading import Event
 
 from capture_boundaries import Geometry, aligned_commit, pad_to, sample
 from capture_oracle import Evidence, INSERT_SQL, LOW_XID, Lab, lsn, lsn_text, need_oracle, query, require, settle_catalogs, value
-from direct_client import ReadResult
-from direct_fixture import ProtocolFixture, decided
+from direct_fixture import ProtocolFixture, not_opened, recorded
 from lineage import Point
 from lineage_lab import PORTS_PER_SEED, observe
 from outcomes import Refusal
@@ -189,7 +188,7 @@ class CandidateFixture(ProtocolFixture):
                 try:
                     session = stack.enter_context(self.client.open(node.name))
                 except Refusal as error:
-                    refusal = ReadResult(error.outcome, reason=error.reason)
+                    refusal = dict(not_opened(error), receipt=None)
                 if session:
                     session.handler = at_gate
                     if marker:
@@ -216,16 +215,15 @@ class CandidateFixture(ProtocolFixture):
                     trace = []
                     if session:
                         session.trace.clear()
-                        answer = session.protected_read(anchor.request, token, isolation=isolation)
+                        answer = recorded(session.protected_read(anchor.request, token, isolation=isolation), "receipt")
                         trace = list(session.trace)
                     else:
                         answer = refusal
                     expect_receipt = (anchor.request, f"op-{anchor.request}", anchor.xid) if want == "SATISFIED" else None
-                    item = dict(request=anchor.request, token=token, expected=want,
-                                expected_receipt=expect_receipt, isolation=isolation,
-                                actual=answer.outcome, receipt=answer.receipt, trace=trace,
-                                **(decided(answer) if session else dict(reason=answer.reason, core=None)))
-                    if (answer.outcome, answer.receipt) != (want, expect_receipt):
+                    actual = answer["outcome"], answer["receipt"]
+                    item = dict(answer, request=anchor.request, token=token, expected=want,
+                                expected_receipt=expect_receipt, isolation=isolation, actual=actual[0], trace=trace)
+                    if actual != (want, expect_receipt):
                         self.evidence.save("candidate-failure", dict(case=label, target=node.name, **item))
                         require(False, f"{label} wanted {want} for {anchor.request}; got {answer}")
                     if want == "SATISFIED":

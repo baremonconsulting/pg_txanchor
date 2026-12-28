@@ -410,6 +410,7 @@ class CandidateMatrixTests(unittest.TestCase):
             self.audited("UNSUPPORTED:42883")
 
     def test_the_audit_asks_whether_the_cycle_itself_refused(self):
+        # The matrix records whole results, also of a session that was refused.
         self.assertEqual(0, self.audited(self.CLIENT)["core_disagreements"])
         # The outcome is as required, and only the workload's own check of the rows gave it.
         self.assertEqual(1, self.audited(self.CLIENT, core="SATISFIED", in_time=True)["core_disagreements"])

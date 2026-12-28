@@ -109,7 +109,10 @@ class CycleTests(recorded.Qualified):
             group.read(group.cases("sibling-branch")[0])["binding"] = "none"
 
         def unstated(group):
-            del group.read(group.cases("sibling-branch")[0])["in_time"]
+            group.read(group.cases("sibling-branch")[0])["in_time"] = None
+
+        def partly(group):
+            del group.read(group.cases("sibling-branch")[0])["warnings"]
 
         def undecided(group):
             group.read(group.cases("sibling-branch")[0]).update(core=None, binding=None, incarnation=None)
@@ -122,6 +125,7 @@ class CycleTests(recorded.Qualified):
 
         for caller in CALLERS:
             for change, expected in ((released, "BEHIND"), (unbound, "unbound-read"), (unstated, "no-deadline"),
+                                     (partly, "no-envelope"),
                                      (undecided, "no-decision"), (partial, "no-incarnation"),
                                      (moved, "foreign-observation")):
                 with self.subTest(caller=caller, change=change.__name__):

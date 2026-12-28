@@ -119,12 +119,17 @@ def released(entry, history, anchor, replayed, rows, receipt=False):
     return events + observed(entry, history, "release", replayed)
 
 
+def ended_at_coverage(verdict, events):
+    """The steps of a read that ended with its own first verdict, before any snapshot: the backend had
+    answered that the history of the dependency is not its own."""
+    first = next(index for index, event in enumerate(events) if event["phase"] == "preliminary")
+    return [dict(event, local_outcome="HISTORY_UNKNOWN") if event["phase"] == "replay" else event
+            for event in events[:first]] + [dict(events[first], verdict=verdict)]
+
+
 def refused_at_coverage(verdict):
-    """An answer of the client that refuses with its own first verdict, before any snapshot."""
-    def answer(entry, events):
-        first = next(index for index, event in enumerate(events) if event["phase"] == "preliminary")
-        return verdict, events[:first] + [dict(events[first], verdict=verdict)]
-    return answer
+    """An answer of the client that refuses with this verdict."""
+    return lambda entry, events: (verdict, ended_at_coverage(verdict, events))
 
 
 # The client's own verdict that the history of the dependency is not the declared one.
@@ -330,14 +335,13 @@ class Group:
         if not compared["matched"]:
             return "AUTHORITY_UNKNOWN", [compared]
         events = [compared, *events]
-        first = next(index for index, event in enumerate(events) if event["phase"] == "preliminary")
         if family in ("stable-fork", "authority-replaced"):
             # A commit beyond the fork of the declared history; the replaced declaration is seen
             # when the divergence is confirmed.
-            return ("DIVERGED" if family == "stable-fork" else "TOPOLOGY_CHANGED",
-                    events[:first] + [dict(events[first], verdict="DIVERGED")])
+            return "DIVERGED" if family == "stable-fork" else "TOPOLOGY_CHANGED", ended_at_coverage("DIVERGED", events)
         if family == "declaration-replaced":
             # The revision is compared before the read waits, or else before its snapshot.
+            first = next(index for index, event in enumerate(events) if event["phase"] == "preliminary")
             return "TOPOLOGY_CHANGED", events[:first + (1 if events[first]["verdict"] == "BEHIND" else 2)]
         return "SATISFIED", events
 
@@ -379,7 +383,8 @@ class Group:
         answered = "HISTORY_UNKNOWN" if self.receipt and outcome == "SATISFIED" and not rows else outcome
         cycle = {}
         if self.judged:
-            began = not unopened and (presented is not None or self.receipt)
+            # The receipt client sees within its cycle that a dependency names no lineage.
+            began = bool(events) or self.receipt and presented is None
             cycle = dict(core=outcome if began else None, in_time=None if unopened else True, state=None, warnings=[],
                          binding="issuing-lineage" if began and presented is not None else None,
                          incarnation=incarnation(READER_BACKEND) if began else None,
@@ -1352,6 +1357,25 @@ class QualificationFindingTests(Qualified):
         for family, groups in (("reader-added", 1), ("switchover", 1), ("restored-branch", 2)):
             with self.subTest(family=family):
                 self.failed({family: REFUSED}, eligible_refusals=4 * len(SEEDS) * groups, not_as_required=0)
+
+    def test_only_a_missing_receipt_can_refuse_what_the_cycle_released(self):
+        # The receipt client misses the receipt of a lost commit; no other witness or reason may differ.
+        def audited_receipts(**change):
+            def changed(group):
+                for read in group.files["app-reads"]:
+                    if read["reason"] == "RECEIPT_MISMATCH":
+                        read.update(change)
+
+            return audited(step=QUALIFICATION, callers=(RECEIPT,), seeds=SEEDS[:1], change=changed)
+
+        self.assertEqual(audited_receipts()[0], 0)
+        for change in (dict(reason="OTHER"), dict(outcome="AUTHORITY_UNKNOWN")):
+            with self.subTest(change=change):
+                status, report = audited_receipts(**change)
+                self.assertEqual((status, report["result"]), (1, "FAIL"))
+                self.assertTrue(report["inconsistencies"])
+                self.assertTrue(all("does not follow from SATISFIED of the cycle" in item
+                                    for item in report["inconsistencies"]), report["inconsistencies"][:2])
 
     def test_the_answers_of_the_witnesses_decide_nothing(self):
         # sibling-reader and the restores answer the other way round than the mechanism predicts.

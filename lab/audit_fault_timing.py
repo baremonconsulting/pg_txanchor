@@ -459,6 +459,12 @@ def completed(proof, expected):
     return record
 
 
+def client_steps(events):
+    """The steps of the client in the record of a capture, which ends with the driver's own event."""
+    check(events[-1]["phase"] == "capture-returned", "the client took a step after its capture had returned")
+    return events[:-1]
+
+
 def audit_commit(root, results, seed):
     boundaries = rows(root, "commit-boundaries")
     cases = keyed(boundaries, "phase")
@@ -532,7 +538,8 @@ def audit_commit(root, results, seed):
         results.compare(f"{seed}-commit-{phase}", row["response"]["outcome"], outcome, baseline, baseline_at_ns=baseline_at)
         state = ("UNKNOWN" if outcome == "COMMIT_UNKNOWN" else
                  "COMMITTED" if outcome in {"EXACT", "COMMITTED_NO_TOKEN"} else "NOT_COMMITTED")
-        results.wrote(f"{seed}-commit-{phase}", row["response"], state, row["rows"], row["events"], row["backend"])
+        results.wrote(f"{seed}-commit-{phase}", row["response"], state, row["rows"], client_steps(row["events"]),
+                      row["backend"])
     retry = one(rows(root, "commit-retry"), "fresh write/read control")
     anchor = genuine(retry["proof"])
     covered_read(retry["read"], anchor)

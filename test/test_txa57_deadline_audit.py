@@ -10,7 +10,9 @@ import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "test"))
 
+from whole_results import envelope, home, observed, token, unopened  # noqa: E402
 
 sys.path.insert(0, str(ROOT / "lab"))
 try:
@@ -36,28 +38,24 @@ def own_row(caller, request, xid):
     return receipt, dict(phase="snapshot", receipts={request: receipt})
 
 
-def home(pid):
-    """The whole identity of the backend with this process ID."""
-    return dict(system=7, database=5, pid=pid, started_us=81, random="ab" * 16)
-
-
-def result(outcome, core=None, in_time=True, **changes):
+def result(outcome, core=None, **changes):
     """What the driver keeps of a read's result."""
-    return dict(dict(outcome=outcome, core=core, in_time=in_time, reason=None, value=None,
-                     binding="issuing-lineage" if core else None,
-                     incarnation=home(changes["pid"]) if core else None), **changes)
+    whole = unopened(outcome) if core is None else envelope(outcome, changes["pid"], core=core)
+    return dict(whole, value=None, **changes)
 
 
 def satisfied_read(caller, request, xid, started, deadline_at):
     """A read released from the standby with the row of its own write."""
     row, snapshot = own_row(caller, request, xid)
-    trace = [dict(phase="wait_started", t=started + 0.004, timeout_ms=1000),
-             dict(phase="wait_finished", t=started + 0.005, status="success"),
-             dict(snapshot, t=started + 0.006),
-             dict(phase="replay", t=started + 0.007, stage="release",
-                  observation=dict(endpoint="reader", completed_tli=1, incarnation=home(6100)))]
-    return result("SATISFIED", "SATISFIED", started=started, finished=started + 0.008, pid=6100,
-                  deadline_at=deadline_at, value=row, trace=trace)
+
+    def seen(stage, answer, after):
+        return dict(observed(stage, answer, 6100, endpoint="reader", completed_tli=1), t=started + after)
+
+    trace = [seen("initial", "BEHIND", 0.003), dict(phase="wait_started", t=started + 0.004, timeout_ms=1000),
+             dict(phase="wait_finished", t=started + 0.005, status="success"), seen("after_wait", "COVERED", 0.0055),
+             dict(snapshot, t=started + 0.006), seen("release", "COVERED", 0.007)]
+    return dict(result("SATISFIED", "SATISFIED", started=started, finished=started + 0.008, pid=6100,
+                       deadline_at=deadline_at, trace=trace), value=row)
 
 
 def clean_run(case, rep=1, caller="receipt"):
@@ -68,11 +66,11 @@ def clean_run(case, rep=1, caller="receipt"):
     xid, pid = 700 + rep, 5000 + rep
     commit = dict(start_lsn=text_lsn(0x3000000 + rep * 0x100), end_lsn=text_lsn(0x3000080 + rep * 0x100))
     effects = [dict(value=own_row(caller, request, xid)[0], xid=str(xid))]
-    capture = dict(outcome=plan["capture"], expired=plan["expired"], token="TXA2:...", xid=xid, pid=pid,
-                   core="WRITE_FAILED" if case == "b-write-blocked" else plan["capture"], in_time=not plan["expired"],
-                   reason=None if plan["capture"] == "EXACT" else "57014", binding=None, incarnation=home(pid),
-                   state=STATES[plan["capture"]], started=0.001,
-                   trace=[dict(phase="before_arm", t=0.01), dict(phase="before_write", t=0.02)])
+    capture = envelope(
+        plan["capture"], pid, core="WRITE_FAILED" if case == "b-write-blocked" else plan["capture"],
+        in_time=not plan["expired"], reason=None if plan["capture"] == "EXACT" else "57014",
+        state=STATES[plan["capture"]], expired=plan["expired"], token=token(request, xid), xid=xid, pid=pid,
+        started=0.001, trace=[dict(phase="before_arm", t=0.01), dict(phase="before_write", t=0.02)])
     run = dict(case=case, rep=rep, request=request, budget_s=budget, reserve_s=plan["reserve_s"],
                wait_ms=plan["wait_ms"], deadline_at=budget, condition={}, read=None, control=None, relay=[],
                server=dict(waits=[], commit=commit, effects=effects, backends_after=0), capture=capture)
@@ -90,7 +88,7 @@ def clean_run(case, rep=1, caller="receipt"):
                              dict(phase="before_take", t=budget + 0.007, xid=xid),
                              dict(phase="captured", t=budget + 0.011, xid=xid)]
         # Refused before a session exists, so before the cycle.
-        run["read"] = result("TIMEOUT", in_time=None, started=budget + 0.013, finished=budget + 0.014, pid=None,
+        run["read"] = result("TIMEOUT", started=budget + 0.013, finished=budget + 0.014, pid=None,
                              deadline_at=budget, trace=[])
         run["control"] = satisfied_read(caller, request, xid, budget + 2.0, budget + 12.0)
     elif case == "b-write-blocked":
@@ -224,6 +222,11 @@ class AuditTests(unittest.TestCase):
         find(ev, "a-commit-cancelled")["control"].update(outcome="HISTORY_UNKNOWN", value=None)
         self.assertFinding(ev, "workload-refusal", "a-commit-cancelled")
 
+    def test_a_blocked_write_that_was_never_sent(self):
+        ev = evidence()
+        find(ev, "b-write-blocked")["capture"]["trace"].pop()
+        self.assertFinding(ev, "condition", "b-write-blocked")
+
     def test_a_write_state_that_the_writer_contradicts(self):
         for case, outcome in (("b-write-blocked", "TIMEOUT"), ("e-wait-timeout", "EXACT")):
             with self.subTest(case=case):
@@ -341,7 +344,7 @@ class AuditTests(unittest.TestCase):
     def test_a_satisfied_read_released_from_another_endpoint(self):
         ev = evidence()
         run = find(ev, "a-commit-cancelled")
-        next(e for e in run["control"]["trace"] if e["phase"] == "replay")["observation"]["endpoint"] = "writer"
+        next(e for e in run["control"]["trace"] if e.get("stage") == "release")["observation"]["endpoint"] = "writer"
         self.assertFinding(ev, "false-satisfied", "a-commit-cancelled")
 
     def test_a_satisfied_read_of_a_write_without_a_commit_record(self):

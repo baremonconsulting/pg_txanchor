@@ -18,33 +18,45 @@ SNAPSHOTS = dict(receipt=dict(phase="snapshot", receipts={"r-1": RECEIPT}),
                  application=dict(phase="application_snapshot", rows=ROWS))
 VALUES = dict(receipt=RECEIPT, application=ROWS)
 WRITING = ("before_arm", "before_write", "before_commit", "committed", "before_take", "captured")
+TOKEN = "TXA1:v2:exact:7:5:1:700:0/10:0/20:9:" + "0" * 32 + ":r-1"
 
 
-def observed(incarnation=HOME):
-    return dict(phase="replay", stage="initial", observation=dict(incarnation=incarnation))
+def observed(stage="initial", answer="COVERED", incarnation=HOME):
+    return dict(phase="replay", stage=stage, local_outcome=answer, observation=dict(incarnation=incarnation))
 
 
 def read(caller="receipt", **changes):
-    row = dict(request="r-1", outcome="SATISFIED", core="SATISFIED", reason=None, in_time=True, incarnation=HOME,
-               binding="issuing-lineage", value=VALUES[caller], trace=[observed(), SNAPSHOTS[caller], observed()])
+    row = dict(request="r-1", outcome="SATISFIED", core="SATISFIED", reason=None, state=None, in_time=True,
+               incarnation=HOME, binding="issuing-lineage", warnings=[], value=VALUES[caller],
+               trace=[observed(), SNAPSHOTS[caller], observed("release")])
     return dict(row, **changes)
 
 
+FOUND_DIVERGED = [observed(answer="HISTORY_UNKNOWN"), dict(phase="preliminary", verdict="DIVERGED")]
+
+
 def refused(outcome, **changes):
-    return read(**dict(dict(outcome=outcome, core=outcome, value=None), **changes))
+    trace = dict(trace=FOUND_DIVERGED) if changes.get("core", outcome) == "DIVERGED" else {}
+    return read(**dict(dict(outcome=outcome, core=outcome, value=None, reason="WHY", **trace), **changes))
 
 
 def not_served(outcome, **changes):
     """A request that was refused before its cycle began."""
-    return refused(outcome, **dict(dict(core=None, in_time=None, binding=None, incarnation=None, trace=[]), **changes))
+    return refused(outcome, **dict(dict(core=None, binding=None, incarnation=None, trace=[]), **changes))
+
+
+def step(name):
+    known = {} if name in WRITING[:2] else dict(xid=700)
+    return dict(phase=name, request="r-1", **known)
 
 
 def written(outcome, state, steps=None, **changes):
     """A write whose cycle took the first `steps` observed steps."""
     default = {"NOT_STARTED": 0, "NOT_COMMITTED": 2, "UNKNOWN": 3}.get(state, 6)
     row = dict(request="r-1", outcome=outcome, core=outcome, state=state, in_time=True, incarnation=HOME,
-               token="TXA1" if outcome == "EXACT" else None, reason=None if outcome == "EXACT" else "WHY",
-               trace=[dict(phase=name) for name in WRITING[:default if steps is None else steps]])
+               binding="issuing-lineage", warnings=[], token=TOKEN if outcome == "EXACT" else None,
+               reason=None if outcome == "EXACT" else "WHY",
+               trace=[step(name) for name in WRITING[:default if steps is None else steps]])
     return dict(row, **changes)
 
 
@@ -57,17 +69,23 @@ def codes(findings):
 
 
 def of_read(row, **options):
-    return core.read_findings(row, row["trace"], **options)
+    """A row that came late belongs to a suite with near deadlines."""
+    return core.read_findings(row, row["trace"], **dict(dict(timed=not row.get("in_time")), **options))
 
 
 def of_write(row, effects, **options):
-    return core.write_findings(row, row["trace"], effects, **options)
+    return core.write_findings(row, row["trace"], effects, **dict(dict(timed=not row.get("in_time")), **options))
 
 
 class ReadTests(unittest.TestCase):
     def test_a_result_that_follows_from_its_cycle_has_no_finding(self):
-        for row in (read(), read("application"), refused("DIVERGED"), refused("TIMEOUT", in_time=False),
-                    not_served("REJECTED"), not_served("INVALID_TOKEN", in_time=True),
+        waited = [observed(answer="BEHIND"), observed("after_wait"), SNAPSHOTS["receipt"], observed("release")]
+        for row in (read(), read("application"), read(trace=waited), refused("DIVERGED"),
+                    refused("DIVERGED", trace=[observed(answer="BEHIND"), observed("after_wait", "HISTORY_UNKNOWN"),
+                                               dict(phase="preliminary")]),
+                    refused("TIMEOUT", in_time=False), not_served("REJECTED"), not_served("INVALID_TOKEN"),
+                    not_served("AUTHORITY_UNKNOWN", in_time=None),
+                    refused("UNSUPPORTED:READER_ROLE", reason="READER_ROLE"),
                     refused("TIMEOUT", core="SATISFIED", in_time=False)):
             with self.subTest(row=row["outcome"], core=row["core"]):
                 self.assertEqual([], of_read(row))
@@ -81,6 +99,8 @@ class ReadTests(unittest.TestCase):
         for decided in ("BEHIND", "TOPOLOGY_CHANGED"):
             with self.subTest(core=decided):
                 self.assertEqual(["core-differs"], codes(of_read(read(core=decided))))
+        # A workload may refuse the rows.  It cannot say that the write is lost.
+        self.assertEqual(["core-differs"], codes(of_read(read(outcome="DIVERGED", value=None))))
 
     def test_a_cycle_that_ran_has_a_decision(self):
         """A client that loses the decision of its cycle would hide a refusal by the workload alone."""
@@ -92,7 +112,7 @@ class ReadTests(unittest.TestCase):
     def test_steps_that_are_missing_from_the_evidence_are_a_finding(self):
         """A suite says that it keeps none.  Evidence that lost them cannot pass for such a suite."""
         for outcome in ("SATISFIED", "TOPOLOGY_CHANGED"):
-            for trace in (None, {}, "replay"):
+            for trace in (None, {}, "replay", []):
                 with self.subTest(outcome=outcome, trace=trace):
                     self.assertEqual(["no-trace"], codes(of_read(read(outcome=outcome, core=outcome, value=None,
                                                                       trace=trace))))
@@ -105,14 +125,59 @@ class ReadTests(unittest.TestCase):
             self.assertEqual(["no-trace"], codes(of_write(row, effects)))
             self.assertEqual(["no-trace"], codes(of_write(row, effects, state=state)))
 
+    def test_a_decision_follows_from_the_observations_of_its_cycle(self):
+        """What a node answered about the dependency decides, and in the right order."""
+        row, release, unknown = SNAPSHOTS["receipt"], observed("release"), "HISTORY_UNKNOWN"
+        for trace in ([row], [observed(), row], [row, release], [observed(answer="BEHIND"), row, release],
+                      [observed(answer=unknown), row, release], [observed(), row, observed("release", "BEHIND")],
+                      [observed(), row, observed("release", None)], [observed(answer=None), row, release],
+                      [observed(answer="BEHIND"), observed("after_wait", "BEHIND"), row, release]):
+            for changes in ({}, dict(outcome="TIMEOUT", value=None, in_time=False)):
+                with self.subTest(trace=trace, **changes):
+                    self.assertEqual(["steps-differ"], codes(of_read(read(trace=trace, **changes))))
+        for trace in ([observed()], [observed(), dict(phase="preliminary")], [observed(answer=unknown)],
+                      [observed(answer=unknown), observed("after_wait"), dict(phase="preliminary")],
+                      [dict(phase="preliminary")]):
+            with self.subTest(trace=trace):
+                self.assertEqual(["steps-differ"], codes(of_read(refused("DIVERGED", trace=trace))))
+
+    def test_every_result_carries_the_whole_envelope(self):
+        for name in core.ENVELOPE:
+            for row, findings in ((read(), of_read), (written("EXACT", "COMMITTED"), lambda row, **options: of_write(
+                    row, [effect()], **options))):
+                del row[name]
+                with self.subTest(missing=name):
+                    self.assertEqual(["no-envelope"], codes(findings(row))[:1])
+
+    def test_an_outcome_outside_the_contract_is_a_finding(self):
+        for changes in (dict(outcome=None), dict(outcome="FINE"), dict(outcome="FINE", core="FINE"), dict(core="FINE"),
+                        dict(outcome="EXACT", core="EXACT"), dict(outcome="WRITE_FAILED:X", core="WRITE_FAILED:X")):
+            with self.subTest(**changes):
+                self.assertIn("unknown-outcome", codes(of_read(dict(refused("BEHIND"), **changes))))
+        for outcome in ("SATISFIED", "DIVERGED", "BEHIND", "FINE"):
+            with self.subTest(outcome=outcome):
+                self.assertIn("unknown-outcome", codes(of_write(written(outcome, "NOT_COMMITTED"), [])))
+
+    def test_a_refusal_that_the_client_makes_itself_says_why(self):
+        for outcome in ("CANCELLED", "REJECTED"):
+            self.assertEqual(["no-reason"], codes(of_read(refused(outcome, reason=None))))
+
     def test_a_late_result_must_be_a_timeout(self):
         self.assertEqual(["core-differs"], codes(of_read(read(in_time=False))))
         self.assertEqual(["core-differs"], codes(of_read(refused("DIVERGED", in_time=False))))
+
+    def test_a_suite_without_near_deadlines_has_no_late_result(self):
+        for row in (refused("TIMEOUT", in_time=False), not_served("REJECTED", in_time=False)):
+            self.assertEqual(["in-time-untrue"], codes(of_read(row, timed=False)))
+        for row, effects in ((written("EXACT", "COMMITTED", in_time=False), [effect()]),
+                             (written("TIMEOUT", "NOT_COMMITTED", in_time=False), [])):
+            self.assertEqual(["in-time-untrue"], codes(of_write(row, effects, timed=False)))
 
     def test_a_result_of_a_cycle_says_whether_it_was_in_time(self):
         for value in (None, "yes", 1):
             with self.subTest(in_time=value):
                 self.assertIn("no-deadline", codes(of_read(refused("TIMEOUT", in_time=value))))
+                self.assertIn("no-deadline", codes(of_write(written("EXACT", "COMMITTED", in_time=value), [effect()])))
 
     def test_a_refusal_carries_no_value(self):
         self.assertEqual(["value-with-refusal"], codes(of_read(refused("BEHIND", value=RECEIPT))))
@@ -125,17 +190,8 @@ class ReadTests(unittest.TestCase):
                 self.assertEqual([], of_read(read(binding=binding), bound=False))
 
     def test_a_cycle_that_refused_a_dependency_for_its_missing_lineage_had_nothing_to_bind(self):
-        self.assertEqual([], of_read(refused("INVALID_TOKEN", reason="BINDING", binding=None)))
+        self.assertEqual([], of_read(refused("INVALID_TOKEN", reason="BINDING", binding=None, trace=[])))
         self.assertEqual(["unbound-read"], codes(of_read(refused("AUTHORITY_UNKNOWN", binding=None))))
-
-    def test_missing_evidence_is_a_finding(self):
-        for row in (read(), refused("TOPOLOGY_CHANGED")):
-            with self.subTest(outcome=row["outcome"]):
-                del row["core"]
-                self.assertEqual(["no-decision"], codes(of_read(row)))
-        row = written("WRITE_FAILED", "NOT_COMMITTED")
-        del row["state"]
-        self.assertEqual(["no-state"], codes(of_write(row, [])))
 
 
 class LeaseTests(unittest.TestCase):
@@ -144,7 +200,7 @@ class LeaseTests(unittest.TestCase):
     def both(self, expected, incarnation, trace=None, **options):
         for row, findings in ((read(), of_read), (written("EXACT", "COMMITTED"), lambda row, **options: of_write(
                 row, [effect()], **options))):
-            row = dict(row, incarnation=incarnation, trace=row["trace"] + (trace or []))
+            row = dict(row, incarnation=incarnation, trace=(trace or []) + row["trace"])
             with self.subTest(outcome=row["outcome"], incarnation=incarnation):
                 self.assertEqual(expected, codes(findings(row, **options)))
 
@@ -155,8 +211,8 @@ class LeaseTests(unittest.TestCase):
 
     def test_an_observation_of_another_backend_is_a_finding(self):
         for other in (dict(HOME, random="cd" * 16), dict(HOME, started_us=82), dict(HOME, pid=1), None):
-            self.both(["foreign-observation"], HOME, [observed(other)])
-        self.both(["foreign-observation"], HOME, [dict(phase="replay", observation={})])
+            self.both(["foreign-observation"], HOME, [dict(phase="other", observation=dict(incarnation=other))])
+        self.both(["foreign-observation"], HOME, [dict(phase="other", observation={})])
 
     def test_the_backend_of_the_suites_own_evidence_is_the_recorded_one(self):
         self.both([], HOME, backend=4242)
@@ -167,8 +223,8 @@ class OwnWriteTests(unittest.TestCase):
     def test_the_value_of_the_requests_own_write_has_no_finding(self):
         for caller in ("receipt", "application"):
             with self.subTest(caller=caller):
-                row = read(caller)
-                self.assertEqual([], core.own_write_findings(row, row["trace"], [effect(caller)], 700))
+                for row in (read(caller), read(caller, token=TOKEN)):
+                    self.assertEqual([], core.own_write_findings(row, row["trace"], [effect(caller)], 700))
 
     def test_a_transaction_id_is_compared_without_its_epoch(self):
         # A row carries the low 32 bits of the ID of the transaction that wrote it.
@@ -188,6 +244,10 @@ class OwnWriteTests(unittest.TestCase):
                     ("two rows on the writer", read(caller), [effect(caller)] * 2, 700),
                     ("another value on the writer", read(caller), [dict(effect(caller), value=other)], 700),
                     ("another transaction", read(caller), [effect(caller)], 701),
+                    ("a dependency on another transaction", read(caller, token=TOKEN.replace(":700:", ":701:")),
+                     [effect(caller)], 700),
+                    ("a dependency of another request", read(caller, token=TOKEN[:-1] + "2"), [effect(caller)], 700),
+                    ("no dependency", read(caller, token=None), [effect(caller)], 700),
                     ("no transaction", read(caller), [effect(caller)], None)):
                 with self.subTest(caller=caller, name=name):
                     self.assertEqual(["false-satisfied"], codes(core.own_write_findings(
@@ -211,6 +271,13 @@ class WriteTests(unittest.TestCase):
                              (written("AUTHORITY_UNKNOWN", None, 0, core=None, in_time=None, incarnation=None), [])):
             with self.subTest(outcome=row["outcome"], state=row["state"], trace=len(row["trace"])):
                 self.assertEqual([], of_write(row, effects))
+
+    def test_a_decision_of_a_late_write_agrees_with_its_state(self):
+        """The outcome became TIMEOUT.  What the cycle had decided still says whether it committed."""
+        for decided in ("EXACT", "COMMITTED_NO_TOKEN", "COMMIT_UNKNOWN"):
+            with self.subTest(core=decided):
+                self.assertEqual(["state-differs"], codes(of_write(
+                    written("TIMEOUT", "NOT_COMMITTED", core=decided, in_time=False), [])))
 
     def test_a_state_that_the_writer_contradicts_is_a_finding(self):
         for row, effects in ((written("EXACT", "COMMITTED"), []), (written("EXACT", "COMMITTED"), [effect()] * 2),
@@ -290,6 +357,27 @@ class WriteTests(unittest.TestCase):
             written("COMMITTED_NO_TOKEN", "COMMITTED", token="TXA1"), [effect()])))
         self.assertEqual(["token-differs"], codes(of_write(
             written("EXACT", "COMMITTED", token=None), [effect()])))
+
+    def test_a_token_is_about_the_write_of_its_cycle(self):
+        for name, token in (("another cluster", TOKEN.replace(":7:", ":8:")),
+                            ("another database", TOKEN.replace(":5:", ":6:")),
+                            ("another transaction", TOKEN.replace(":700:", ":701:")),
+                            ("another request", TOKEN[:-1] + "2"), ("no token", "TXA1")):
+            for changes in ({}, dict(trace=core.UNTRACED)):
+                if name == "another transaction" and changes:
+                    continue  # only the steps know the transaction
+                with self.subTest(name=name, **changes):
+                    self.assertEqual({"token-differs"}, set(codes(of_write(
+                        written("EXACT", "COMMITTED", token=token, **changes), [effect()]))))
+        # A client that does not ask for the transaction ID has nothing to compare.
+        trace = [dict(item, xid=None) for item in written("EXACT", "COMMITTED")["trace"]]
+        self.assertEqual([], of_write(written("EXACT", "COMMITTED", trace=trace), [effect()]))
+
+    def test_a_token_was_delivered_and_bound_to_its_lineage(self):
+        self.assertEqual(["no-delivery"], codes(of_write(written("EXACT", "COMMITTED", 5), [effect()])))
+        for binding in (None, "none"):
+            self.assertEqual(["unbound-write"], codes(of_write(
+                written("EXACT", "COMMITTED", binding=binding), [effect()])))
 
 
 class TimingTests(unittest.TestCase):

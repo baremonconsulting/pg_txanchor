@@ -16,14 +16,16 @@ from hashlib import sha256
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lab"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import audit_shared_core as audit
 import contract_sql
 import shared_core_plan as plan
+from whole_results import envelope, home, observed, token, unopened, write_step
 
 LEASED, OTHER, STRANGER = 4100, 4200, 4300
 REQUEST, KEY, XID = "case-receipt", "case-receipt", 760
-TOKEN = f"TXA1:v2:exact:7400000000000000061:5:1:{XID}:0/B00100:0/B00128:8517:e3b0:{REQUEST}"
+TOKEN = token(REQUEST, XID)
 OPERATION = f"op-{REQUEST}"
 VALUE = [REQUEST, OPERATION, XID]
 EFFECT = dict(value=VALUE, xid=str(XID))
@@ -54,11 +56,14 @@ def logged(backend, *messages, severity="LOG"):
     return "".join(lines)
 
 
-HOME = dict(system=7, database=5, pid=LEASED, started_us=81, random="ab" * 16)
-# The observed steps of a write that ended with each state.
-STEPS = dict(NOT_STARTED=(), NOT_COMMITTED=("before_arm", "before_write"),
-             UNKNOWN=("before_arm", "before_write", "before_commit"),
-             COMMITTED=("before_arm", "before_write", "before_commit", "committed", "before_take", "captured"))
+HOME = home(LEASED)
+STEPS = ("before_arm", "before_write", "before_commit", "committed", "before_take", "captured")
+# How many of these steps a write took that ended with each state.
+TAKEN = dict(NOT_STARTED=0, NOT_COMMITTED=2, UNKNOWN=3, COMMITTED=6)
+
+
+def taken(count):
+    return [write_step(name, REQUEST, XID) for name in STEPS[:count]]
 
 
 def spread(logs):
@@ -83,12 +88,11 @@ def codes(found):
 
 
 def write_row(name, **changes):
-    row = dict(case=name, caller="receipt", request=REQUEST, key=KEY, leased=LEASED, others=[], replaced=False,
-               outcome="EXACT", state="COMMITTED", reason=None, core="EXACT", token=TOKEN, effects=[EFFECT],
-               in_time=True, incarnation=HOME, commit=dict(outcome="VERIFIED", status="committed", request=REQUEST,
-                                                           xid=XID))
+    row = envelope("EXACT", LEASED, state="COMMITTED", case=name, caller="receipt", request=REQUEST, key=KEY,
+                   leased=LEASED, others=[], replaced=False, token=TOKEN, effects=[EFFECT],
+                   commit=dict(outcome="VERIFIED", status="committed", request=REQUEST, xid=XID))
     row = {**row, **changes}
-    return {"trace": [dict(phase=name) for name in STEPS[row["state"]]], **row}
+    return {"trace": taken(TAKEN[row["state"]]), **row}
 
 
 def refused_write(name, state="NOT_COMMITTED", outcome="WRITE_FAILED", effects=(), **changes):
@@ -162,10 +166,6 @@ class TrueWrites(unittest.TestCase):
         self.assertEqual(self.judged(logged(LEASED, *OPENING, *without), case="without-transaction-id"), set())
         self.assertEqual(self.judged(logged(LEASED, *OPENING, *WRITE_CYCLE), case="without-transaction-id"),
                          {"broken-chain"})
-
-    def test_an_undisturbed_write_succeeds(self):
-        row = refused_write("kept-1", state="NOT_COMMITTED")
-        self.assertEqual(judged_write(row, logged(LEASED, BEGIN, ARM)), {"undisturbed"})
 
     def test_an_unknown_statement(self):
         self.assertEqual(self.judged(logged(LEASED, *OPENING, *WRITE_CYCLE, "SELECT txanchor.capabilities()")),
@@ -430,7 +430,7 @@ class PlannedWrites(unittest.TestCase):
                         incarnation=decided and HOME,
                         replaced=name in audit.REPLACEMENTS, others=[] if name in plan.LOST_WRITES else [OTHER],
                         redeclared=name.endswith("-redeclared"),
-                        trace=[dict(phase=phase) for phase in STEPS["COMMITTED"][:reached]])
+                        trace=taken(reached))
         if outcome != "EXACT":
             row.update(token=None, commit=None)
         committed = audit.committed_writes(case(row, writer=log).statements, REQUEST, key)
@@ -438,7 +438,7 @@ class PlannedWrites(unittest.TestCase):
 
     def names(self, caller):
         """The writes that something disturbs, without the witnesses and the locked one."""
-        return sorted(plan.write_cases(caller) - plan.UNDISTURBED_WRITES - {"writer-user", "hostile-path"})
+        return sorted(set(plan.write_cases(caller)) - plan.UNDISTURBED_WRITES - {"writer-user", "hostile-path"})
 
     def test_the_log_shows_the_state_that_the_plan_expects(self):
         for caller in plan.CALLERS:
@@ -487,17 +487,17 @@ class PlannedWrites(unittest.TestCase):
 
 
 class Reads(unittest.TestCase):
-    TRACE = [dict(phase="snapshot", receipts={REQUEST: VALUE})]
+    SNAPSHOT = dict(phase="snapshot", receipts={REQUEST: VALUE})
+    TRACE = [observed("initial", "COVERED", LEASED), SNAPSHOT, observed("release", "COVERED", LEASED)]
 
     def row(self, name, **changes):
-        row = dict(case=name, caller="receipt", request=REQUEST, key=KEY, token=TOKEN, xid=XID, leased=LEASED,
-                   others=[], replaced=False, outcome="SATISFIED", core="SATISFIED", in_time=True, reason=None,
-                   state=None, binding="issuing-lineage", value=VALUE, trace=self.TRACE, effects=[EFFECT],
-                   incarnation=HOME)
+        row = envelope("SATISFIED", LEASED, case=name, caller="receipt", request=REQUEST, key=KEY, token=TOKEN,
+                       xid=XID, leased=LEASED, others=[], replaced=False, value=VALUE, trace=self.TRACE,
+                       effects=[EFFECT])
         return {**row, **changes}
 
     def refused(self, name, outcome="TOPOLOGY_CHANGED", **changes):
-        return self.row(name, **{**dict(outcome=outcome, core=outcome, value=None), **changes})
+        return self.row(name, **{**dict(outcome=outcome, core=outcome, value=None, trace=self.TRACE[:1]), **changes})
 
     def judged(self, row, log):
         found = case(row, reader=log)
@@ -538,36 +538,45 @@ class Reads(unittest.TestCase):
     def test_the_released_row_is_the_one_that_was_written(self):
         log = logged(LEASED, *OPENING, *READ_CYCLE)
         for changes in (dict(effects=[]), dict(effects=[dict(value=[REQUEST, "op-2", XID], xid=str(XID))]),
-                        dict(value=None), dict(xid=XID + 1), dict(trace=[])):
+                        dict(value=None), dict(xid=XID + 1), dict(trace=[self.TRACE[0], self.TRACE[2]])):
             with self.subTest(changes=changes):
                 self.assertEqual(self.judged(self.row("kept-1", **changes), log), {"false-satisfied"})
+        # Nor does the log show a read of another dependency.
+        self.assertEqual(self.judged(self.row("kept-1", token=token("another", XID)), log),
+                         {"false-satisfied", "broken-chain"})
 
     def test_a_dependency_of_the_designated_history_is_never_diverged(self):
         row = self.refused("another-before-snapshot", replaced=True, others=[OTHER])
         log = logged(LEASED, *OPENING, *READ_CYCLE[:2])
         self.assertEqual(self.judged(row, log), set())
-        for change in (dict(outcome="DIVERGED", core="DIVERGED"),
-                       dict(outcome="TIMEOUT", core="DIVERGED", in_time=False)):
-            self.assertEqual(self.judged({**row, **change}, log), {"false-diverged"})
+        compared = [observed("initial", "HISTORY_UNKNOWN", LEASED), dict(phase="preliminary", verdict="DIVERGED")]
+        self.assertEqual(self.judged({**row, "outcome": "DIVERGED", "core": "DIVERGED", "trace": compared}, log),
+                         {"false-diverged"})
+        # Also where the caller did not get to see it.
+        self.assertIn("false-diverged", self.judged({**row, "outcome": "TIMEOUT", "core": "DIVERGED", "in_time": False,
+                                                     "trace": compared}, log))
 
     def test_every_read_names_the_decision_of_its_cycle(self):
-        undecided = dict(core=None, binding=None, incarnation=None)
-        row, log = self.refused("reader-user", trace=[]), logged(LEASED, *OPENING, ROLE)
+        undecided = dict(core=None, binding=None, incarnation=None, trace=[])
+        began = [dict(phase="issuing_lineage", timeline=1, matched=True)]
+        row, log = self.refused("reader-user", trace=began), logged(LEASED, *OPENING, ROLE)
         self.assertEqual(self.judged(row, log), set())
         self.assertEqual(self.judged({**row, **undecided}, log), {"no-decision"})
         # A session that was replaced between two requests is refused before a cycle begins.
-        row = self.refused("another-between-requests", replaced=True, others=[OTHER], trace=[], **undecided)
+        row = self.refused("another-between-requests", replaced=True, others=[OTHER], **undecided)
         self.assertEqual(self.judged(row, logged(LEASED, *OPENING)), set())
 
     def test_a_result_of_another_backend_than_the_leased_one(self):
         log = logged(LEASED, *OPENING, *READ_CYCLE)
-        self.assertEqual(self.judged(self.row("kept-1", incarnation=dict(HOME, pid=OTHER)), log), {"other-backend"})
-        seen = dict(phase="replay", observation=dict(incarnation=dict(HOME, random="cd" * 16)))
-        self.assertEqual(self.judged(self.row("kept-1", trace=[seen, *self.TRACE]), log), {"foreign-observation"})
+        self.assertEqual(self.judged(self.row("kept-1", incarnation=dict(HOME, pid=OTHER)), log),
+                         {"other-backend", "foreign-observation"})
+        elsewhere = dict(self.TRACE[-1], observation=dict(incarnation=dict(HOME, random="cd" * 16)))
+        self.assertEqual(self.judged(self.row("kept-1", trace=[*self.TRACE[:-1], elsewhere]), log),
+                         {"foreign-observation"})
 
     def test_a_refusal_of_the_workload_alone(self):
         row = self.row("kept-1", outcome="HISTORY_UNKNOWN", reason="RECEIPT_MISMATCH", value=None)
-        self.assertEqual(self.judged(row, logged(LEASED, *OPENING, *READ_CYCLE)), {"workload-refusal", "undisturbed"})
+        self.assertEqual(self.judged(row, logged(LEASED, *OPENING, *READ_CYCLE)), {"workload-refusal"})
 
     def test_a_replacement_at_its_boundary(self):
         for boundary, last in audit.LAST_READ.items():
@@ -586,13 +595,17 @@ class Reads(unittest.TestCase):
                 self.assertEqual(self.judged({**row, "replaced": False}, log), {"replacement"})
 
     def test_a_second_request_is_refused_without_a_statement(self):
-        answer = dict(outcome="UNSUPPORTED", reason="LEASE_BUSY", core=None, incarnation=None)
+        answer = unopened("UNSUPPORTED", reason="LEASE_BUSY")
         row, log = self.row("second-request", second=[answer]), logged(LEASED, *OPENING, *READ_CYCLE)
         self.assertEqual(self.judged(row, log), set())
         self.assertEqual(self.judged(row, log + logged(LEASED, ROLE)), {"second-request", "broken-chain"})
-        for changed in ([], [{**answer, "reason": None}], [answer, {**answer, "outcome": "SATISFIED"}],
-                        [{**answer, "incarnation": HOME}]):
+        for changed in ([], [{**answer, "reason": None}], [answer, {**answer, "outcome": "CANCELLED"}]):
             self.assertEqual(self.judged({**row, "second": changed}, log), {"second-request"})
+        for change, code in ((dict(outcome="SATISFIED"), "no-decision"), (dict(incarnation=HOME), "no-decision"),
+                             (dict(value=VALUE), "value-with-refusal")):
+            self.assertIn(code, self.judged({**row, "second": [answer, {**answer, **change}]}, log))
+        del answer["in_time"]
+        self.assertEqual(self.judged({**row, "second": [answer]}, log), {"no-envelope"})
 
     def test_a_refused_role_ends_the_cycle(self):
         for name in ("role-arm", "reader-user"):
@@ -646,8 +659,8 @@ class SessionsAndEndpoints(unittest.TestCase):
         authorized = ("LOG", "connection authorized: user=a database=b application_name=c")
 
         def judged(name, *messages, node="writer", **changes):
-            row = dict(case=name, caller="receipt", target="writer", outcome="AUTHORITY_UNKNOWN", core=None,
-                       incarnation=None)
+            row = unopened("AUTHORITY_UNKNOWN", reason=plan.UNPROVED[name], case=name, caller="receipt",
+                           target="writer")
             found = case({**row, **changes}, **{node: logged(LEASED, *messages)})
             audit.audit_unproved(found)
             return codes(found)
@@ -656,8 +669,10 @@ class SessionsAndEndpoints(unittest.TestCase):
         self.assertEqual(judged("tls-skipped", received, authorized), set())
         self.assertEqual(judged("moved-address", received, node="second"), set())
         self.assertEqual(judged("other-name", received, SETTINGS), {"unproved"})
-        self.assertEqual(judged("other-name", received, outcome="SATISFIED"), {"unproved"})
-        self.assertEqual(judged("other-name", received, incarnation=HOME), {"unproved"})
+        self.assertEqual(judged("other-name", received, outcome="SATISFIED"), {"unproved", "no-decision"})
+        self.assertEqual(judged("other-name", received, incarnation=HOME), {"unproved", "no-decision"})
+        self.assertEqual(judged("other-name", received, reason="NODE_EVIDENCE"), {"unproved"})
+        self.assertEqual(judged("other-name", received, value=VALUE), {"value-with-refusal"})
         self.assertEqual(judged("other-name", received, ("LOG", "execute <unnamed>: SELECT 1")), {"unproved"})
         # The case never reached the node that it is about.
         self.assertEqual(judged("other-name"), {"other-case"})
@@ -677,9 +692,11 @@ class ExpiredWrites(unittest.TestCase):
     def row(self, name="expired-writes", **changes):
         opened = name == "expired-writes"
         requests = [f"{name}-{number}" for number in range(plan.EXPIRED)]
-        results = [dict(request=request, outcome="TIMEOUT", state=plan.EXPIRED_WRITES[name], reason="57014",
-                        core="WRITE_FAILED" if opened else None, in_time=False, incarnation=HOME if opened else None,
-                        token=None) for request in requests]
+        late = dict(state=plan.EXPIRED_WRITES[name][0], in_time=False, token=None)
+        # The server cancelled two of the statements, and the client gave up its connection behind the others.
+        reasons = ["57014"] * 2 + ["CONNECTION_LOST"] * (plan.EXPIRED - 2)
+        results = [dict(envelope("TIMEOUT", LEASED, core="WRITE_FAILED", reason=reason) if opened else
+                        unopened("TIMEOUT"), request=request, **late) for request, reason in zip(requests, reasons)]
         return {**dict(case=name, caller="receipt", requests=requests, results=results, waiting=plan.EXPIRED, left=0.4,
                        effects=[]), **changes}
 
@@ -709,9 +726,16 @@ class ExpiredWrites(unittest.TestCase):
             row["results"][7].update(fields)
             return self.judged(row, *self.ENDED)
 
-        self.assertEqual(changed(outcome="WRITE_FAILED", in_time=True), {"expired"})
+        self.assertEqual(changed(outcome="WRITE_FAILED", in_time=True), {"expired", "in-time-untrue"})
         self.assertEqual(changed(state="NOT_STARTED"), {"state-differs"})
         self.assertEqual(changed(request="another"), {"expired"})
+        self.assertEqual(changed(reason="42501"), {"expired"})
+        self.assertEqual(changed(core="COMMIT_UNKNOWN"), {"state-differs"})
+        # More statements say that they were cancelled than the server cancelled.
+        row = self.row()
+        for result in row["results"][:10]:
+            result["reason"] = "57014"
+        self.assertEqual(self.judged(row, *self.ENDED), {"expired"})
         self.assertEqual(self.judged(self.row(effects=[EFFECT]), *self.ENDED), {"state-untrue"})
         row = self.row()
         row["results"].pop()
@@ -759,9 +783,10 @@ class Topology(unittest.TestCase):
 
     def test_a_promotion_during_the_read(self):
         def during(first, last, **changes):
-            replay = dict(phase="replay", observation=dict(completed=dict(tli=first), incarnation=HOME))
+            before, after = (observed(stage, "COVERED", LEASED, completed=dict(tli=timeline))
+                             for stage, timeline in (("initial", first), ("release", last)))
             row = self.row("designated-during", own=self.FORK, designated=self.FORK,
-                           trace=[replay, *Reads.TRACE], **changes)
+                           trace=[before] if changes else [before, Reads.SNAPSHOT, after], **changes)
             row["held"]["completed"] = dict(tli=last, end=1)
             return self.judged(row)
 
@@ -778,9 +803,10 @@ class Topology(unittest.TestCase):
             return self.judged(row)
 
         def replay(timeline):
-            return dict(phase="replay", observation=dict(completed=dict(tli=timeline), incarnation=HOME))
+            stage = "initial" if timeline == 1 else "release"
+            return observed(stage, "COVERED", LEASED, completed=dict(tli=timeline))
 
-        held = next(event for event in Reads.TRACE if event["phase"] == "snapshot")
+        held = Reads.SNAPSHOT
         refused = dict(outcome="HISTORY_UNKNOWN", core="HISTORY_UNKNOWN", value=None)
         self.assertEqual(promoted(replay(1), held, replay(2), **refused), set())
         # The row was read after the promotion, or not at all, or nothing was observed after it.
@@ -837,8 +863,8 @@ class WholeRun(unittest.TestCase):
             self.add("sessions", "core-sessions", dict(session, case="kept-reads"),
                      reader=logged(LEASED, *OPENING, *READ_CYCLE * plan.REQUESTS))
             for target in ("writer", "reader"):
-                self.add("sessions", "core-unproved", dict(case="other-name", caller=caller, target=target, core=None,
-                                                           outcome="AUTHORITY_UNKNOWN", incarnation=None),
+                self.add("sessions", "core-unproved", unopened("AUTHORITY_UNKNOWN", reason="CONNECTION", target=target,
+                                                               case="other-name", caller=caller),
                          **{target: logged(LEASED, ("LOG", "connection received: host=127.0.0.1 port=1"))})
             self.add("sessions", "core-expired", ExpiredWrites().row(caller=caller),
                      writer="".join(logged(STRANGER + n, message) for n, message in enumerate(ExpiredWrites.ENDED)))
@@ -863,9 +889,12 @@ class WholeRun(unittest.TestCase):
                 (root / name / f"{kind}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in stored))
             for node, text in part["logs"].items():
                 (root / name / f"{node}.log").write_text(text)
-        small = dict(write_cases=lambda caller: {"with-transaction-id", "lost-commit"}, read_cases=lambda: {"kept-1"},
-                     witness_cases=lambda caller: {"witness-other-commits"}, UNPROVED={"other-name": "CONNECTION"},
-                     TOPOLOGY={"cascade": ("SATISFIED", None)}, EXPIRED_WRITES={"expired-writes": "NOT_COMMITTED"})
+        writes = {"with-transaction-id": plan.EXACT, "lost-commit": ("COMMIT_UNKNOWN", "UNKNOWN", "WHY")}
+        witnesses = {"witness-other-commits": ("TOPOLOGY_CHANGED", "NOT_COMMITTED", "WHY")}
+        small = dict(write_cases=lambda caller: writes, read_cases=lambda: {"kept-1": plan.RELEASED},
+                     witness_cases=lambda caller: witnesses,
+                     UNPROVED={"other-name": "CONNECTION"}, TOPOLOGY={"cascade": plan.RELEASED},
+                     EXPIRED_WRITES={"expired-writes": plan.EXPIRED_WRITES["expired-writes"]})
         output = io.StringIO()
         with contextlib.ExitStack() as stack:
             for name, value in small.items():
@@ -926,7 +955,31 @@ class WholeRun(unittest.TestCase):
         row, = self.rows("sessions", "core-writes", "witness-other-commits")
         row.update(state="UNKNOWN", outcome="COMMIT_UNKNOWN", core="COMMIT_UNKNOWN")
         code, report = self.run_audit()
-        self.assertEqual((code, {item["code"] for item in report["findings"]}), (1, {"witness", "state-differs"}))
+        self.assertEqual((code, {item["code"] for item in report["findings"]}),
+                         (1, {"witness", "state-differs", "not-planned"}))
+
+    def test_a_true_result_that_is_not_the_planned_one(self):
+        """It may be right to refuse a request, and yet the case then does not show what it is there for."""
+        def judged():
+            code, report = self.run_audit()
+            self.assertEqual((code, {item["code"] for item in report["findings"]}), (1, {"not-planned"}))
+
+        for part, kind, name, change in (
+                ("sessions", "core-writes", "lost-commit", dict(reason="NO_TOKEN")),
+                ("sessions", "core-reads", "kept-1", dict(outcome="TIMEOUT", core="TIMEOUT", value=None)),
+                ("topology", "core-topology", "cascade", dict(outcome="BEHIND", core="BEHIND", value=None))):
+            with self.subTest(name):
+                self.setUp()
+                row, = self.rows(part, kind, name)
+                row.update(change)
+                judged()
+        self.setUp()
+        row, = self.rows("sessions", "core-writes", "with-transaction-id")
+        self.parts["sessions"]["rows"]["core-writes"].remove(row)
+        ended = "ERROR", "canceling statement due to user request"
+        self.add("sessions", "core-writes", refused_write("with-transaction-id", outcome="CANCELLED", reason="57014"),
+                 writer=logged(LEASED, *OPENING, *WRITE_CYCLE[:3], ended))
+        judged()
 
     def test_an_incomplete_log(self):
         row, = self.rows("sessions", "core-reads", "kept-1")

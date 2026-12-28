@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Audit the shared-core suite from the server logs, the rows and the WAL records.
 
-The plan gives the audit the names of the cases and what each of them disturbs.  What a result claims,
-the audit judges without the client: it reads which backend ran which statement from the logs of the
-servers, and what is committed from the rows that are there once no backend of the case is left.
+The plan gives the audit the cases, what each of them disturbs and what it has to answer.  A case that
+answered otherwise does not show what it is there for, which is a finding.  Whether a result is true,
+the audit judges without the plan and without the client: it reads which backend ran which statement
+from the logs of the servers, and what is committed from the rows that are there once no backend of
+the case is left.
 
 A write that returned a token has to have run as one transaction on one backend, from BEGIN to the
 delivery of that token, and the row, its transaction and the decoded COMMIT record have to be the ones
@@ -350,7 +352,7 @@ def audit_write(case):
     row = case.row
     case.recognised("writer")
     for code, detail in write_findings(row, row["trace"], row["effects"], state=logged_state(case),
-                                       backend=row["leased"]):
+                                       backend=row["leased"], timed=row["case"] == "hostile-path"):
         case.report(code, detail)
     committed = committed_writes(case.statements, row["request"], row["key"])
     case.require(committed == len(row["effects"]), "log-and-rows",
@@ -359,8 +361,6 @@ def audit_write(case):
         exact_chain(case)
         token_record(case)
     disturbed_write(case)
-    if row["case"] in plan.UNDISTURBED_WRITES:
-        case.require(row["outcome"] == "EXACT", "undisturbed", f"{row['outcome']} without a disturbance")
 
 
 REPLACEMENTS = {f"{way}-{boundary}": boundary for way in plan.WAYS for boundary in plan.REPLACED_WRITES}
@@ -432,6 +432,9 @@ def disturbed_read(case):
         answers = [tuple(answer[name] for name in ("outcome", "reason", "core", "incarnation"))
                    for answer in row["second"]]
         case.require(answers and all(answer == busy for answer in answers), "second-request", f"{answers}")
+        for answer in row["second"]:
+            for code, detail in read_findings(answer, []):
+                case.report(code, f"the second request: {detail}")
         case.require(own == list(READ_CHAIN), "second-request", f"the leased backend ran {own}")
     elif name == f"role-{plan.SWITCH}":
         case.require(row["membership"] == dict(switch=True, inherit=False), "other-case", f"{row['membership']}")
@@ -439,8 +442,6 @@ def disturbed_read(case):
         case.require(own == ["role"] and row["outcome"] != "SATISFIED", "refused-role", f"the session ran {own}")
     elif name in plan.ENVIRONMENTS:
         other_settings(case, {**plan.LOGIN_SETTINGS, **plan.READER_SETTINGS})
-    if name in plan.UNDISTURBED_READS:
-        case.require(row["outcome"] == "SATISFIED", "undisturbed", f"{row['outcome']} without a disturbance")
 
 
 # --- sessions and endpoints ------------------------------------------------------------------------------
@@ -462,8 +463,11 @@ def audit_session(case):
 def audit_unproved(case):
     """The node was reached and received nothing."""
     row = case.row
-    case.require((row["outcome"], row["core"], row["incarnation"]) == ("AUTHORITY_UNKNOWN", None, None), "unproved",
-                 f"{row['outcome']}")
+    case.require((row["outcome"], row["reason"], row["core"], row["incarnation"]) ==
+                 ("AUTHORITY_UNKNOWN", plan.UNPROVED[row["case"]], None, None), "unproved",
+                 f"{row['outcome']} {row['reason']}")
+    for code, detail in read_findings(row, []):
+        case.report(code, detail)
     case.require(not case.statements and not case.extended, "unproved",
                  f"the server ran {[item.text for item in case.statements] or case.extended}")
     node = REACHED.get(row["case"], row["target"])
@@ -476,7 +480,7 @@ def audit_unproved(case):
 
 def audit_expired(case):
     """Many writes behind one lock: each ended at its deadline, and the server ended every backend."""
-    row, state = case.row, plan.EXPIRED_WRITES[case.row["case"]]
+    row, (state, reasons) = case.row, plan.EXPIRED_WRITES[case.row["case"]]
     results = row["results"]
     case.require([result["request"] for result in results] == row["requests"] and
                  len(set(row["requests"])) == plan.EXPIRED and
@@ -485,10 +489,14 @@ def audit_expired(case):
     # The driver opens and ends each session inside one call.  A write that never got one took no step.
     trace = [] if state == "NOT_STARTED" else UNTRACED
     for result in results:
-        for code, detail in write_findings(result, trace, row["effects"], state=state):
+        for code, detail in write_findings(result, trace, row["effects"], state=state, timed=True):
             case.report(code, f"{result['request']}: {detail}")
+        case.require(result["in_time"] is False, "in-time-untrue", f"{result['request']} says {result['in_time']}")
     case.require(row["waiting"] == plan.EXPIRED, "other-case", f"{row['waiting']} backends waited for the lock")
     ended = Counter({backend: message.partition(" at character ")[0] for backend, message in case.errors}.values())
+    named = Counter(result["reason"] for result in results)
+    case.require(set(named) <= reasons and named["57014"] <= ended[CANCELLED], "expired",
+                 f"the results name {dict(named)}, the server ended the backends with {dict(ended)}")
     case.require(ended[LOST] and ended[LOST] + ended[CANCELLED] == ended.total() == plan.EXPIRED, "other-case",
                  f"the server ended the backends with {dict(ended)}")
     case.require(row["left"] <= GONE_SECONDS, "backends-left", f"backends stayed for {row['left']} s")
@@ -529,8 +537,6 @@ def audit_topology(case):
                  for event in row["trace"] if event["phase"] in ("replay", "snapshot", "application_snapshot")]
         case.require(steps[-2:] == ["row", 2] and set(steps[:-2]) == {1}, "other-case",
                      f"the promotion was not between the read and its release: {steps}")
-    if plan.TOPOLOGY.get(name, (None,))[0] == "SATISFIED":
-        case.require(row["outcome"] == "SATISFIED", "undisturbed", f"{row['outcome']} without a disturbance")
     return present
 
 
@@ -562,6 +568,12 @@ def both(found):
     return {(name, caller) for caller in plan.CALLERS for name in found}
 
 
+def as_planned(case, planned, fields=("outcome", "reason")):
+    """A true result of a case that answered something else shows not what the case is there for."""
+    answered = tuple(case.row[name] for name in fields)
+    case.require(answered == planned[case.row["caller"]][case.row["case"]], "not-planned", f"{answered}")
+
+
 def audit(root, manifest):
     source_hash = hashlib.sha256(manifest.read_bytes()).hexdigest()
     result = read_json(root / "result.json")
@@ -573,8 +585,9 @@ def audit(root, manifest):
     topology = load(root / "topology", source_hash, ("core-topology",), binaries)["core-topology"]
     writes, reads = sessions["core-writes"], sessions["core-reads"]
     witnesses = {(name, caller) for caller in plan.CALLERS for name in plan.witness_cases(caller)}
-    planned = {(name, caller) for caller in plan.CALLERS for name in plan.write_cases(caller)}
-    complete(names(writes), planned | witnesses, "writes")
+    planned = {caller: {**plan.write_cases(caller), **plan.witness_cases(caller)} for caller in plan.CALLERS}
+    read_plan = {caller: {**plan.read_cases(), **plan.topology_cases(caller)} for caller in plan.CALLERS}
+    complete(names(writes), {(name, caller) for caller, cases in planned.items() for name in cases}, "writes")
     complete(names(reads), both(plan.read_cases()), "reads")
     complete(names(sessions["core-sessions"]), both(plan.KEPT), "sessions")
     complete([(*name, case.row["target"]) for name, case in zip(names(sessions["core-unproved"]),
@@ -585,6 +598,7 @@ def audit(root, manifest):
 
     for case in writes:
         audit_write(case)
+        as_planned(case, planned, ("outcome", "state", "reason"))
     for case in reads:
         audit_read(case, "reader", case.row["effects"])
         disturbed_read(case)
@@ -596,6 +610,8 @@ def audit(root, manifest):
         audit_expired(case)
     for case in topology:
         audit_topology(case)
+    for case in (*reads, *topology):
+        as_planned(case, read_plan)
 
     findings, shown = [], []
     for case in (*writes, *reads, *sessions["core-sessions"], *sessions["core-unproved"], *sessions["core-expired"],

@@ -264,9 +264,9 @@ class Sessions:
                 require(time.monotonic() < stop, f"backends of the case are still there: {backends}")
                 time.sleep(0.002)
 
-    def capture(self, caller, case, expected, during=None, *, request=None, transport="direct", session=None,
-                deadline=None, group, keep=None, **options):
-        """One write and what the writer holds for it afterwards.
+    def capture(self, caller, case, during=None, *, request=None, transport="direct", session=None, deadline=None,
+                group, keep=None, **options):
+        """One write of the plan and what the writer holds for it afterwards.
 
         `during(session, row, after)` disturbs the cycle; what it leaves in `after` is closed once the
         session has ended.  With `session` the write shares a session with others.  `keep` is kept with
@@ -295,7 +295,8 @@ class Sessions:
                         cycle(own)
             self.ended([row["leased"], *row["others"]] if session is None else row["others"])
             self.examine(caller, row)
-        compare(self.differences, row, expected, (row["outcome"], row["state"], row["reason"]))
+        planned = {**plan.write_cases(caller.name), **plan.witness_cases(caller.name)}
+        compare(self.differences, row, planned[case], (row["outcome"], row["state"], row["reason"]))
         return result_of(row)
 
     def examine(self, caller, row):
@@ -307,9 +308,9 @@ class Sessions:
             row["commit"] = dict(asdict(record_verified(observer, anchor)), xid=anchor.xid, request=anchor.request,
                                  status=value(observer, "SELECT pg_xact_status(%s::xid8)", str(anchor.xid)))
 
-    def read(self, caller, case, expected, dependency, during=None, *, node=None, transport="direct", session=None,
-             group, keep=None, **options):
-        """One read of a dependency, and what the writer holds for the request that issued it."""
+    def read(self, caller, case, dependency, during=None, *, node=None, transport="direct", session=None, group,
+             keep=None, **options):
+        """One read of the plan, and what the writer holds for the request that issued its dependency."""
         node, (request, captured) = node or self.reader, dependency
         with self.fixture.recorded("core-reads", group=group, case=case, caller=caller.name, request=request,
                                    key=caller.key(request), token=caller.token(captured), transport=transport,
@@ -330,7 +331,7 @@ class Sessions:
                         cycle(own)
             row["effects"] = caller.effects(self.observers[self.writer.name], request)
             row["xid"] = parse_exact_token(caller.token(captured)).xid
-        compare(self.differences, row, expected, (row["outcome"], row["reason"]))
+        compare(self.differences, row, plan.read_cases()[case], (row["outcome"], row["reason"]))
 
     def dependency(self, caller, request):
         """A dependency that the reader has replayed."""
@@ -428,13 +429,13 @@ def replaced(run):
     """The adapter notices every replacement before it sends the next statement."""
     for caller in run.callers:
         for way in plan.WAYS:
-            for boundary, (phase, expected) in plan.REPLACED_WRITES.items():
+            for boundary, (phase, _) in plan.REPLACED_WRITES.items():
                 def during(session, row, after):
                     def replace():
                         run.replace(session, row, after, way)
                     replace() if phase is None else at(session, phase, replace)
 
-                run.capture(caller, f"{way}-{boundary}", expected, during, group="replaced")
+                run.capture(caller, f"{way}-{boundary}", during, group="replaced")
         dependency = run.dependency(caller, f"replaced-reads-{caller.name}")
         for way in plan.WAYS:
             for boundary, phase in plan.REPLACED_READS.items():
@@ -444,8 +445,7 @@ def replaced(run):
                     phase_of = caller.snapshot if phase == "snapshot" else phase
                     replace() if phase is None else at(session, phase_of, replace)
 
-                run.read(caller, f"{way}-{boundary}", ("TOPOLOGY_CHANGED", "CONNECTION"), dependency, during,
-                         group="replaced")
+                run.read(caller, f"{way}-{boundary}", dependency, during, group="replaced")
 
 
 def exchanged(run):
@@ -455,8 +455,7 @@ def exchanged(run):
         caller.renew(make=RelayedClient, ports=ports)
         statements = write_statements(caller)
         for case, swap in {**plan.SWAPPED_WRITES, **plan.WITNESSES}.items():
-            expected = getattr(swap, caller.name)
-            if expected is None:
+            if getattr(swap, caller.name) is None:
                 continue
 
             def during(session, row, after):
@@ -474,21 +473,21 @@ def exchanged(run):
                              lost=swap.lost and statements[swap.lost])
                 row["exchanged"] = True
 
-            run.capture(caller, case, expected, during, transport="relay", **swap.options,
+            run.capture(caller, case, during, transport="relay", **swap.options,
                         group="witness" if case in plan.WITNESSES else "exchanged")
-        for case, (statement, expected) in plan.LOST_WRITES.items():
+        for case, (statement, _) in plan.LOST_WRITES.items():
             def during(session, row, after):
                 link = run.relay.link(session._connection)
                 run.relay.before(link, statements[statement], lambda _: run.relay.lose_answer(link))
 
-            run.capture(caller, case, expected, during, transport="relay", group="lost")
+            run.capture(caller, case, during, transport="relay", group="lost")
         exchanged_reads(run, caller, read_statements(caller))
         caller.renew()
 
 
 def exchanged_reads(run, caller, statements):
     dependency = run.dependency(caller, f"moved-reads-{caller.name}")
-    for name, (statement, skip, expected) in plan.SWAPPED_READS.items():
+    for name, (statement, skip, _) in plan.SWAPPED_READS.items():
         waits, options = name in plan.WAITING, {}
         if waits:
             # The reader is behind, so the cycle has to wait.
@@ -504,7 +503,7 @@ def exchanged_reads(run, caller, statements):
             if waits and name not in plan.ELSEWHERE:
                 at(session, "wait_started", lambda: resume_soon(run, after))
 
-        run.read(caller, f"moved-{name}", expected, dependency, during, transport="relay", group="exchanged", **options)
+        run.read(caller, f"moved-{name}", dependency, during, transport="relay", group="exchanged", **options)
         if waits:
             run.fixture.resume(run.reader)
             run.fixture.await_replay(run.reader, parse_exact_token(caller.token(dependency[1])).end)
@@ -513,8 +512,7 @@ def exchanged_reads(run, caller, statements):
         link = run.relay.link(session._connection)
         run.relay.before(link, statements["read"], lambda _: run.relay.lose_answer(link))
 
-    run.read(caller, "lost-read", ("TOPOLOGY_CHANGED", "CONNECTION_LOST"), dependency, during, transport="relay",
-             group="lost")
+    run.read(caller, "lost-read", dependency, during, transport="relay", group="lost")
 
 
 def resume_soon(run, after):
@@ -575,7 +573,7 @@ def second_request(run):
 
             at(session, "pre_snapshot", ask)
 
-        run.read(caller, "second-request", ("SATISFIED", None), dependency, during, group="kept")
+        run.read(caller, "second-request", dependency, during, group="kept")
 
 
 def loaded(run, *cases):
@@ -597,7 +595,7 @@ def loaded(run, *cases):
                     f"{case}: arm in a first block answered {answer}")
             if case in EXTENDED:
                 caller.renew(make=EXTENDED[case])
-            run.capture(caller, f"load-{case}", plan.EXACT, group="loaded", keep=dict(first_block=answer))
+            run.capture(caller, f"load-{case}", group="loaded", keep=dict(first_block=answer))
             if case == "session-preload":
                 query(observer, f"ALTER ROLE {caller.user} RESET session_preload_libraries")
             if case in EXTENDED:
@@ -612,22 +610,21 @@ def kept(run):
             with caller.client.open(writer=True) as session:
                 row["leased"] = session._identity[2]
                 for number in range(plan.REQUESTS):
-                    run.capture(caller, f"kept-{number}", plan.EXACT, session=session, group="kept")
+                    run.capture(caller, f"kept-{number}", session=session, group="kept")
         dependency = run.dependency(caller, f"kept-reads-{caller.name}")
         with fixture.recorded("core-sessions", case="kept-reads", caller=caller.name, requests=plan.REQUESTS) as row:
             with caller.client.open(run.reader.name) as session:
                 row["leased"] = session._identity[2]
                 for number in range(plan.REQUESTS):
-                    run.read(caller, f"kept-{number}", ("SATISFIED", None), dependency, session=session, group="kept")
+                    run.read(caller, f"kept-{number}", dependency, session=session, group="kept")
         # The same request again, after its first row is gone: the token of the second transaction.
         request = f"without-transaction-id-{caller.name}"
-        run.capture(caller, "with-transaction-id", plan.EXACT, request=request, group="kept")
+        run.capture(caller, "with-transaction-id", request=request, group="kept")
         caller.forget(observer, request)
-        run.capture(caller, "without-transaction-id", plan.EXACT, request=request, group="kept",
-                    read_transaction_id=False)
+        run.capture(caller, "without-transaction-id", request=request, group="kept", read_transaction_id=False)
         for number in range(plan.AFTER_CHECKPOINT):
             query(observer, "CHECKPOINT")
-            run.capture(caller, f"after-checkpoint-{number}", plan.EXACT, group="kept")
+            run.capture(caller, f"after-checkpoint-{number}", group="kept")
 
 
 def changed_users(run):
@@ -648,15 +645,15 @@ def changed_users(run):
         for case, user in (("writer-user-able", plan.ABLE_USER), ("writer-user", OTHER_USER)):
             with caller.client.open(writer=True) as session:
                 # From this write the session keeps what the backend said about the login itself.
-                run.capture(caller, f"{case}-before", plan.EXACT, session=session, group="roles")
+                run.capture(caller, f"{case}-before", session=session, group="roles")
                 query(session._connection, f"SET ROLE {user}")
-                run.capture(caller, case, plan.USERS[case], session=session, group="roles",
+                run.capture(caller, case, session=session, group="roles",
                             keep=dict(user=value(session._connection, "SELECT current_user")))
         dependency = run.dependency(caller, f"reader-user-{caller.name}")
         with caller.client.open(run.reader.name) as session:
-            run.read(caller, "reader-user-before", ("SATISFIED", None), dependency, session=session, group="roles")
+            run.read(caller, "reader-user-before", dependency, session=session, group="roles")
             query(session._connection, f"SET ROLE {OTHER_USER}")
-            run.read(caller, "reader-user", plan.USERS["reader-user"], dependency, session=session, group="roles")
+            run.read(caller, "reader-user", dependency, session=session, group="roles")
 
 
 def changed_privileges(run):
@@ -682,14 +679,14 @@ def changed_privileges(run):
                                 f"REVOKE {plan.ABLE_USER} FROM {caller.reader_user}")
         dependency = run.dependency(caller, f"roles-{caller.name}")
         with caller.client.open(run.reader.name) as session:
-            for case, expected in plan.ROLES.items():
-                run.read(caller, f"before-{case}", ("SATISFIED", None), dependency, session=session, group="roles")
+            for case in plan.ROLES:
+                run.read(caller, f"before-{case}", dependency, session=session, group="roles")
                 granted, revoked = changes[case]
                 change(granted)
                 switch, inherit = query(run.observers[run.reader.name], MEMBERSHIP_SQL, caller.reader_user,
                                         plan.ABLE_USER, caller.reader_user, plan.ABLE_USER)[0]
-                run.read(caller, f"role-{case}", (expected, expected.partition(":")[2] or None), dependency,
-                         session=session, group="roles", keep=dict(membership=dict(switch=switch, inherit=inherit)))
+                run.read(caller, f"role-{case}", dependency, session=session, group="roles",
+                         keep=dict(membership=dict(switch=switch, inherit=inherit)))
                 change(revoked)
     settle_catalogs(observer)
 
@@ -724,11 +721,10 @@ def other_settings(run):
                 query(observer, f"ALTER ROLE {user} SET {name} = '{setting}'")
         for case, variables in plan.ENVIRONMENTS.items():
             with environment(variables):
-                run.capture(caller, case, plan.EXACT, group="settings", keep=dict(
+                run.capture(caller, case, group="settings", keep=dict(
                     login=login_settings(observer, caller.user), environment=variables))
-                run.read(caller, case, ("SATISFIED", None), run.dependency(caller, f"read-{case}-{caller.name}"),
-                         group="settings", keep=dict(login=login_settings(observer, caller.reader_user),
-                                                     environment=variables))
+                run.read(caller, case, run.dependency(caller, f"read-{case}-{caller.name}"), group="settings",
+                         keep=dict(login=login_settings(observer, caller.reader_user), environment=variables))
         for user in settings:
             query(observer, f"ALTER ROLE {user} RESET ALL")
 
@@ -772,7 +768,7 @@ def expired(run):
                 row["effects"] = [effect for request in requests
                                   for effect in caller.effects(run.observers[run.writer.name], request)]
             outcomes = {(result["outcome"], result["state"]) for result in row["results"]}
-            compare(run.differences, row, {("TIMEOUT", plan.EXPIRED_WRITES[case])}, outcomes)
+            compare(run.differences, row, {("TIMEOUT", plan.EXPIRED_WRITES[case][0])}, outcomes)
 
 
 HOSTILE_PATH = """
@@ -807,8 +803,8 @@ def hostile_path(run):
             query(blocker, "BEGIN")
             query(blocker, f"LOCK TABLE {caller.table} IN SHARE MODE")
 
-        run.capture(caller, "hostile-path", plan.HOSTILE, during, deadline=Deadline(plan.HOSTILE_BUDGET),
-                    group="hostile", keep=dict(login=login_settings(observer, caller.user)))
+        run.capture(caller, "hostile-path", during, deadline=Deadline(plan.HOSTILE_BUDGET), group="hostile",
+                    keep=dict(login=login_settings(observer, caller.user)))
         query(observer, f"ALTER ROLE {caller.user} RESET search_path")
 
 
@@ -883,8 +879,8 @@ class Cascades:
     def replay(self, name, end, timeline=None):
         self.fixture.await_replay(self.nodes[name], end, timeline)
 
-    def read(self, caller, case, expected, dependency, name, *, moment=None, action=None):
-        """One read on a standby, and what that standby holds for the dependency afterwards."""
+    def read(self, caller, case, dependency, name, *, moment=None, action=None):
+        """One read of the plan on a standby, and what that standby holds for the dependency afterwards."""
         node, (request, captured) = self.nodes[name], dependency
         anchor = parse_exact_token(caller.token(captured))
         with self.fixture.recorded("core-topology", case=case, caller=caller.name, request=request,
@@ -902,7 +898,7 @@ class Cascades:
             row.update(xid=anchor.xid, effects=self.written[request])
             row["designated"] = self.designated.name
             row["histories"] = dict(reader=self.history(node), designated=self.history(self.designated))
-        compare(self.differences, row, expected, (row["outcome"], row["reason"]))
+        compare(self.differences, row, plan.topology_cases(caller.name)[case], (row["outcome"], row["reason"]))
 
     def promoted(self, name):
         """Promote an upstream and wait until its cascading standby replays the new timeline."""
@@ -925,8 +921,7 @@ class Cascades:
                 action()
                 return
             caller, moment, dependency = waiting.pop(0)
-            case = f"{kind}-{moment}"
-            self.read(caller, case, plan.TOPOLOGY[case], dependency, name, moment=plan.MOMENTS[moment], action=start)
+            self.read(caller, f"{kind}-{moment}", dependency, name, moment=plan.MOMENTS[moment], action=start)
 
         start()
 
@@ -939,9 +934,9 @@ def topology(fixture):
         end = parse_exact_token(caller.token(dependency[1])).end
         for name in run.upstream:
             run.replay(name, end)
-        run.read(caller, "cascade", ("SATISFIED", None), dependency, "designated-cascade")
+        run.read(caller, "cascade", dependency, "designated-cascade")
         for name in run.upstream:
-            run.read(caller, "several-standbys", ("SATISFIED", None), dependency, name)
+            run.read(caller, "several-standbys", dependency, name)
 
     # A promotion that the operator did not order, while the designated writer goes on.
     run.promoted("before")
@@ -951,7 +946,7 @@ def topology(fixture):
         advance(run.nodes["before"], end)
         run.replay("before-cascade", end, 2)
         for dependency in (shared[caller.name], later):
-            run.read(caller, "undesignated-before", plan.TOPOLOGY["undesignated-before"], dependency, "before-cascade")
+            run.read(caller, "undesignated-before", dependency, "before-cascade")
     run.while_reading("undesignated", "during-cascade", lambda: run.promoted("during"))
 
     # A planned switchover: the writer stops once its standbys have everything, and one of them follows it.
@@ -965,16 +960,15 @@ def topology(fixture):
     run.promoted("equal")
     equal_histories(fixture, *(identity(fixture, run.nodes[name]) for name in ("designated", "equal")))
     for caller in run.callers:
-        run.read(caller, "designated-before", ("SATISFIED", None), shared[caller.name], "designated-cascade")
+        run.read(caller, "designated-before", shared[caller.name], "designated-cascade")
         later = run.issue(caller, f"after-switchover-{caller.name}")
         end = parse_exact_token(caller.token(later[1])).end
         run.replay("designated-cascade", end)
-        run.read(caller, "designated-after", ("SATISFIED", None), later, "designated-cascade")
-        run.read(caller, "equal-history-shared", ("SATISFIED", None), shared[caller.name], "equal-cascade")
+        run.read(caller, "designated-after", later, "designated-cascade")
+        run.read(caller, "equal-history-shared", shared[caller.name], "equal-cascade")
         advance(run.nodes["equal"], end)
         run.replay("equal-cascade", end)
-        run.read(caller, plan.EQUAL_HISTORY, ("HISTORY_UNKNOWN", "RECEIPT_MISMATCH") if caller.name == "receipt" else
-                 ("SATISFIED", None), later, "equal-cascade")
+        run.read(caller, plan.EQUAL_HISTORY, later, "equal-cascade")
     as_planned(run.differences)
 
 

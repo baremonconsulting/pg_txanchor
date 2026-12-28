@@ -11,6 +11,10 @@ import unittest
 from datetime import datetime, timedelta, timezone
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "test"))
+
+import whole_results as whole  # noqa: E402
+
 sys.path.insert(0, str(ROOT / "lab"))
 try:
     audit_module = importlib.import_module("audit_timeout_record")
@@ -89,9 +93,7 @@ def samples(case, arm, design, target, at):
     return writer, standby
 
 
-def home(pid):
-    """The whole identity of the backend with this process ID."""
-    return dict(system=SYSTEM, database=5, pid=pid, started_us=81, random="ab" * 16)
+home = whole.home
 
 
 class Evidence:
@@ -112,7 +114,7 @@ class Evidence:
             request = f"o3-{case}-{arm}-1"
             target = 0x3000148 + 0x10000 * index
             exact = plan.get("target") != "lsn"
-            token = f"TXA1:v2:exact:secret-{request}" if exact else None
+            token = whole.token(request, 700 + index) if exact else None
             fingerprint = record.fingerprint(token) if token else None
             wait_end = start + timedelta(seconds=1)
             design = plan["design"] or "REPLAYED"
@@ -169,12 +171,11 @@ class Evidence:
         snapshot = (dict(phase="application_snapshot", rows=row) if self.caller == "application" else
                     dict(phase="snapshot", receipts={request: row}))
         satisfied = outcome == "SATISFIED"
-        initial = dict(phase="replay", stage="initial", observation=dict(backend=pid, incarnation=home(pid)))
-        return dict(core=outcome, reason=None, in_time=True, binding="issuing-lineage", state=None, xid=700 + index,
-                    value=row if satisfied else None, trace=[initial, *([snapshot] if satisfied else [])],
-                    effects=[dict(value=row, xid=str(700 + index))], incarnation=home(pid),
-                    write=dict(outcome="EXACT", core="EXACT", state="COMMITTED", token=token, reason=None, in_time=True,
-                               binding="issuing-lineage", incarnation=home(pid + 1)))
+        trace = [whole.observed("initial", "COVERED" if satisfied else "BEHIND", pid, backend=pid)]
+        trace += [snapshot, whole.observed("release", "COVERED", pid, backend=pid)] * satisfied
+        return dict(whole.envelope(outcome, pid), xid=700 + index, value=row if satisfied else None, trace=trace,
+                    effects=[dict(value=row, xid=str(700 + index))],
+                    write=dict(whole.envelope("EXACT", pid + 1, state="COMMITTED"), token=token))
 
     @staticmethod
     def line(log, at, pid, app, statement):
@@ -257,6 +258,16 @@ class AuditTests(unittest.TestCase):
                 evidence = Evidence()
                 run = evidence.run("o3-p-no-stall-monitor-1")
                 run[change] = dict(value=["x", "op", 1], effects=[], xid=1)[change]
+                self.assertCheck(self.audit(evidence), "core")
+
+    def test_a_read_of_another_dependency_than_its_own_write_fails(self):
+        name = "o3-c3a-replay-paused-monitor-1"
+        run = Evidence().run(name)
+        for change in (dict(token=None), dict(token=whole.token(name, run["xid"] + 1)), dict(xid=run["xid"] + 1),
+                       dict(token=whole.token("another", run["xid"])), dict(token_sha256="0" * 16)):
+            with self.subTest(change=change):
+                evidence = Evidence()
+                evidence.run(name).update(change)
                 self.assertCheck(self.audit(evidence), "core")
 
     def test_a_write_state_that_the_writer_contradicts_fails(self):

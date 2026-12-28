@@ -410,17 +410,23 @@ class Arm:
             found, effects = [], record.get("effects") or []
             if "write" in record:
                 write = dict(record["write"], outcome=record["capture"], token=record["token"])
-                found += write_findings(write, record.get("write_trace"), effects, backend=record["writer_pid"])
+                found += write_findings(write, record.get("write_trace"), effects, backend=record["writer_pid"],
+                                        timed=self.deadline)
                 if self.deadline:
                     found += timing_findings(write, record["captured"], record["deadline_at"], BUDGET_SLACK_S)
             elif "writer_pid" in record:
                 found.append(("no-state", "a write in an open session has no result"))
             if "write" not in record and effects:
                 found.append(("state-untrue", f"a write without a result left {len(effects)} rows"))
-            if "submitted" in record and record["outcome"] is not None:
+            if "submitted" in record and record["outcome"] is not None and not self.deadline and \
+                    record.get("gate") != "admitted":
+                # The gate of the harness refused this read, so the client has no result of it.
+                if record["core"] is not None or "reader_pid" in record:
+                    found.append(("no-decision", f"a read that the gate left out: {record.get('gate')}"))
+            elif "submitted" in record and record["outcome"] is not None:
                 # Without a session there was no cycle, and so no steps.
                 steps = record.get("read_trace") if "reader_pid" in record else []
-                found += read_findings(record, steps, backend=record.get("reader_pid"))
+                found += read_findings(record, steps, backend=record.get("reader_pid"), timed=self.deadline)
                 if self.deadline:
                     found += timing_findings(record, record["finished"], record["deadline_at"], BUDGET_SLACK_S)
             for code, detail in found:

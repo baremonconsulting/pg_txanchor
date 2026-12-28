@@ -55,6 +55,8 @@ from lineage import (
 
 PRESENT, ABSENT, UNKNOWN = "present", "absent", "unknown"
 UNNAMED = "unnamed"
+# How the receipt client refuses rows that its cycle released.
+RECEIPT_MISSED = ("HISTORY_UNKNOWN", "RECEIPT_MISMATCH")
 RECORD = ("start", "end", "xid", "manager", "kind", "commit_time_us")
 # What the fixture has to establish for each input of the equal-history class before a
 # read counts: the commit in the designated writer's history, the commit on the read node.
@@ -494,7 +496,8 @@ def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys
                 differs = [code for code, _ in read_findings(dict(read, value=returned), events,
                                                              backend=read["backend"])]
                 # The cycle releases a limitation witness, and the receipt client misses its receipt.
-                expected = ["workload-refusal"] if entry["kind"] == "witness" and answered != outcome else []
+                missed = entry["kind"] == "witness" and (answered, read["reason"]) == RECEIPT_MISSED
+                expected = ["workload-refusal"] if missed else []
                 check(differs == expected, f"{case}: {answered} does not follow from {outcome} of the cycle: {differs}")
         except RuntimeError as error:
             contradiction = error

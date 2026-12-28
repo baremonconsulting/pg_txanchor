@@ -124,11 +124,11 @@ class DirectTransport:
         return connection.info.ssl_in_use
 
     def node_evidence(self):
-        """What proves that the backend runs on the target's node: TLS with the certificate that the
-        provider declares for it.  libpq has checked the certificate and its name already."""
+        """The target is authenticated: by TLS with the certificate authority and the name that the
+        provider declares for it.  libpq has checked both already."""
         if not self._authenticated(self._original):
             raise Refusal("AUTHORITY_UNKNOWN", "NODE_EVIDENCE")
-        return "tls-verify-full"
+        return "authenticated-target"
 
     def start(self, deadline):
         """Begin the statements of one request."""

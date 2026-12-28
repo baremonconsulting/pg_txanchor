@@ -41,7 +41,7 @@ class Lease:
     """A backend that answers from a script and records what the cycle asked it."""
 
     adapter, provider = "direct", "operator-declaration"
-    write_evidence, carries_report = "authenticated-session", True
+    node_evidence, write_evidence, carries_report = "authenticated-target", "authenticated-session", True
 
     def __init__(self, test, *, writer=False):
         self.test, self.incarnation = test, incarnation()
@@ -56,8 +56,9 @@ class Lease:
         self.token = TOKEN
         self.open_after = {}
         self.fail = {}
-        self.capabilities, self.privileges = frozenset({"token-report"}), frozenset({"report"})
-        self.negotiated_by = None
+        self.negotiation = negotiation.Negotiation(
+            negotiation.CONTRACT, negotiation.READY, frozenset({"token-report"}), frozenset({"explicit"}),
+            self.incarnation, "user", "user", frozenset({"validate", "arm", "take", "report"}))
 
     def _step(self, name, answer=None):
         self.log.append(name)
@@ -74,14 +75,16 @@ class Lease:
         self._step("check")
 
     def revision(self):
-        """The revision in force, a later one from the check on that a test names."""
-        checks = len([name for name in self.log if name == "check"])
-        return self.declared.revision + (self.fail.get("generation", checks + 1) <= checks)
+        """The revision in force, a later one from the question on that a test names."""
+        self._step("revision")
+        asked = self.log.count("revision")
+        return self.declared.revision + (self.fail.get("generation", asked + 1) <= asked)
 
     def negotiated(self):
-        self._step("negotiated")
-        return types.SimpleNamespace(contract=negotiation.CONTRACT, capabilities=self.capabilities,
-                                     privileges=self.privileges, incarnation=self.negotiated_by or self.incarnation)
+        return self._step("negotiated", self.negotiation)
+
+    def negotiates(self, **changes):
+        self.negotiation = dataclasses.replace(self.negotiation, **changes)
 
     def forget_negotiation(self):
         self.kept = False
@@ -192,8 +195,8 @@ class ReadCycleTests(CycleTests):
     def test_a_covered_read_takes_the_steps_in_order(self):
         decision = self.run_cycle()
         self.assertEqual(("SATISFIED", ("row",), 1), (decision.outcome, decision.held, decision.revision))
-        self.assertEqual(["designated", "negotiated", "role", "observe0", "check", "read", "observe1", "check"],
-                         self.lease.log)
+        self.assertEqual(["designated", "negotiated", "role", "observe0", "revision", "check", "read", "observe1",
+                          "revision", "check"], self.lease.log)
         self.assertEqual(["issuing_lineage", "before_history", "replay", "preliminary", "pre_snapshot",
                           "before_release", "before_history", "replay"], self.events)
         self.assertEqual([], self.lease.ended)
@@ -233,7 +236,7 @@ class ReadCycleTests(CycleTests):
             with self.subTest(step=step):
                 self.setUp()
                 if step == "negotiated":
-                    self.lease.negotiated_by = other
+                    self.lease.negotiates(incarnation=other)
                 elif step == "role":
                     self.lease.role_answer = cycle.RoleAnswer(other, False, True)
                 elif step == "read":
@@ -272,14 +275,65 @@ class ReadCycleTests(CycleTests):
                 self.assertEqual(("UNSUPPORTED:" + reason, reason), (decision.outcome, decision.reason))
                 self.assertEqual("role", self.lease.log[-1])
 
-    def test_an_unknown_server_outcome_is_a_refusal(self):
+    def test_an_unknown_answer_of_validate_is_a_refusal(self):
+        """validate has a closed set of answers.  A code of this client is none of them, and neither is a
+        known answer with something after it."""
         for stage in ("observe0", "observe1"):
-            for value in ("COVERED_MAYBE", "SATISFIED", "OBSERVED", None):
+            for value in ("COVERED_MAYBE", "SATISFIED", "OBSERVED", "TIMEOUT", "CANCELLED", "REJECTED", "NOT_COVERED",
+                          "AUTHORITY_UNKNOWN:WHATEVER", "DIVERGED", "DIVERGED:FORK", "BEHIND:", "UNSUPPORTED:NEW", "",
+                          None, 7, ["BEHIND"]):
                 with self.subTest(stage=stage, value=value):
                     self.setUp()
                     self.lease.observations[stage] = (self.observation(self.lease), value)
                     decision = self.run_cycle()
-                    self.assertEqual(("HISTORY_UNKNOWN", None), (decision.outcome, decision.held))
+                    self.assertEqual(("HISTORY_UNKNOWN", "UNKNOWN_ANSWER", None),
+                                     (decision.outcome, decision.reason, decision.held))
+
+    def test_a_known_refusal_of_validate_is_the_outcome(self):
+        for value in ("BEHIND", "HISTORY_UNKNOWN", "INVALID_TOKEN", "CLUSTER_MISMATCH", "TOPOLOGY_CHANGED",
+                      "UNSUPPORTED"):
+            with self.subTest(value=value):
+                self.setUp()
+                self.lease.observations["observe0"] = (self.observation(self.lease), value)
+                decision = self.run_cycle()
+                self.assertEqual((value, None, None), (decision.outcome, decision.reason, decision.held))
+
+    def test_a_backend_without_proof_of_its_node_reads_nothing(self):
+        for evidence in (None, "", "assumed", True):
+            with self.subTest(evidence=evidence):
+                self.setUp()
+                self.lease.node_evidence = evidence
+                decision = self.run_cycle()
+                self.assertEqual(("AUTHORITY_UNKNOWN", "NODE_EVIDENCE", None),
+                                 (decision.outcome, decision.reason, decision.held))
+                self.assertEqual(["designated"], self.lease.log)
+
+    def test_the_cycle_itself_judges_the_negotiation(self):
+        """An adapter hands the result over; whether a read may rest on it is decided here."""
+        for changes, reason in ((dict(state="SERVER_VERSION_UNQUALIFIED", incarnation=None),
+                                 "SERVER_VERSION_UNQUALIFIED"),
+                                (dict(state="BRAND_NEW"), "STATE_UNKNOWN"),
+                                (dict(privileges=frozenset({"arm", "take"})), "PRIVILEGE_MISSING")):
+            with self.subTest(changes=changes):
+                self.setUp()
+                self.lease.negotiates(**changes)
+                decision = self.run_cycle()
+                self.assertEqual(("UNSUPPORTED:" + reason, reason, None),
+                                 (decision.outcome, decision.reason, decision.held))
+                self.assertEqual(["designated", "negotiated"], self.lease.log)
+        # These concern only a cycle that arms.
+        self.setUp()
+        self.lease.negotiates(state="PROTOCOL_UNPROVED", modes=frozenset())
+        self.assertEqual("SATISFIED", self.run_cycle().outcome)
+
+    def test_nothing_happens_between_the_check_of_the_backend_and_the_next_statement(self):
+        """The generation is read from a file, which takes time.  The backend is checked after it."""
+        self.lease.observations["observe0"] = (self.behind(), "BEHIND")
+        self.run_cycle(wait_ms=100)
+        log = self.lease.log
+        for statement in ("wait", "observe1", "read"):
+            with self.subTest(statement=statement):
+                self.assertEqual(["revision", "check"], log[log.index(statement) - 2:log.index(statement)])
 
     def test_a_refusal_of_validate_keeps_its_reason_and_ends_a_kept_result(self):
         self.lease.observations["observe0"] = (self.observation(self.lease), "UNSUPPORTED")
@@ -301,7 +355,8 @@ class ReadCycleTests(CycleTests):
     def test_a_wait_only_leads_to_the_next_validation(self):
         self.lease.observations["observe0"] = (self.behind(), "BEHIND")
         self.assertEqual("SATISFIED", self.run_cycle(wait_ms=100).outcome)
-        self.assertEqual(["observe0", "check", "wait", "check", "observe1"], self.lease.log[3:8])
+        self.assertEqual(["observe0", "revision", "check", "wait", "revision", "check", "observe1"],
+                         self.lease.log[3:10])
         self.setUp()
         self.lease.observations = {name: (self.behind(), "BEHIND") for name in ("observe0", "observe1")}
         self.assertEqual("BEHIND", self.run_cycle(wait_ms=100).outcome, "a successful wait is no coverage")
@@ -389,6 +444,7 @@ class ReadCycleTests(CycleTests):
                                  (decision.outcome, decision.reason, decision.held))
                 self.assertEqual(["GENERATION"], self.lease.ended)
                 self.assertNotIn("read", self.lease.log)
+                self.assertNotIn("check", self.lease.log, "a generation that is over ends the cycle at once")
 
     def test_a_divergence_is_confirmed_by_the_generation_in_force(self):
         other = lineage.History(ANCHOR.timeline + 1, ((ANCHOR.timeline, ANCHOR.start - 8),))
@@ -468,8 +524,8 @@ class WriteCycleTests(CycleTests):
         decision = self.run_cycle(require_lineage=True)
         self.assertEqual(("EXACT", "COMMITTED", TOKEN, LINEAGE, None),
                          (decision.outcome, decision.state, decision.token, decision.lineage, decision.reason))
-        self.assertEqual(["designated", "negotiated", "ready", "begin", "arm", "write", "transaction_id", "check",
-                          "commit", "ready", "check", "take", "check"], self.lease.log)
+        self.assertEqual(["designated", "negotiated", "ready", "begin", "arm", "write", "transaction_id", "revision",
+                          "check", "commit", "ready", "check", "take", "revision", "check"], self.lease.log)
         self.assertEqual(["before_arm", "before_write", "before_commit", "committed", "before_take", "captured"],
                          self.events)
         self.assertEqual([], self.lease.ended)
@@ -491,6 +547,31 @@ class WriteCycleTests(CycleTests):
                 decision = self.run_cycle()
                 self.assertEqual(("UNSUPPORTED:WRITE_EVIDENCE", "NOT_STARTED"), (decision.outcome, decision.state))
                 self.assertNotIn("begin", self.lease.log)
+
+    def test_a_backend_without_proof_of_its_node_writes_nothing(self):
+        for evidence in (None, "", "assumed", True):
+            with self.subTest(evidence=evidence):
+                self.setUp()
+                self.lease.node_evidence = evidence
+                decision = self.run_cycle()
+                self.assertEqual(("AUTHORITY_UNKNOWN", "NODE_EVIDENCE", "NOT_STARTED"),
+                                 (decision.outcome, decision.reason, decision.state))
+                self.assertEqual(["designated"], self.lease.log)
+
+    def test_the_cycle_itself_judges_the_negotiation_of_a_write(self):
+        for changes, reason in ((dict(state="SERVER_VERSION_UNQUALIFIED", incarnation=None),
+                                 "SERVER_VERSION_UNQUALIFIED"),
+                                (dict(state="PROTOCOL_UNPROVED"), "PROTOCOL_UNPROVED"),
+                                (dict(state="BRAND_NEW"), "STATE_UNKNOWN"),
+                                (dict(modes=frozenset({"automatic"})), "ARMING_MODE"),
+                                (dict(privileges=frozenset({"validate", "arm"})), "PRIVILEGE_MISSING")):
+            with self.subTest(changes=changes):
+                self.setUp()
+                self.lease.negotiates(**changes)
+                decision = self.run_cycle()
+                self.assertEqual(("UNSUPPORTED:" + reason, reason, "NOT_STARTED"),
+                                 (decision.outcome, decision.reason, decision.state))
+                self.assertEqual(["designated", "negotiated"], self.lease.log)
 
     def test_an_adapter_or_a_provider_that_is_not_qualified_writes_nothing(self):
         for name, value in (("adapter", "session-pool"), ("provider", "discovered")):
@@ -539,7 +620,7 @@ class WriteCycleTests(CycleTests):
         self.assertEqual(["designated"], self.lease.log)
 
     def test_a_negotiation_of_another_backend_starts_no_write(self):
-        self.lease.negotiated_by = incarnation(random="1" * 32)
+        self.lease.negotiates(incarnation=incarnation(random="1" * 32))
         decision = self.run_cycle()
         self.assertEqual(("TOPOLOGY_CHANGED", "INCARNATION", "NOT_STARTED"),
                          (decision.outcome, decision.reason, decision.state))
@@ -652,9 +733,9 @@ class WriteCycleTests(CycleTests):
         for options, script, events in (
                 ({}, dict(acknowledgement=cycle.Acknowledgement("ROLLBACK")), [*armed, "commit_rolled_back"]),
                 ({}, dict(acknowledgement=cycle.Acknowledgement("COMMIT", ("25P01",))), armed),
-                ({}, dict(token="UNAVAILABLE:TWO_PHASE"), [*armed, "committed", "before_take", "take_refused"]),
+                ({}, dict(token="UNAVAILABLE:SUBXACT_ABORT"), [*armed, "committed", "before_take", "take_refused"]),
                 (dict(report=True), report, ["negotiated", *armed, "committed", "reported", "captured"]),
-                (dict(report=True), dict(report, token=f"R1:7:{ANCHOR.request}:UNAVAILABLE:TWO_PHASE"),
+                (dict(report=True), dict(report, token=f"R1:7:{ANCHOR.request}:UNAVAILABLE:SUBXACT_ABORT"),
                  ["negotiated", *armed, "committed", "reported", "report_refused"])):
             with self.subTest(events=events):
                 self.setUp()
@@ -698,7 +779,7 @@ class WriteCycleTests(CycleTests):
     def test_a_committed_write_without_a_token_says_why(self):
         """The backend knows the armed transaction and says why it has no token, or the answer is lost."""
         cases = {reason: dict(token="UNAVAILABLE:" + reason) for reason in (
-            "NO_SUPPORTED_WRITE", "UNSUPPORTED_EFFECT", "SUBXACT_ABORT", "TWO_PHASE", "DURABILITY_UNPROVED",
+            "NO_SUPPORTED_WRITE", "UNSUPPORTED_EFFECT", "SUBXACT_ABORT", "DURABILITY_UNPROVED",
             "COMMIT_LINKAGE_UNPROVED", "HISTORY_UNKNOWN")}
         cases.update({"57014": dict(fail={"take": cycle.StatementFailed("57014")}),
                       "CONNECTION_LOST": dict(fail={"take": cycle.StatementFailed(None)}),
@@ -715,8 +796,9 @@ class WriteCycleTests(CycleTests):
     def test_a_delivery_that_does_not_know_the_armed_transaction_leaves_the_state_unknown(self):
         """The backend that acknowledged COMMIT is then not the one that armed the transaction, and it
         can acknowledge COMMIT without a warning: with an open transaction of its own, or with
-        messages of this level turned off."""
+        messages of this level turned off.  A transaction that was prepared was not committed by COMMIT."""
         answers = {"UNAVAILABLE:NO_TOKEN": "NO_TOKEN", "UNAVAILABLE:REQUEST_MISMATCH": "REQUEST_MISMATCH",
+                   "UNAVAILABLE:TWO_PHASE": "TWO_PHASE",
                    "UNAVAILABLE:ABORTED": "ABORTED", "UNAVAILABLE:CONTROLLED_CALL_REQUIRED": "CONTROLLED_CALL_REQUIRED",
                    "UNAVAILABLE:BRAND_NEW": "UNKNOWN_ANSWER", "UNAVAILABLE": "UNKNOWN_ANSWER",
                    "TXA2:garbage": "TOKEN_MISMATCH", None: "UNKNOWN_ANSWER", 7: "UNKNOWN_ANSWER"}
@@ -748,15 +830,33 @@ class WriteCycleTests(CycleTests):
                          (decision.outcome, decision.reason, decision.state, decision.token))
 
     def test_a_generation_that_changes_at_delivery_yields_no_dependency(self):
-        self.lease.fail["generation"] = 3
-        decision = self.run_cycle()
-        self.assertEqual(("COMMITTED_NO_TOKEN", "GENERATION"), (decision.outcome, decision.reason))
-        # A report that no longer counts is not looked at: here it is one of another arm.
-        self.setUp()
-        self.lease.fail["generation"] = 2
-        self.lease.armed, self.lease.token = "ARMED:7", f"R1:8:{ANCHOR.request}:{TOKEN}"
-        decision = self.run_cycle(report=True)
-        self.assertEqual(("COMMITTED_NO_TOKEN", "GENERATION"), (decision.outcome, decision.reason))
+        for report in (False, True):
+            with self.subTest(report=report):
+                self.setUp()
+                self.lease.fail["generation"] = 2
+                if report:
+                    self.lease.armed, self.lease.token = "ARMED:7", f"R1:7:{ANCHOR.request}:{TOKEN}"
+                decision = self.run_cycle(report=report)
+                self.assertEqual(("COMMITTED_NO_TOKEN", "GENERATION", "COMMITTED", None),
+                                 (decision.outcome, decision.reason, decision.state, decision.token))
+
+    def test_the_delivery_is_judged_before_the_generation(self):
+        """Only the delivery can show that another backend acknowledged COMMIT.  A generation that changed
+        in the meantime must not keep the cycle from looking at it."""
+        for report, answer, reason in ((False, "UNAVAILABLE:NO_TOKEN", "NO_TOKEN"),
+                                       (True, f"R1:8:{ANCHOR.request}:{TOKEN}", "NO_REPORT"), (True, "", "NO_REPORT")):
+            with self.subTest(report=report, answer=answer):
+                self.setUp()
+                self.lease.fail["generation"] = 2
+                self.lease.armed, self.lease.token = "ARMED:7" if report else "ARMED", answer
+                decision = self.run_cycle(report=report)
+                self.assertEqual(("COMMIT_UNKNOWN", reason, "UNKNOWN", None),
+                                 (decision.outcome, decision.reason, decision.state, decision.token))
+
+    def test_the_backend_is_checked_last_before_commit(self):
+        self.run_cycle()
+        place = self.lease.log.index("commit")
+        self.assertEqual(["revision", "check"], self.lease.log[place - 2:place])
 
     def test_report_delivery_needs_the_word_the_privilege_and_the_adapter(self):
         self.lease.armed, self.lease.token = "ARMED:7", f"R1:7:{ANCHOR.request}:{TOKEN}"
@@ -766,7 +866,11 @@ class WriteCycleTests(CycleTests):
         for missing in ("capabilities", "privileges", "carries_report"):
             with self.subTest(missing=missing):
                 self.setUp()
-                setattr(self.lease, missing, False if missing == "carries_report" else frozenset())
+                if missing == "carries_report":
+                    self.lease.carries_report = False
+                else:
+                    kept = getattr(self.lease.negotiation, missing) - {"token-report", "report"}
+                    self.lease.negotiates(**{missing: kept})
                 self.assertEqual("EXACT", self.run_cycle(report=True).outcome)
                 self.assertFalse(self.lease.report)
                 self.assertIn("take", self.lease.log)

@@ -16,7 +16,6 @@ NOT_STARTED, NOT_COMMITTED, UNKNOWN, COMMITTED = "NOT_STARTED", "NOT_COMMITTED",
 WRITE_STATES = frozenset({NOT_STARTED, NOT_COMMITTED, UNKNOWN, COMMITTED})
 
 PROVENANCE = "trusted-origin"
-REASON = re.compile(r"(?=.{1,64}\Z)[A-Za-z0-9_]+(?::[A-Za-z0-9_]+)*")
 SQLSTATE = re.compile(r"[0-9A-Z]{5}")
 
 
@@ -33,19 +32,6 @@ class Refusal(Exception):
         super().__init__(outcome if reason is None else f"{outcome} ({reason})")
         self.outcome = outcome
         self.reason = reason or split(outcome)[1]
-
-
-def known_refusal(value):
-    """The refusal that a server value stands for.
-
-    A value outside the contract is a refusal as well: a client that does not know a value must
-    not pass it on.  SATISFIED is such a value, because only the client can decide it."""
-    if isinstance(value, str):
-        code, reason = split(value)
-        if (code in READ_OUTCOMES and code != "SATISFIED" and
-                (REASON.fullmatch(reason) if reason else value == code)):
-            return value
-    return "HISTORY_UNKNOWN"
 
 
 def error_reason(sqlstate):

@@ -38,7 +38,7 @@ class VerifiedBackend:
         self._required = required
         self.incarnation = self.identity = None
         self._lock = Lock()
-        self.evidence = transport.node_evidence()
+        self.node_evidence = transport.node_evidence()
         self._ask(contract_sql.SESSION_SQL)
         self._kept = self._negotiate()
         self._identify(declaration)
@@ -158,7 +158,7 @@ class BackendLease:
         self._backend, self._transport = backend, backend.transport
         self.target, self.incarnation = backend.endpoint.label, backend.incarnation
         self.adapter, self.provider = backend.transport.adapter, backend.provider
-        self.write_evidence = backend.transport.write_evidence
+        self.node_evidence, self.write_evidence = backend.node_evidence, backend.transport.write_evidence
         self.carries_report = backend.transport.carries_report
         # Why the lease ended before its cycle did, for the counters.
         self.cause = None

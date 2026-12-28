@@ -63,6 +63,21 @@ class OpeningTests(unittest.TestCase):
         self.assertEqual([], backend.statements())
         self.assertTrue(backend.closed)
 
+    def test_an_adapter_that_cannot_name_the_node_serves_no_cycle(self):
+        """The cycle has a closed list of what proves a node.  It does not take the adapter's word that
+        there is a proof."""
+        for evidence in (None, "", "certificate"):
+            for writer in (False, True):
+                with self.subTest(evidence=evidence, writer=writer):
+                    backend = Backend(writer=writer)
+                    with mock.patch.object(sb.transport.DirectTransport, "node_evidence", lambda self: evidence):
+                        session, _ = opened(self, backend)
+                    backend.statements()
+                    result = (session.capture("request", "op") if writer else
+                              session.protected_read("dependency", DEPENDENCY))
+                    self.assertEqual(("AUTHORITY_UNKNOWN", "NODE_EVIDENCE"), (result.outcome, result.reason))
+                    self.assertEqual([], backend.statements())
+
     def test_the_process_of_the_connection_is_the_one_that_answers(self):
         backend = Backend()
         backend.startup_pid += 1
@@ -649,6 +664,26 @@ class WriteAnswerTests(unittest.TestCase):
                 self.assertEqual(("COMMIT_UNKNOWN", "UNKNOWN", None), (result.outcome, result.state, result.token))
                 self.assertTrue(backend.closed)
 
+    def test_a_commit_on_another_backend_under_a_replaced_declaration(self):
+        """The declaration changes after COMMIT as well.  What the delivery says about COMMIT comes first."""
+        for delivery, phase in (("take", "before_take"), ("report", "reported")):
+            with self.subTest(delivery=delivery):
+                backend = Backend(writer=True, answers={statements.TAKE_SQL: ("UNAVAILABLE:NO_TOKEN",)})
+                declarations = sb.Declarations()
+
+                def replaced(params):
+                    backend.armed = None
+                    return "COMMIT"
+
+                backend.answers["COMMIT"] = replaced
+                session, _ = opened(self, backend, declarations=declarations)
+                session.handler = lambda session, name, details, phase=phase: (
+                    declarations.replace() if name == phase else None)
+                result = session.capture("request", "op", delivery=delivery)
+                self.assertEqual(("COMMIT_UNKNOWN", "UNKNOWN", "NO_TOKEN" if delivery == "take" else "NO_REPORT"),
+                                 (result.outcome, result.state, result.reason))
+                self.assertTrue(backend.closed)
+
     def test_messages_that_are_no_warnings_do_not_count(self):
         """INFO always reaches the client, whatever client_min_messages says."""
         backend = Backend(writer=True)
@@ -805,8 +840,8 @@ class InvalidationTests(unittest.TestCase):
 
         session.handler = replace
         result = session.capture("request", "op")
-        self.assertEqual(("COMMITTED_NO_TOKEN", "GENERATION", "COMMITTED"),
-                         (result.outcome, result.reason, result.state))
+        self.assertEqual(("COMMITTED_NO_TOKEN", "GENERATION", "COMMITTED", None),
+                         (result.outcome, result.reason, result.state, result.token))
         self.assertTrue(backend.closed)
 
     def test_a_label_that_moved_to_another_node(self):

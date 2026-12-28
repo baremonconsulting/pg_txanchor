@@ -35,18 +35,6 @@ class OutcomeTests(unittest.TestCase):
     def test_the_topology_provider_refuses_with_the_same_class(self):
         self.assertIs(outcomes.Refusal, direct_authority.Refusal)
 
-    def test_a_value_that_is_not_a_read_outcome_becomes_a_refusal(self):
-        for value in ("COVERED", "OBSERVED", "SATISFIED_MAYBE", "", None, 5, "satisfied", b"BEHIND"):
-            with self.subTest(value=value):
-                self.assertEqual("HISTORY_UNKNOWN", outcomes.known_refusal(value))
-        self.assertEqual("HISTORY_UNKNOWN", outcomes.known_refusal("SATISFIED"), "no server value is SATISFIED")
-        # Nor is a known code with something after it that is no reason.
-        for reason in ("", ":", "two words", "A:", "\u017e", "A" * 65, "A\n"):
-            with self.subTest(reason=reason):
-                self.assertEqual("HISTORY_UNKNOWN", outcomes.known_refusal("BEHIND:" + reason))
-        for value in ("BEHIND", "DIVERGED", "UNSUPPORTED", "UNSUPPORTED:42883", "CLUSTER_MISMATCH"):
-            self.assertEqual(value, outcomes.known_refusal(value))
-
 
 class WriteStateTests(unittest.TestCase):
     def test_the_state_follows_from_what_was_sent_and_acknowledged(self):

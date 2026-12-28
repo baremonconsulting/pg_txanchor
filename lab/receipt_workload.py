@@ -5,11 +5,14 @@ It is one caller of the protected cycle.  Its own check compares the receipt wit
 check runs after the cycle has decided, so it can only turn a SATISFIED into a refusal."""
 
 from contract_sql import WRITE_CALL_HELD, held_on, role_sql, table_write_held
-from outcomes import Refusal
+from outcomes import Refusal, split
 from registered_read import decode, limits, registered_sql
 
 TABLE = "txanchor.capture_receipts"
 WRITE_SQL = "SELECT txanchor.capture_write(%s, %s, %s)"
+# The reasons that capture_write can give for UNAVAILABLE; any other answer is unknown.
+WRITE_REFUSALS = frozenset({
+    "REQUEST_MISMATCH", "TRANSACTION_INELIGIBLE", "CONTROLLED_CALL_REQUIRED", "CAPTURE_TABLE_INELIGIBLE"})
 # The table has one row per request.  A request or operation ID has at most 64 characters.
 RECEIPT_OCTETS = 256
 RECEIPTS_SQL = registered_sql(
@@ -32,8 +35,8 @@ class ReceiptWrite:
     def accept(self, row):
         answer = row[0] if row else None
         if answer != "CAPTURED":
-            code, _, reason = answer.partition(":") if isinstance(answer, str) else ("", "", "")
-            known = code == "UNAVAILABLE" and reason.replace("_", "").isalpha() and reason.isupper()
+            code, reason = split(answer) if isinstance(answer, str) else (None, None)
+            known = code == "UNAVAILABLE" and reason in WRITE_REFUSALS
             raise Refusal("WRITE_FAILED", reason if known else "UNKNOWN_ANSWER")
 
 

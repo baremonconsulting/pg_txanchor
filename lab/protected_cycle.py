@@ -18,25 +18,29 @@ import token_report
 from lineage import (
     COVERED, Observation, TokenError, ancestry_digest, coverage, eligibility, parse_exact_token, release,
 )
-from negotiation import ends_kept_result
-from outcomes import (
-    Refusal, WriteProgress, active_profile, error_reason, failed_statement, failed_write, known_refusal, split,
-)
+from negotiation import PROCEED, decide, ends_kept_result
+from outcomes import Refusal, WriteProgress, active_profile, error_reason, failed_statement, failed_write, split
 
-# The refusals of arm and take that the server can give; any other answer is unknown.
+# The refusals of validate, arm and take that the server can give; any other answer is unknown.
+VALIDATE_REFUSALS = frozenset({
+    "BEHIND", "HISTORY_UNKNOWN", "INVALID_TOKEN", "CLUSTER_MISMATCH", "TOPOLOGY_CHANGED", "UNSUPPORTED"})
 ARM_REASONS = frozenset({
     "TOKEN_DELIVERY", "SERVER_VERSION_UNQUALIFIED", "LATE_LOAD", "EXPLICIT_TOP_LEVEL_TRANSACTION_REQUIRED",
     "CONTROLLED_CALL_REQUIRED", "WRITER_REQUIRED", "ALREADY_ARMED", "PROTOCOL_UNPROVED", "ARM_MUST_PRECEDE_EFFECTS",
     "HISTORY_UNKNOWN"})
 # These reasons are about the armed transaction itself: it has committed, and it has no token.
 COMMITTED_REASONS = frozenset({
-    "NO_SUPPORTED_WRITE", "UNSUPPORTED_EFFECT", "SUBXACT_ABORT", "TWO_PHASE", "DURABILITY_UNPROVED",
-    "COMMIT_LINKAGE_UNPROVED", "HISTORY_UNKNOWN"})
-# And these come from a backend that holds no result of a committed transaction of this request.
-FOREIGN_REASONS = frozenset({"NO_TOKEN", "REQUEST_MISMATCH", "CONTROLLED_CALL_REQUIRED", "ABORTED"})
+    "NO_SUPPORTED_WRITE", "UNSUPPORTED_EFFECT", "SUBXACT_ABORT", "DURABILITY_UNPROVED", "COMMIT_LINKAGE_UNPROVED",
+    "HISTORY_UNKNOWN"})
+# And these come from a backend that holds no result of a committed transaction of this request.  One
+# that was prepared is not committed, and no COMMIT of this cycle can have prepared it.
+FOREIGN_REASONS = frozenset({"NO_TOKEN", "REQUEST_MISMATCH", "CONTROLLED_CALL_REQUIRED", "ABORTED", "TWO_PHASE"})
 WAIT_REFUSALS = {"timeout": "TIMEOUT", "not in recovery": "TOPOLOGY_CHANGED"}
 # What COMMIT warns when the backend had no transaction open.
 NO_TRANSACTION = "25P01"
+# What an adapter can name as proof that the backend runs on the node of its target: that the target
+# was authenticated as the one that the provider declares.
+NODE_EVIDENCE = frozenset({"authenticated-target"})
 # What an adapter can name as proof that arm, write, COMMIT and delivery ran on the leased backend.
 # With an authenticated session the proof is that session, on which the incarnation was read and
 # which ends in one backend process, together with the token's request and transaction ID.
@@ -92,9 +96,9 @@ class Lease(Protocol):
     """One verified backend for one cycle, and what the cycle asks of it.
 
     The lease supplies evidence and carries statements.  Whether an answer comes from the leased
-    backend, whether the generation is still the same and whether an adapter may serve an operation
-    is decided in this module, never by an adapter.  At its start no transaction is open on the
-    backend, or one that belongs to this lease.
+    backend, whether a cycle may rest on the negotiation, whether the generation is still the same
+    and whether an adapter may serve an operation is decided in this module, never by an adapter.
+    At its start no transaction is open on the backend.
 
     Every method raises Refusal when the lease does not hold any more and StatementFailed when a
     statement ended with an error."""
@@ -104,6 +108,8 @@ class Lease(Protocol):
     # The identifiers of the transport adapter and of the topology provider.
     adapter: str
     provider: str
+    # A member of NODE_EVIDENCE.  Without it the backend serves no cycle.
+    node_evidence: object
     # A member of WRITE_EVIDENCE, or None from an adapter that has no such proof.
     write_evidence: object
     # Whether the adapter carries the value that this backend reports with COMMIT.
@@ -119,7 +125,8 @@ class Lease(Protocol):
         """Refuse unless the backend is still the leased one, as far as the transport can tell."""
 
     def negotiated(self):
-        """The negotiation result that the cycle rests on."""
+        """The Negotiation that this backend gave to the present users, outside a transaction and before
+        its first one.  The cycle judges it."""
 
     def forget_negotiation(self):
         """The next cycle has to negotiate again."""
@@ -204,17 +211,31 @@ def _confirm(lease, incarnation):
 
 
 def _unchanged(lease, designation):
-    """The backend is still the leased one, and the generation is still the one of this cycle."""
-    lease.check()
+    """The generation is still the one of this cycle, and the backend is still the leased one.
+
+    The backend is checked last, so that nothing lies between its check and the next statement."""
     if lease.revision() != designation.revision:
         lease.invalidate("GENERATION")
         raise Refusal("TOPOLOGY_CHANGED", "GENERATION")
+    lease.check()
+
+
+def _designated(lease):
+    """The designation that the cycle is bound to, for a backend that is proved to run on its target's node."""
+    designation = lease.designated()
+    if lease.node_evidence not in NODE_EVIDENCE:
+        raise Refusal("AUTHORITY_UNKNOWN", "NODE_EVIDENCE")
+    return designation
 
 
 def _negotiated(lease, operation):
-    """The negotiation result of the leased backend, for an operation that this adapter may serve."""
+    """The negotiation result of the leased backend, for an operation that this adapter may serve and
+    that the backend is ready for."""
     negotiation = lease.negotiated()
     active_profile(operation, negotiation.contract, lease.adapter, lease.provider)
+    decision = decide(negotiation, write=operation == "write", repeated=True)
+    if decision != PROCEED:
+        raise Refusal(decision)
     _confirm(lease, negotiation.incarnation)
     return negotiation
 
@@ -254,14 +275,16 @@ def read_cycle(lease, operation, anchor, *, lineage, wait_ms=None, phase=_silent
         return observation, local
 
     def require_covered(verdict, local, *, wanted=COVERED):
-        """Both this module and the server have to find the token covered.  A divergence is confirmed
-        by the declared lineage; the server's own word for it is not enough."""
+        """Both this module and the server have to find the token covered.  A divergence follows from
+        the declared history alone; the server has no answer for it."""
         if verdict != wanted:
             if verdict == "DIVERGED":
                 _unchanged(lease, designation)
             raise Refusal(verdict)
         if local != COVERED:
-            raise Refusal("HISTORY_UNKNOWN" if local == "DIVERGED" else known_refusal(local))
+            if isinstance(local, str) and local in VALIDATE_REFUSALS:
+                raise Refusal(local)
+            raise Refusal("HISTORY_UNKNOWN", "UNKNOWN_ANSWER")
 
     def decision(outcome, reason=None, held=None):
         return ReadDecision(outcome, reason, held, designation.revision if designation else None, last)
@@ -269,7 +292,7 @@ def read_cycle(lease, operation, anchor, *, lineage, wait_ms=None, phase=_silent
     try:
         if lineage is not UNBOUND and (not isinstance(lineage, str) or not lineage):
             raise Refusal("INVALID_TOKEN", "BINDING")
-        designation = lease.designated()
+        designation = _designated(lease)
         authority = designation.authority
         if lineage is not UNBOUND:
             # A dependency of another deployment or database is refused as such, before its lineage is
@@ -383,21 +406,22 @@ def _disown(lease, progress, reason):
     raise Refusal("COMMIT_UNKNOWN", reason)
 
 
-def _deliver(lease, progress, designation, request, xid, sequence, phase):
+def _deliver(lease, progress, authority, request, xid, sequence, phase):
     """The anchor of the armed transaction, by take or by the report that came with COMMIT.
 
-    Every other answer is a refusal.  Its reason tells whether the transaction itself has committed."""
+    Every other answer is a refusal.  Its reason tells whether the transaction itself has committed.
+    Only this answer can show that another backend acknowledged COMMIT, so nothing but the end of the
+    lease keeps the cycle from asking for it; the generation is compared afterwards."""
     report = sequence is not None
     if report:
         value = lease.reported()
         phase("reported", request=request, xid=xid, sequence=sequence, value=value)
-        _unchanged(lease, designation)
         answer = token_report.reported_outcome(value, sequence, request)
         if answer is None:
             _disown(lease, progress, "NO_REPORT")
     else:
         phase("before_take", request=request, xid=xid)
-        _unchanged(lease, designation)
+        lease.check()
         answer = lease.take(request)
     if not isinstance(answer, str):
         _disown(lease, progress, "UNKNOWN_ANSWER")
@@ -411,7 +435,6 @@ def _deliver(lease, progress, designation, request, xid, sequence, phase):
         anchor = parse_exact_token(answer)
     except TokenError:
         _disown(lease, progress, "TOKEN_MISMATCH")
-    authority = designation.authority
     if (anchor.request != request or xid is not None and anchor.xid != xid or
             (anchor.system, anchor.database) != (authority.system, authority.database)):
         _disown(lease, progress, "TOKEN_MISMATCH")
@@ -432,7 +455,7 @@ def write_cycle(lease, operation, request, *, report=False, require_lineage=Fals
     progress, warnings = WriteProgress(), ()
     refusal = reason = None
     try:
-        designation = lease.designated()
+        designation = _designated(lease)
         if lease.target != designation.writer:
             raise Refusal("AUTHORITY_UNKNOWN", "DESIGNATION")
         # The token's timeline is the writer's.
@@ -480,7 +503,7 @@ def write_cycle(lease, operation, request, *, report=False, require_lineage=Fals
         phase("committed", request=request, xid=xid)
         lease.ready()
 
-        anchor = _deliver(lease, progress, designation, request, xid, sequence, phase)
+        anchor = _deliver(lease, progress, designation.authority, request, xid, sequence, phase)
         _unchanged(lease, designation)
         phase("captured", request=request, token=anchor.token, xid=anchor.xid)
         return WriteDecision("EXACT", progress.state, token=anchor.token, lineage=lineage, warnings=warnings)

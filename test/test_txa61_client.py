@@ -278,7 +278,12 @@ class WorkloadCheckTests(unittest.TestCase):
         for answer, reason in (("UNAVAILABLE:REQUEST_MISMATCH", "REQUEST_MISMATCH"), ("UNAVAILABLE", "UNKNOWN_ANSWER"),
                                ("UNAVAILABLE:", "UNKNOWN_ANSWER"), ("UNAVAILABLE:mixed_Case", "UNKNOWN_ANSWER"),
                                ("UNAVAILABLE:TWO WORDS", "UNKNOWN_ANSWER"), ("OTHER:REASON", "UNKNOWN_ANSWER"),
-                               ("captured", "UNKNOWN_ANSWER"), (None, "UNKNOWN_ANSWER"), (7, "UNKNOWN_ANSWER")):
+                               ("UNAVAILABLE:BRAND_NEW", "UNKNOWN_ANSWER"), ("UNAVAILABLE:\u00c9", "UNKNOWN_ANSWER"),
+                               ("UNAVAILABLE:" + "A" * 65, "UNKNOWN_ANSWER"),
+                               ("captured", "UNKNOWN_ANSWER"), (None, "UNKNOWN_ANSWER"), (7, "UNKNOWN_ANSWER"),
+                               ("UNAVAILABLE:TRANSACTION_INELIGIBLE", "TRANSACTION_INELIGIBLE"),
+                               ("UNAVAILABLE:CONTROLLED_CALL_REQUIRED", "CONTROLLED_CALL_REQUIRED"),
+                               ("UNAVAILABLE:CAPTURE_TABLE_INELIGIBLE", "CAPTURE_TABLE_INELIGIBLE")):
             with self.subTest(answer=answer):
                 session, _ = opened(self, Backend(writer=True, answers={sb.receipts.WRITE_SQL: (answer,)}))
                 result = session.capture("request", "op")
@@ -336,7 +341,7 @@ class LineageTests(unittest.TestCase):
         self.assertEqual((sb.LINEAGE[2],) * 2, (captured.lineage, applied.dependency.lineage))
         self.assertEqual(("issuing-lineage",) * 2, (captured.envelope.binding, applied.envelope.binding))
         # A write that is not EXACT gives no dependency, and so no lineage for one.
-        backend = Backend(writer=True, answers={statements.TAKE_SQL: ("UNAVAILABLE:TWO_PHASE",)})
+        backend = Backend(writer=True, answers={statements.TAKE_SQL: ("UNAVAILABLE:SUBXACT_ABORT",)})
         session, _ = opened(self, backend)
         result = CALLERS[0].write(session)
         self.assertEqual(("COMMITTED_NO_TOKEN", None, None), (result.outcome, result.token, result.lineage))

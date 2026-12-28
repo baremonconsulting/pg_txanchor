@@ -200,6 +200,13 @@ class TrueWrites(unittest.TestCase):
         log = logged(LEASED, *OPENING, *WRITE_CYCLE) + logged(STRANGER, "SELECT now()")
         self.assertEqual(self.judged(log), set())
         self.assertEqual(self.judged(log + logged(STRANGER, TAKE)), {"unknown-backend"})
+        # The same statement for another request is none of this case's business.
+        self.assertEqual(self.judged(log + logged(STRANGER, TAKE.replace(REQUEST, "another"))), set())
+
+    def test_a_leased_backend_of_another_node(self):
+        found = case(self.row, second=logged(LEASED, *OPENING, *WRITE_CYCLE))
+        audit.audit_write(found, LINEAGES)
+        self.assertEqual(codes(found), {"unknown-backend"})
 
 
 class TrueStates(unittest.TestCase):
@@ -242,6 +249,13 @@ class TrueStates(unittest.TestCase):
             row = write_row("with-transaction-id", incarnation=dict(HOME, **{**HOME, **change}))
             self.assertEqual(judged_write(row, self.ARMED + logged(LEASED, COMMIT, TAKE)), {"other-backend"})
 
+    def test_a_backend_that_was_ended_after_its_commit(self):
+        """The end of an idle backend says nothing about the statement that it ran before."""
+        ended = "FATAL", "terminating connection due to administrator command"
+        row = refused_write("another-before-take", state="COMMITTED", outcome="COMMITTED_NO_TOKEN", effects=[EFFECT],
+                            replaced=True, others=[OTHER])
+        self.assertEqual(judged_write(row, self.ARMED + logged(LEASED, COMMIT, ended)), set())
+
     def test_a_statement_that_the_client_repeated(self):
         row = write_row("with-transaction-id")
         for sql in (BEGIN, ARM):
@@ -277,7 +291,8 @@ class TrueStates(unittest.TestCase):
         self.assertEqual(self.committed((LEASED, BEGIN, INSERT, COMMIT), key=7), 1)
         self.assertEqual(self.committed((LEASED, BEGIN, INSERT, XID_SQL, ("ERROR", "interrupted"), COMMIT), key=7), 0)
         self.assertEqual(self.committed((LEASED, BEGIN), (OTHER, INSERT), (LEASED, COMMIT), key=7), 1)
-        # COMMIT on a backend without a transaction commits nothing.
+        # The block ends with COMMIT, and a second COMMIT finds no transaction, as on another backend.
+        self.assertEqual(self.committed((LEASED, BEGIN, INSERT, COMMIT, COMMIT), key=7), 1)
         self.assertEqual(self.committed((LEASED, BEGIN, INSERT), (OTHER, COMMIT), key=7), 0)
 
 
@@ -300,6 +315,7 @@ class DisturbedWrites(unittest.TestCase):
             with self.subTest(boundary=boundary):
                 self.assertEqual(self.judged(f"another-{boundary}", log, **row), set())
                 self.assertEqual(self.judged(f"another-{boundary}", log, **{**row, "replaced": False}), {"replacement"})
+                self.assertIn("replacement", self.judged(f"another-{boundary}", log, **{**row, "token": TOKEN}))
                 # The adapter noticed too late: the other backend received a statement.
                 sent = logged(OTHER, SETTINGS)
                 self.assertEqual(self.judged(f"another-{boundary}", log + sent, **row), {"replacement"})
@@ -313,6 +329,13 @@ class DisturbedWrites(unittest.TestCase):
         self.assertEqual(self.judged("commit-fresh", logged(LEASED, *OPENING, *WRITE_CYCLE[:4]), **row),
                          {"other-case", "state-differs"})
         self.assertEqual(self.judged("id-busy", log, **row), {"other-case"})
+
+    def test_a_writer_that_may_not_write(self):
+        denied = "ERROR", "permission denied for function capture_write"
+        begun, row = logged(LEASED, *OPENING, *WRITE_CYCLE[:3]), dict(reason="42501")
+        self.assertEqual(self.judged("writer-user", begun + logged(LEASED, denied), **row), set())
+        self.assertEqual(self.judged("writer-user", begun + logged(STRANGER, denied), **row), {"other-case"})
+        self.assertEqual(self.judged("writer-user", begun, **row), {"other-case"})
 
     def test_a_lost_answer_is_the_last_one(self):
         row = dict(state="UNKNOWN", outcome="COMMIT_UNKNOWN", effects=[EFFECT])
@@ -502,6 +525,8 @@ class PlannedWrites(unittest.TestCase):
             self.assertEqual(judged_write(dict(row, redeclared=not row["redeclared"]), log), {"other-case"})
         row, (before, cycle, after) = self.row("receipt", "witness-take-lost")
         self.assertIn("other-case", judged_write(row, (before, cycle.replace(TAKE, IDENTITY), after)))
+        # Nothing ran on the other backend at all.
+        self.assertIn("other-case", judged_write(row, (logged(LEASED, *OPENING), logged(LEASED, *WRITE_CYCLE), "")))
 
     def test_a_witness_is_untrue_although_the_client_cannot_see_it(self):
         for caller in plan.CALLERS:
@@ -546,10 +571,36 @@ class Reads(unittest.TestCase):
                                    ("observation-after-wait", waited, 3), ("release", READ_CYCLE, 5)):
             log = logged(LEASED, *OPENING, *cycle[:place]) + logged(OTHER, cycle[place])
             with self.subTest(name=name):
-                self.assertEqual(self.judged(self.refused(f"moved-{name}", others=[OTHER]), log), set())
+                refused = self.refused(f"moved-{name}", others=[OTHER])
+                self.assertEqual(self.judged(refused, log), set())
+                # The statement stayed on the leased backend, or ran there as well.
+                self.assertEqual(self.judged(refused, logged(LEASED, *OPENING, *cycle[:place + 1])), {"other-case"})
+                self.assertEqual(self.judged(refused, log + logged(LEASED, cycle[place])), {"other-case"})
                 found = self.judged(self.row(f"moved-{name}", others=[OTHER]),
                                     log + logged(LEASED, *cycle[place + 1:]))
                 self.assertLessEqual({"foreign-answer", "broken-chain"}, found)
+
+    def test_a_lost_answer_of_the_read_is_the_last_one(self):
+        row, log = self.refused("lost-read"), logged(LEASED, *OPENING, *READ_CYCLE[:4])
+        self.assertEqual(self.judged(row, log), set())
+        self.assertEqual(self.judged(row, log + logged(LEASED, COMMIT)), {"other-case"})
+        self.assertEqual(self.judged(self.row("lost-read"), logged(LEASED, *OPENING, *READ_CYCLE)), {"other-case"})
+
+    def test_a_released_row_rests_on_statements_that_succeeded(self):
+        for place in range(len(READ_CYCLE)):
+            log = (logged(LEASED, *OPENING, *READ_CYCLE[:place + 1], ("ERROR", "interrupted")) +
+                   logged(LEASED, *READ_CYCLE[place + 1:]))
+            with self.subTest(statement=READ_CYCLE[place]):
+                self.assertEqual(self.judged(self.row("kept-1"), log), {"broken-chain"})
+
+    def test_the_role_is_asked_for_first(self):
+        log = logged(LEASED, *OPENING, OBSERVE, ROLE, *READ_CYCLE[1:])
+        self.assertEqual(self.judged(self.row("kept-1"), log), {"broken-chain"})
+
+    def test_a_leased_backend_of_another_node(self):
+        found = case(self.row("kept-1"), writer=logged(LEASED, *OPENING, *READ_CYCLE))
+        audit.audit_read(found, "reader", [EFFECT])
+        self.assertEqual(codes(found), {"unknown-backend"})
 
     def test_a_transaction_that_began_elsewhere(self):
         log = logged(LEASED, *OPENING, *READ_CYCLE[:2]) + logged(OTHER, BEGIN_READ) + logged(LEASED, READ)
@@ -746,6 +797,7 @@ class ExpiredWrites(unittest.TestCase):
             ended = self.ENDED if name == "expired-writes" else [self.LOST] * plan.EXPIRED
             with self.subTest(name):
                 self.assertEqual(self.judged(self.row(name), *ended), set())
+                self.assertEqual(self.judged(self.row(name, left=audit.GONE_SECONDS), *ended), set())
                 late = self.row(name, left=audit.GONE_SECONDS + 0.1)
                 self.assertEqual(self.judged(late, *ended), {"backends-left"})
 
@@ -834,6 +886,10 @@ class Topology(unittest.TestCase):
         # The observation has to be consistent.
         self.assertEqual(self.judged(self.row("cascade", held=dict(lost, effects=[EFFECT]))), {"log-and-rows"})
         self.assertEqual(self.judged(self.row("cascade", held=dict(lost, record=dict(outcome="VERIFIED")))),
+                         {"log-and-rows", "false-satisfied"})
+        # It holds a row for this request that nobody wrote.
+        other = dict(EFFECT, value=[REQUEST, "op-2", XID])
+        self.assertEqual(self.judged(self.row("cascade", held=dict(lost, effects=[other]))),
                          {"log-and-rows", "false-satisfied"})
 
     def test_a_history_that_nobody_designated(self):
@@ -1076,8 +1132,34 @@ class WholeRun(unittest.TestCase):
         self.parts["topology"]["rows"]["build"][0]["source_manifest_sha256"] = "0" * 64
         self.assertEqual(self.run_audit()[0], 1)
         self.setUp()
+        self.result["source_manifest_sha256"] = "0" * 64
+        self.assertEqual(self.run_audit()[0], 1)
+        self.setUp()
         self.result["result"] = "FAIL"
         self.assertEqual(self.run_audit()[0], 2)
+
+    def test_evidence_of_another_server(self):
+        for change in (dict(mode="replay-barrier"), dict(version="postgres (PostgreSQL) 19.1")):
+            with self.subTest(change=change):
+                self.setUp()
+                self.parts["topology"]["rows"]["build"][0].update(change)
+                self.assertEqual(self.run_audit()[0], 1)
+
+    def test_every_kind_of_case_is_judged(self):
+        """A fault in one row of each kind, which only the check of that kind looks for."""
+        for part, kind, change, code in (
+                ("sessions", "core-writes", dict(lineage=None), "other-lineage"),
+                ("sessions", "core-reads", dict(leased_since=1), "other-backend"),
+                ("sessions", "core-sessions", dict(requests=1), "kept"),
+                ("sessions", "core-unproved", dict(reason="NODE_EVIDENCE"), "unproved"),
+                ("sessions", "core-expired", dict(left=60), "backends-left"),
+                ("topology", "core-topology", dict(histories=dict(reader="1\t0/1\tx", designated="")), "other-case")):
+            with self.subTest(kind):
+                self.setUp()
+                self.parts[part]["rows"][kind][0].update(change)
+                exit_code, report = self.run_audit()
+                self.assertEqual(exit_code, 1)
+                self.assertIn(code, {item["code"] for item in report["findings"]})
 
 
 if __name__ == "__main__":

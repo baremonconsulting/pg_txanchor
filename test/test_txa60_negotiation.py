@@ -84,6 +84,12 @@ class NegotiationVectorTests(unittest.TestCase):
                     negotiation.parse(answer(without_incarnation(state)))
                 self.assertEqual("UNSUPPORTED:NEGOTIATION_MALFORMED", refused.exception.outcome)
 
+    def test_an_error_value_that_is_no_sqlstate_has_no_meaning(self):
+        """What a driver gives instead of an SQLSTATE says nothing of the connection or of a cancel."""
+        for value in ("08 text", "57014x", "", 57014, b"08006", ["40001"]):
+            with self.subTest(value=value):
+                self.assertEqual("UNSUPPORTED:SQLSTATE_UNKNOWN", negotiation.error_outcome(value))
+
     def test_only_a_ready_result_is_kept(self):
         for vector in self.vectors:
             with self.subTest(vector=vector["name"]):

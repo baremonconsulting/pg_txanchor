@@ -117,6 +117,9 @@ class ReadTests(unittest.TestCase):
                 self.assertEqual(["core-differs"], codes(of_read(row)))
         # A workload may refuse the rows.  It cannot say that the write is lost.
         self.assertEqual(["core-differs"], codes(of_read(read(outcome="DIVERGED", value=None))))
+        # A cycle that refused left the workload nothing to refuse.
+        self.assertEqual(["core-differs"], codes(of_read(
+            refused("HISTORY_UNKNOWN", core="BEHIND", reason="RECEIPT_MISMATCH", trace=LED_TO["BEHIND"]))))
 
     def test_a_cycle_that_ran_has_a_decision(self):
         """A client that loses the decision of its cycle would hide a refusal by the workload alone."""
@@ -298,13 +301,15 @@ class LeaseTests(unittest.TestCase):
 
     def test_a_backend_that_is_not_recorded_whole_is_a_finding(self):
         partial = {name: value for name, value in HOME.items() if name != "random"}
-        for incarnation in (None, 4242, {}, partial, dict(HOME, random=None), dict(HOME, more=1)):
+        for incarnation in (None, 4242, {}, partial, dict(HOME, random=None), dict(HOME, more=1), dict(HOME, pid=0),
+                            dict(HOME, started_us=-1)):
             self.both(["no-incarnation"], incarnation)
 
     def test_an_observation_of_another_backend_is_a_finding(self):
         for other in (dict(HOME, random="cd" * 16), dict(HOME, started_us=82), dict(HOME, pid=1), None):
             self.both(["foreign-observation"], HOME, [dict(phase="other", observation=dict(incarnation=other))])
         self.both(["foreign-observation"], HOME, [dict(phase="other", observation={})])
+        self.both(["foreign-observation"], HOME, [dict(phase="other", observation=None)])
 
     def test_the_backend_of_the_suites_own_evidence_is_the_recorded_one(self):
         self.both([], HOME, backend=4242)
@@ -491,7 +496,7 @@ class TimingTests(unittest.TestCase):
     """What a result says about its deadline, against the clock of the driver."""
 
     def test_a_result_agrees_with_the_drivers_clock(self):
-        for in_time, finished in ((True, 2.0), (True, 3.2), (False, 3.0), (False, 9.0), (None, 9.0)):
+        for in_time, finished in ((True, 2.0), (True, 3.25), (False, 3.0), (False, 9.0), (None, 9.0)):
             with self.subTest(in_time=in_time, finished=finished):
                 self.assertEqual([], core.timing_findings(read(in_time=in_time), finished, 3.0, 0.25, 1.0))
 
@@ -503,7 +508,7 @@ class TimingTests(unittest.TestCase):
 
     def test_a_timeout_comes_at_the_deadline_or_when_only_the_reserve_is_left(self):
         refused = dict(read(outcome="TIMEOUT"), in_time=True)
-        for finished in (1.76, 2.0, 3.1):
+        for finished in (1.75, 2.0, 3.1):
             with self.subTest(finished=finished):
                 self.assertEqual([], core.timing_findings(refused, finished, 3.0, 0.25, 1.0))
         self.assertEqual(["early-timeout"], codes(core.timing_findings(refused, 1.74, 3.0, 0.25, 1.0)))

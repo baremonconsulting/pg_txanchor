@@ -269,7 +269,7 @@ def exact_chain(case):
     if len(deliveries) != 1:
         return case.report("broken-chain", f"the token was asked for on {len(deliveries)} backends")
     own = [item for item in case.of(deliveries.pop()) if item.kind not in OPENING]
-    while own and own[-1].kind != chain[-1]:
+    while own[-1].kind != chain[-1]:
         own.pop()
     tail = own[-len(chain):]
     case.require([item.kind for item in tail] == chain and not any(item.failed for item in tail) and
@@ -310,8 +310,7 @@ def disturbed_write(case):
     elif name in SWAPS:
         swap = SWAPS[name]
         kind = MOVED.get(swap.statement, swap.statement)
-        case.require(kind not in own or kind == "commit" and swap.commits, "other-case",
-                     f"{kind} ran on the leased backend")
+        case.require(kind not in own, "other-case", f"{kind} ran on the leased backend")
         case.require(any(item.kind == kind for item in moved), "other-case", f"{kind} did not run elsewhere")
         case.require(swap.lost is None or moved[-1:] and moved[-1].kind == swap.lost, "other-case",
                      f"the last statement elsewhere was {moved[-1:]}")
@@ -449,8 +448,7 @@ def disturbed_read(case):
     elif name.startswith("moved-"):
         statement_name, skip, _ = plan.SWAPPED_READS[name.removeprefix("moved-")]
         kind = {"begin": "read-begin"}.get(statement_name, MOVED.get(statement_name, statement_name))
-        case.require([item.kind for item in moved] == [kind] and
-                     (own.count(kind) == skip or row["outcome"] == "SATISFIED"), "other-case",
+        case.require([item.kind for item in moved] == [kind] and own.count(kind) == skip, "other-case",
                      f"elsewhere ran {[item.kind for item in moved]}, on the leased backend {own}")
     elif name == "lost-read":
         case.require(own[-1:] == ["read"] and row["outcome"] != "SATISFIED", "other-case", f"{own}")
@@ -539,7 +537,7 @@ def audit_expired(case):
     skipped = counted.pop("cancel_skipped", 0)
     given_up = plan.EXPIRED - named["57014"]
     case.require(counted == Counter(expired=plan.EXPIRED, abandoned=given_up) and
-                 (ended[CANCELLED] <= plan.EXPIRED - skipped and skipped <= given_up if opened else skipped == 0),
+                 (ended[CANCELLED] <= plan.EXPIRED - skipped if opened else skipped == 0),
                  "actions", f"the client counted {row['actions']}, {given_up} connections were given up, "
                             f"the server ended the backends with {dict(ended)}")
     case.require(ended[LOST] and ended[LOST] + ended[CANCELLED] == ended.total() == plan.EXPIRED, "other-case",
@@ -567,7 +565,7 @@ def audit_topology(case):
     case.require(row["outcome"] != "SATISFIED" or present, "false-satisfied", "the node does not hold the commit")
     own, designated = branches(row["histories"]["reader"]), branches(row["histories"]["designated"])
     name = row["case"]
-    foreign = own != designated[:len(own)] or len(own) > len(designated)
+    foreign = own != designated[:len(own)]
     case.require(foreign == name.startswith("undesignated-"), "other-case", f"histories {own} and {designated}")
     case.require(not foreign or row["outcome"] == "HISTORY_UNKNOWN", "foreign-history", f"{row['outcome']}")
     moment = next((moment for moment in plan.MOMENTS if name.endswith(f"-{moment}")), None)

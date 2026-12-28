@@ -74,9 +74,13 @@ class ReadTests(unittest.TestCase):
                 self.assertEqual([], core.read_findings(read(binding=binding), bound=False))
 
     def test_missing_evidence_is_a_finding(self):
-        row = read()
-        del row["core"]
-        self.assertEqual(["core-differs"], codes(core.read_findings(row)))
+        for row in (read(), refused("TOPOLOGY_CHANGED")):
+            with self.subTest(outcome=row["outcome"]):
+                del row["core"]
+                self.assertEqual(["no-decision"], codes(core.read_findings(row)))
+        row = written("WRITE_FAILED", "NOT_COMMITTED")
+        del row["state"]
+        self.assertEqual(["no-state"], codes(core.write_findings(row, [])))
 
 
 class OwnWriteTests(unittest.TestCase):

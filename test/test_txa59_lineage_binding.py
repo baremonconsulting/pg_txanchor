@@ -224,12 +224,8 @@ class ProviderTests(unittest.TestCase):
         self.fixture.incarnations["restored", 1] = designated[1]
         self.assertEqual(self.declare("restored", History(1)), designated)
 
-    def test_the_protocol_fixture_declares_no_incarnations_of_its_own(self):
-        writer = types.SimpleNamespace(name="writer", port=27001, data=self.fixture.path / "writer", db="postgres")
-        document = protocol.ProtocolFixture.declare(self.fixture, Authority(SYSTEM, 5, History(1), frozenset()),
-                                                    writer, [])
-        self.assertNotIn("lineage", document)
-        self.assertEqual(dict(AuthorityFile(self.fixture.document, operator_uid=os.getuid()).load().lineage), {})
+    def test_every_direct_fixture_declares_them(self):
+        self.assertIs(fixtures.ApplicationFixture.declare, protocol.ProtocolFixture.declare)
 
 
 if __name__ == "__main__":

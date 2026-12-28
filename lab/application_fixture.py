@@ -1,6 +1,5 @@
 """Private direct TLS fixture and independent write observations for TXA-23."""
 
-import json
 import os
 import re
 import secrets
@@ -31,40 +30,14 @@ class ApplicationFixture(ProtocolFixture):
             for role, password in self.app_passwords.items():
                 stream.write(f"*:*:*:{role}:{password}\n")
         authority = AuthorityFile(self.document, operator_uid=os.getuid())
-        clients = [TracedClient(authority, user=role, passfile=self.app_passfile, unbound_tokens=False)
+        clients = [TracedClient(authority, user=role, passfile=self.app_passfile)
                    for role in (APP_WRITER, APP_READER)]
         self.app_client = ApplicationClient(*clients)
         self.writes = []
         self.writes_lock = Lock()
-        # The operator's lineage incarnations, by writer and timeline.
-        self.incarnations = {}
 
     def secrets(self):
         return [*super().secrets(), *self.app_passwords.values()]
-
-    def declare(self, authority, writer, readers, *, other=()):
-        """Declare a writer with one lineage incarnation for every timeline of its history.
-
-        The fixture is the operator.  A branch receives a generated incarnation
-        when its writer is first designated and keeps it in every later
-        declaration.  For the timelines that the writer inherited it keeps the
-        incarnations of the declaration that it replaces: in these fixtures a
-        newly designated writer continues the history that was designated before
-        it.  A writer restored on its own timeline is another writer and so
-        another branch.
-        """
-        history = authority.history
-        try:
-            replaced = json.loads(self.document.read_text(encoding="utf-8")).get("lineage", {})
-        except FileNotFoundError:
-            replaced = {}
-        for timeline in (*(parent for parent, _ in history.forks), history.tli):
-            if (writer.name, timeline) not in self.incarnations:
-                inherited = replaced.get(str(timeline)) if timeline != history.tli else None
-                self.incarnations[writer.name, timeline] = inherited or secrets.token_hex(16)
-        lineage = {str(timeline): incarnation for (name, timeline), incarnation in self.incarnations.items()
-                   if name == writer.name}
-        return super().declare(authority, writer, readers, other=other, lineage=lineage)
 
     def start(self, node):
         auth = node.data / "pg_hba.conf"

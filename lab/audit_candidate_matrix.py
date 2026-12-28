@@ -4,6 +4,7 @@ import argparse
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from audit_core import read_findings
 from audit_direct_protocol import branch_interval, check_replay_prefix
 from audit_lineage import (CORE_VIEWS, LOSSY, READ_OUTCOMES, MissingEvidence, audit_command, audit_seed, check,
                            excluded_by_fork, keyed, lsn, read_json, rows)
@@ -123,7 +124,8 @@ def candidate_seed(path, summary):
     storage, = rows(path, "storage")
     check(storage["verified_archive_files"] > 0, f"{path}: missing archive inventory check")
     outcomes = Counter()
-    verdicts = Counter(false_satisfied=0, false_diverged=0, eligible_refusals=0, outcome_mismatches=0)
+    verdicts = Counter(false_satisfied=0, false_diverged=0, eligible_refusals=0, outcome_mismatches=0,
+                       core_disagreements=0)
     route_refusals = Counter()
     baselines = Counter()
     case_counts = Counter()
@@ -169,6 +171,9 @@ def candidate_seed(path, summary):
             verdicts["eligible_refusals"] += wanted == "SATISFIED" and actual != wanted
             mismatch = (actual, receipt) != (wanted, expected_receipt)
             verdicts["outcome_mismatches"] += mismatch
+            # The SQL driver of the scenarios captured these tokens, and it binds them to no lineage.
+            verdicts["core_disagreements"] += bool(
+                read_findings(dict(observed, outcome=actual, value=receipt), bound=False))
             if refused_route:
                 route_refusals[name] += actual == "AUTHORITY_UNKNOWN" and receipt is None
             if mismatch:

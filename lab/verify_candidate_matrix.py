@@ -15,11 +15,11 @@ from threading import Event
 
 from capture_boundaries import Geometry, aligned_commit, pad_to, sample
 from capture_oracle import Evidence, INSERT_SQL, LOW_XID, Lab, lsn, lsn_text, need_oracle, query, require, settle_catalogs, value
-from direct_authority import Refusal
 from direct_client import ReadResult
-from direct_fixture import ProtocolFixture
+from direct_fixture import ProtocolFixture, decided
 from lineage import Point
 from lineage_lab import PORTS_PER_SEED, observe
+from outcomes import Refusal
 from verify_candidate import substitute_history
 from verify_lineage import check_loopback_ports, prune_completed_fixture, run_scenario, verify_completed_fixture
 
@@ -35,6 +35,9 @@ class ForkCalibration(Lab):
 
 
 class CandidateFixture(ProtocolFixture):
+    # The SQL driver of the lineage scenarios captures the tokens.
+    unbound_tokens = True
+
     def __init__(self, path, evidence, port, seed):
         super().__init__(path, evidence, port)
         self.verify_records = True
@@ -186,7 +189,7 @@ class CandidateFixture(ProtocolFixture):
                 try:
                     session = stack.enter_context(self.client.open(node.name))
                 except Refusal as error:
-                    refusal = ReadResult(error.outcome)
+                    refusal = ReadResult(error.outcome, reason=error.reason)
                 if session:
                     session.handler = at_gate
                     if marker:
@@ -208,7 +211,7 @@ class CandidateFixture(ProtocolFixture):
                         want = "AUTHORITY_UNKNOWN"
                     if missing_receipts:
                         # The replacement database has no extension: the negotiation,
-                        # the first statement of the session, finds no schema.
+                        # the first statement that calls one of its functions, finds no schema.
                         want = "UNSUPPORTED:3F000"
                     trace = []
                     if session:
@@ -220,7 +223,8 @@ class CandidateFixture(ProtocolFixture):
                     expect_receipt = (anchor.request, f"op-{anchor.request}", anchor.xid) if want == "SATISFIED" else None
                     item = dict(request=anchor.request, token=token, expected=want,
                                 expected_receipt=expect_receipt, isolation=isolation,
-                                actual=answer.outcome, receipt=answer.receipt, trace=trace)
+                                actual=answer.outcome, receipt=answer.receipt, trace=trace,
+                                **(decided(answer) if session else dict(reason=answer.reason, core=None)))
                     if (answer.outcome, answer.receipt) != (want, expect_receipt):
                         self.evidence.save("candidate-failure", dict(case=label, target=node.name, **item))
                         require(False, f"{label} wanted {want} for {anchor.request}; got {answer}")

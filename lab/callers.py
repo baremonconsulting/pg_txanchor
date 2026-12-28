@@ -76,7 +76,7 @@ class ApplicationCaller(_Caller):
         return self._fixture.app_passfile
 
     def renew(self, **options):
-        super().renew(unbound_tokens=False, **options)
+        super().renew(**options)
         self._application = ApplicationClient(self.client, self.client)
 
     def key(self, request):

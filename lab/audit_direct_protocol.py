@@ -55,6 +55,8 @@ BARRIER_READS = {
     "T35-lost-on-authority": "DIVERGED",
 }
 BARRIER_CASES = BARRIER_READS.keys()
+# The SQL driver of the lineage scenarios captured these tokens, and it binds them to no lineage.
+UNBOUND_READS = BARRIER_READS.keys() - {"authority-child-token"}
 
 
 def check_cases(directory, expected):
@@ -139,9 +141,8 @@ def audit_reads(directory, expected, cases):
         false_satisfied += row["outcome"] == "SATISFIED" and (want != "SATISFIED" or row["receipt"] != receipt)
         false_diverged += row["outcome"] == "DIVERGED" and want != "DIVERGED"
         # The cycle decides without the receipt.  A read that only the check of the receipt refused
-        # would have reached a caller that has no such check.  These cases read tokens without their
-        # lineage; the lineage cases read them with it.
-        differs += bool(read_findings(dict(row, value=row["receipt"]), bound=False))
+        # would have reached a caller that has no such check.
+        differs += bool(read_findings(dict(row, value=row["receipt"]), bound=case not in UNBOUND_READS))
         if (row["outcome"], row["receipt"]) != (want, receipt):
             errors.append(case)
         check((row["expected"], row["expected_receipt"]) == (want, receipt),

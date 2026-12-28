@@ -46,6 +46,18 @@ def decided(result):
                 state=envelope.state, warnings=list(envelope.warnings))
 
 
+def recorded(result, *fields):
+    """A result as evidence keeps it: its outcome, the named fields that its caller got, and what
+    `decided` says about it."""
+    return dict(decided(result), outcome=result.outcome, **{name: getattr(result, name) for name in fields})
+
+
+def not_opened(refusal):
+    """The same for a request whose session was refused: no cycle ran for it."""
+    return dict(outcome=refusal.outcome, reason=refusal.reason, core=None, in_time=None, binding=None, state=None,
+                warnings=[])
+
+
 class TracedSession(DirectSession):
     def __init__(self, *args):
         self.trace = []
@@ -66,16 +78,30 @@ class TracedSession(DirectSession):
         """A suite that sends several requests in one session gives them one deadline."""
         return deadline or self._shared
 
+    def capture(self, *args, **options):
+        captured = super().capture(*args, **options)
+        if captured.token is not None:
+            self._client.issued[captured.token] = captured.lineage
+        return captured
+
+    def protected_read(self, request, token, **options):
+        """The suites hand tokens on as strings.  A token that this client captured is read with the
+        lineage that its capture named."""
+        if isinstance(token, str):
+            options.setdefault("lineage", self._client.issued.get(token))
+        return super().protected_read(request, token, **options)
+
 
 class TracedClient(DirectClient):
-    """The client of the conformance suites.  They check the content of what they read against evidence
-    that the client does not use, so they may read a token without its lineage."""
+    """The client of the conformance suites, with a trace of every cycle."""
 
     session_class = TracedSession
 
-    def __init__(self, *args, unbound_tokens=True, **kwargs):
-        super().__init__(*args, unbound_tokens=unbound_tokens, **kwargs)
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
         self.dials = []
+        # The lineage that each capture of this client named, by token.
+        self.issued = {}
 
     def open(self, label=None, *, writer=False, deadline=None):
         return super().open(label, writer=writer, deadline=deadline or Deadline(REQUEST_BUDGET_S))
@@ -86,6 +112,10 @@ class TracedClient(DirectClient):
 
 
 class ProtocolFixture(Fixture):
+    # Whether the suite reads tokens that another driver captured.  Those have no lineage, and the suite
+    # checks the content of what it reads against evidence that the client does not use.
+    unbound_tokens = False
+
     def __init__(self, path, evidence, port, *, barrier=False):
         super().__init__(path, evidence, port)
         self.barrier = barrier
@@ -103,7 +133,10 @@ class ProtocolFixture(Fixture):
             for user, password in self.passwords.items():
                 stream.write(f"*:*:*:{user}:{password}\n")
         self.client = TracedClient(AuthorityFile(self.document, operator_uid=os.getuid()),
-                                   user=PROBE_USER, reader_user=READER_USER, passfile=self.passfile)
+                                   user=PROBE_USER, reader_user=READER_USER, passfile=self.passfile,
+                                   unbound_tokens=self.unbound_tokens)
+        # The operator's lineage incarnations, by writer and timeline.
+        self.incarnations = {}
 
     def secrets(self):
         """The passwords of this run, which no evidence may contain."""
@@ -169,17 +202,39 @@ class ProtocolFixture(Fixture):
         return dict(route="direct", host=self.host(node), address="127.0.0.1", port=node.port,
                     ca=str(self.tls / node.name / "cert.pem"))
 
-    def declare(self, authority, writer, readers, *, other=(), lineage=None):
+    def declare(self, authority, writer, readers, *, other=()):
+        """Declare a writer, its readers, and one lineage incarnation for every timeline of its history."""
         endpoints = {node.name: self.endpoint(node) for node in (writer, *readers)}
         endpoints.update(other)
         history = history_bytes(writer.data / "pg_wal", authority.history.tli).decode("ascii")
         declaration = dict(format=1, system=authority.system, database=writer.db,
                            database_oid=authority.database, timeline=authority.history.tli, history=history,
-                           writer=writer.name, readers=[node.name for node in readers], endpoints=endpoints)
-        if lineage is not None:
-            declaration["lineage"] = lineage
+                           writer=writer.name, readers=[node.name for node in readers], endpoints=endpoints,
+                           lineage=self._lineages(writer.name, authority.history))
         self.replace_declaration(declaration)
         return declaration
+
+    def _lineages(self, writer, history):
+        """The operator's lineage incarnations for the history of a writer.
+
+        The fixture is the operator.  A branch receives a generated incarnation
+        when its writer is first designated and keeps it in every later
+        declaration.  For the timelines that the writer inherited it keeps the
+        incarnations of the declaration that it replaces: in these fixtures a
+        newly designated writer continues the history that was designated before
+        it.  A writer restored on its own timeline is another writer and so
+        another branch.
+        """
+        try:
+            replaced = json.loads(self.document.read_text(encoding="utf-8")).get("lineage", {})
+        except FileNotFoundError:
+            replaced = {}
+        for timeline in (*(parent for parent, _ in history.forks), history.tli):
+            if (writer, timeline) not in self.incarnations:
+                inherited = replaced.get(str(timeline)) if timeline != history.tli else None
+                self.incarnations[writer, timeline] = inherited or secrets.token_hex(16)
+        return {str(timeline): incarnation for (name, timeline), incarnation in self.incarnations.items()
+                if name == writer}
 
     def replace_declaration(self, document):
         with NamedTemporaryFile(dir=self.operator, delete=False, mode="w", encoding="utf-8") as file:

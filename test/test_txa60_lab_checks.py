@@ -351,10 +351,10 @@ class CandidateMatrixTests(unittest.TestCase):
         self.assertIn(self.CLIENT, matrix_audit.WIRE_OUTCOMES)
         self.assertNotIn("UNSUPPORTED:42883", matrix_audit.WIRE_OUTCOMES)
 
-    def audited(self, outcome):
+    def audited(self, outcome, **changes):
         """The counters of the audit for a seed that holds only the row that the matrix saved for T34."""
         (_, row), = self.read(self.CLIENT)
-        row["observations"][0]["actual"] = outcome
+        row["observations"][0].update(changes, actual=outcome)
         result = dict(seed=1, result="PASS", outcomes={outcome: 1}, cases={"T34": 1})
         fork = 2 ** 24 + 8192
         records = {
@@ -384,6 +384,11 @@ class CandidateMatrixTests(unittest.TestCase):
         self.assertEqual(1, self.audited("UNSUPPORTED")["outcome_mismatches"])
         with self.assertRaisesRegex(RuntimeError, "T34: invalid read outcome"):
             self.audited("UNSUPPORTED:42883")
+
+    def test_the_audit_asks_whether_the_cycle_itself_refused(self):
+        self.assertEqual(0, self.audited(self.CLIENT)["core_disagreements"])
+        # The outcome is as required, and only the workload's own check of the rows gave it.
+        self.assertEqual(1, self.audited(self.CLIENT, core="SATISFIED", in_time=True)["core_disagreements"])
 
 
 if __name__ == "__main__":

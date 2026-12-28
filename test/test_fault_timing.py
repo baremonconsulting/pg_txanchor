@@ -1,22 +1,20 @@
 """Checks that independent fault-audit counters cannot hide mismatches."""
 
 import copy
-import importlib.util
 import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lab"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from fault_schedule import plan
+import scripted_backend as sb  # noqa: E402  (the loader of the lab modules)
 
-# The audit shares constants with the laboratory driver, which needs psycopg2.
-HAVE_PSYCOPG2 = importlib.util.find_spec("psycopg2") is not None
-if HAVE_PSYCOPG2:
-    from audit_fault_timing import (Results, check_schedule, covered_read, equal_fork_oracle, monotonic,
-                                    observed_coverage)
-    from audit_lineage import MissingEvidence
+# The audit shares constants with the laboratory driver, which needs psycopg2 or its stand-in.
+audit, schedule, lineage_audit = sb.load("audit_fault_timing", "fault_schedule", "audit_lineage")
+plan, MissingEvidence = schedule.plan, lineage_audit.MissingEvidence
+Results, check_schedule, covered_read = audit.Results, audit.check_schedule, audit.covered_read
+equal_fork_oracle, monotonic, observed_coverage = audit.equal_fork_oracle, audit.monotonic, audit.observed_coverage
 
 
 def positive_read():
@@ -41,7 +39,6 @@ def positive_read():
     return row, anchor
 
 
-@unittest.skipUnless(HAVE_PSYCOPG2, "psycopg2 is not installed")
 class CoveredReadTests(unittest.TestCase):
     def test_a_complete_release_is_accepted(self):
         covered_read(*positive_read())
@@ -71,7 +68,6 @@ class CoveredReadTests(unittest.TestCase):
             covered_read(row, anchor)
 
 
-@unittest.skipUnless(HAVE_PSYCOPG2, "psycopg2 is not installed")
 class IndependentWitnessTests(unittest.TestCase):
     def test_a_positive_result_without_covering_replay_fails(self):
         with self.assertRaisesRegex(RuntimeError, "uncovered"):
@@ -95,7 +91,51 @@ class IndependentWitnessTests(unittest.TestCase):
             check_schedule(dict(group="fork", seed=19001, plan=plan("fork", 19002)), "fork", 19001)
 
 
-@unittest.skipUnless(HAVE_PSYCOPG2, "psycopg2 is not installed")
+class CycleTests(unittest.TestCase):
+    """What the audit asks of a result besides its outcome."""
+
+    def read(self, **changes):
+        results, row = Results(), dict(outcome="HISTORY_UNKNOWN", core="HISTORY_UNKNOWN", reason=None, in_time=True,
+                                       binding="issuing-lineage", receipt=None)
+        row.update(changes)
+        results.compare("sibling", row["outcome"], equal_fork_oracle(row["outcome"]), "SATISFIED", lost="sibling")
+        results.follows("sibling", row, row["receipt"])
+        return results.summary()
+
+    def test_a_refusal_of_the_cycle_passes(self):
+        summary = self.read()
+        self.assertEqual((summary["result"], summary["core_disagreements"]), ("PASS", 0))
+        self.assertNotIn("disagreements", summary)
+
+    def test_a_refusal_by_the_check_of_the_receipt_alone_fails(self):
+        # The outcome is as required, and a caller without such a check would have received the rows.
+        summary = self.read(core="SATISFIED", reason="RECEIPT_MISMATCH")
+        self.assertEqual((summary["result"], summary["outcome_mismatches"], summary["core_disagreements"]),
+                         ("FAIL", 0, 1))
+        self.assertEqual("workload-refusal", summary["disagreements"][0]["finding"])
+
+    def test_a_read_of_a_token_without_its_lineage_fails(self):
+        self.assertEqual("unbound-read", self.read(binding="none")["disagreements"][0]["finding"])
+
+    def written(self, state, wanted, rows, outcome="COMMIT_UNKNOWN", token=None):
+        results = Results()
+        results.wrote("during", dict(outcome=outcome, state=state, token=token), wanted, rows)
+        return [found["finding"] for found in results.disagreements]
+
+    def test_a_write_reports_the_state_of_its_last_completed_step(self):
+        row = [["r1", "op-r1", "700"]]
+        self.assertEqual([], self.written("UNKNOWN", "UNKNOWN", row))
+        self.assertEqual([], self.written("NOT_COMMITTED", "NOT_COMMITTED", [], outcome="WRITE_FAILED"))
+        # BEGIN was sent, so this write has started.
+        self.assertEqual(["state-differs"],
+                         self.written("NOT_STARTED", "NOT_COMMITTED", [], outcome="WRITE_FAILED"))
+
+    def test_a_state_that_the_writer_does_not_bear_out_fails(self):
+        row = [["r1", "op-r1", "700"]]
+        self.assertEqual(["state-untrue"], self.written("NOT_COMMITTED", "NOT_COMMITTED", row, outcome="WRITE_FAILED"))
+        self.assertEqual(["state-untrue"], self.written("COMMITTED", "COMMITTED", [], outcome="COMMITTED_NO_TOKEN"))
+
+
 class FaultTimingAuditTests(unittest.TestCase):
     def test_numeric_comparison_counts_distinct_lost_commits(self):
         results = Results()

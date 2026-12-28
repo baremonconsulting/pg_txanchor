@@ -54,7 +54,7 @@ from capture_boundaries import configure
 from capture_oracle import lsn_text, query, require, value
 from contract_sql import MAX_WAIT_MS
 from direct_authority import Refusal
-from direct_fixture import TracedClient, TracedSession, decided
+from direct_fixture import TracedClient, TracedSession, decided, not_opened
 from lineage import Observation, parse_lsn
 from request_bounds import Deadline
 
@@ -260,7 +260,8 @@ class Runner:
     def _read(self, record, captured):
         request = record["request"]
         submitted = self._clock()
-        record["submitted"] = round(submitted - self.t0, 6)
+        # No cycle has decided this read yet; the driver's own gate may refuse it.
+        record.update(submitted=round(submitted - self.t0, 6), core=None)
         latest = submitted + self.budget_s - self.reserve_s
         admission = self.gate.enter(latest - 0.001, request)
         decided = self._clock()
@@ -283,8 +284,7 @@ class Runner:
                     self._answer(record, session, captured, wait_ms)
                 record["closed"] = self._now()
             except Refusal as error:
-                record["finished"] = self._now()
-                record["outcome"] = error.outcome
+                record.update(not_opened(error), finished=self._now())
                 cause = error.__cause__
                 record["cause"] = " ".join(str(cause).split())[:400] if cause is not None else None
         finally:
@@ -358,8 +358,7 @@ class DeadlineRunner(Runner):
                 self._answer(record, session, captured, MAX_WAIT_MS)
             record["closed"] = self._now()
         except Refusal as error:
-            record["finished"] = self._now()
-            record["outcome"] = error.outcome
+            record.update(not_opened(error), finished=self._now())
             cause = error.__cause__
             record["cause"] = " ".join(str(cause).split())[:400] if cause is not None else None
         finally:

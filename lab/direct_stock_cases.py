@@ -11,7 +11,7 @@ from psycopg2 import sql
 from capture_oracle import FLUSH_SQL, INSERT_SQL, Lab, lsn, lsn_text, query, require, value
 from backend_lease import BackendLease
 from contract_sql import WAIT_SQL
-from direct_fixture import decided, pooler
+from direct_fixture import recorded, pooler
 from lineage import COVERED, coverage, parse_exact_token
 from lineage_lab import observe
 from outcomes import Refusal
@@ -40,7 +40,7 @@ def read_case(fixture, node, case, token, wanted="SATISFIED", *, handler=None, i
                                                        history=asdict(declared.history),
                                                        readers=sorted(declared.endpoints)),
                                         policy_before=before_policy.revision, policy_after=after_policy.revision,
-                                        outcome=result.outcome, receipt=result.receipt, **decided(result)))
+                                        **recorded(result, "receipt")))
     require((result.outcome, result.receipt) == (wanted, expected_receipt),
             f"{case}: expected {wanted}/{expected_receipt}, got {result}")
     fixture.evidence.status(case, outcome=result.outcome, request=request)
@@ -145,8 +145,7 @@ def transport(fixture, writer, reader, cycles):
             expected = (attempt.request, attempt.operation, attempt.top)
             fixture.evidence.save("reads", dict(case="G1-C5", request=attempt.request, token=attempt.token,
                                                 expected="SATISFIED", expected_receipt=expected,
-                                                isolation=isolation, outcome=found.outcome, receipt=found.receipt,
-                                                **decided(found)))
+                                                isolation=isolation, **recorded(found, "receipt")))
             require((found.outcome, found.receipt) == ("SATISFIED", expected), f"wrong transport receipt {found}")
             reader_client.trace.clear()
     require(len({a.token for a in attempts}) == cycles, "transport exposed duplicate anchors")

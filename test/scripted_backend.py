@@ -346,6 +346,7 @@ class Client(traced.TracedClient):
     """The laboratory's client over scripted backends: each connection that it opens is the next one."""
 
     def __init__(self, *backends, declarations=None, **options):
+        options.setdefault("unbound_tokens", True)
         super().__init__(declarations or Declarations(), user="writer_role", reader_user="reader_role",
                          passfile="/p", **options)
         self.backends = list(backends)

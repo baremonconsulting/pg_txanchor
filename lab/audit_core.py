@@ -15,8 +15,11 @@ UNCOMMITTED = {"NOT_STARTED", "NOT_COMMITTED"}
 def read_findings(row, *, bound=True):
     """The result of a read follows from its cycle and from its deadline, and from nothing else.
 
-    `core` is None for a read that was refused before its cycle began."""
-    outcome, decided, in_time = row["outcome"], row.get("core"), row.get("in_time")
+    `core` is None for a read that was refused before its cycle began.  Evidence that does not say what
+    the cycle decided proves nothing about it."""
+    if "core" not in row:
+        return [("no-decision", f"{row['outcome']} without the decision of the cycle")]
+    outcome, decided, in_time = row["outcome"], row["core"], row.get("in_time")
     found = []
     if decided is None:
         if outcome == "SATISFIED":
@@ -66,7 +69,9 @@ def write_findings(row, effects):
     """The state of a write agrees with its outcome and with what the writer holds.
 
     `state` is None for a write that never got a session."""
-    outcome, state = row["outcome"], row.get("state")
+    if "state" not in row:
+        return [("no-state", f"{row['outcome']} without the state of the write")]
+    outcome, state = row["outcome"], row["state"]
     found = []
     allowed = ({"COMMITTED"} if outcome in COMMITTED else {"UNKNOWN"} if outcome == "COMMIT_UNKNOWN" else
                UNCOMMITTED | {None})

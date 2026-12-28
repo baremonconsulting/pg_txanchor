@@ -5,6 +5,7 @@ from dataclasses import asdict
 from concurrent.futures import ThreadPoolExecutor
 
 from capture_oracle import require
+from direct_fixture import recorded
 from fault_schedule import plan
 from lineage import parse_exact_token
 from lineage_lab import advance
@@ -74,7 +75,7 @@ def application_boundaries(fixture, seed):
                 sampled_ns = time.monotonic_ns()
                 with ThreadPoolExecutor(max_workers=1) as pool:
                     response = pool.submit(reader_session.read, horizon, 1400).result(timeout=15)
-                events.append(dict(start_ns=before, end_ns=time.monotonic_ns(), response=asdict(response),
+                events.append(dict(start_ns=before, end_ns=time.monotonic_ns(), response=recorded(response, "rows"),
                                    traces_before=traces_before, traces_after=len(session.trace), target=target,
                                    sampled_ns=sampled_ns))
         reader_session._session.handler = overlapping
@@ -84,7 +85,7 @@ def application_boundaries(fixture, seed):
         reader_session._session.handler = None
         sequential = reader_session.read(horizon, 1400)
         fixture.evidence.save("app-ownership", dict(kind="read", start_ns=start, finished_ns=finish,
-                                overlaps=events, first=asdict(first), sequential=asdict(sequential)))
+                                overlaps=events, first=recorded(first, "rows"), sequential=recorded(sequential, "rows")))
 
     with fixture.app_client.open(writer=True) as writer_session:
         events = []
@@ -96,7 +97,8 @@ def application_boundaries(fixture, seed):
                 with ThreadPoolExecutor(max_workers=1) as pool:
                     response = pool.submit(writer_session.capture, "app-inner", "insert", 1501, 71).result(timeout=15)
                 events.append(dict(start_ns=before, end_ns=time.monotonic_ns(), outcome=response.outcome,
-                                    has_dependency=response.dependency is not None, traces_before=traces_before,
+                                    state=response.state, has_dependency=response.dependency is not None,
+                                    traces_before=traces_before,
                                     traces_after=len(session.trace)))
         writer_session._session.handler = overlapping
         start = time.monotonic_ns()
@@ -108,5 +110,6 @@ def application_boundaries(fixture, seed):
             actual = fixture.row(conn, 1500)
             inner = fixture.row(conn, 1501)
         fixture.evidence.save("app-ownership", dict(kind="capture", start_ns=start, finished_ns=finish,
-                                overlaps=events, outcome=first.outcome, token=first.dependency.token,
+                                overlaps=events, outcome=first.outcome, state=first.state,
+                                token=first.dependency.token,
                                 record=asdict(record), outer=actual, inner=inner))

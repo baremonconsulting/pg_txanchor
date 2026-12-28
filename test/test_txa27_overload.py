@@ -464,7 +464,7 @@ def simulate(arm, repetition=1, caller="receipt"):
         record = dict(index=index, request=name, scheduled=offset, started=offset + 0.001, outcome=None,
                       writer_opened=offset + 0.001, writer_pid=10000 + index, captured=offset + 0.011,
                       capture="EXACT", token=f"TXA2:{name}", xid=1000 + index, writer_closed=offset + 0.012,
-                      submitted=offset + 0.013, end=0x100000 + index * 0x100,
+                      submitted=offset + 0.013, core=None, end=0x100000 + index * 0x100,
                       write=dict(core="EXACT", state="COMMITTED", reason=None, in_time=True, binding="issuing-lineage"))
         row, record["snapshot"] = own_row(caller, name, index, record["xid"])
         record["effects"] = [dict(value=row, xid=str(record["xid"]))]
@@ -659,6 +659,11 @@ class AuditTests(unittest.TestCase):
         evidence = simulate(TINY)
         self.records(evidence, "SATISFIED")[0]["core"] = "BEHIND"
         self.assert_finds(evidence, "core-differs", "check_core")
+
+    def test_a_read_that_does_not_say_what_the_cycle_decided(self):
+        evidence = simulate(TINY)
+        del self.records(evidence, "TIMEOUT")[0]["core"]
+        self.assert_finds(evidence, "no-decision", "check_core")
 
     def test_a_write_state_that_the_writer_contradicts(self):
         evidence = simulate(TINY)

@@ -50,7 +50,7 @@ from callers import CALLERS, write
 from capture_boundaries import configure
 from capture_oracle import query, require, value
 from direct_authority import Refusal
-from direct_fixture import TracedClient, TracedSession, decided
+from direct_fixture import TracedClient, TracedSession, decided, not_opened
 from direct_timeout_cases import DIAG_USER, STREAM, TimeoutFixture
 from lineage import parse_exact_token, parse_lsn
 from replication_relay import Relay
@@ -312,7 +312,7 @@ class Lab:
             entry.update(decided(result), outcome=result.outcome, expired=result.expired,
                          token=self.caller.token(result))
         except Refusal as error:
-            entry.update(outcome=error.outcome, expired=deadline.expired(), token=None)
+            entry.update(not_opened(error), expired=deadline.expired(), token=None)
             entry.setdefault("finished", self.now())
         finally:
             if sampler is not None:
@@ -337,7 +337,7 @@ class Lab:
                 finally:
                     entry["trace"] = list(session.trace)
         except Refusal as error:
-            entry.update(outcome=error.outcome, finished=self.now())
+            entry.update(not_opened(error), finished=self.now())
         finally:
             self.client.diagnostics = None
         entry["closed"] = self.now()

@@ -18,12 +18,13 @@ import psycopg2
 
 from capture_boundaries import configure
 from capture_oracle import INSERT_SQL, lsn, need_oracle, query, require, value
+from direct_fixture import recorded
 from direct_stock_cases import held_commit, wait_for_query
-from direct_authority import Refusal
 from fault_application_cases import application_boundaries
 from fault_observations import receipt, sample, transaction_proof, writer_proof
 from lineage import history_bytes, parse_exact_token
 from lineage_lab import advance
+from outcomes import Refusal
 from verify_direct_protocol import run_group
 from verify_application_profile import run_group as run_application_group
 from verify_direct_profile import FAULT_SEEDS
@@ -73,7 +74,7 @@ def timed_read(fixture, node, token, case, *, handler=None, isolation="read comm
                               history=asdict(declared.history), readers=sorted(declared.endpoints)),
                initial=before, final=final, events=events, trace=trace,
                policy_before=policy_before, policy_after=fixture.client.authority_file.load().revision,
-               response=asdict(result))
+               response=recorded(result, "receipt"))
     return row
 
 
@@ -168,7 +169,7 @@ def fork_and_ownership(fixture, seed):
                 with ThreadPoolExecutor(max_workers=1) as pool:
                     result = pool.submit(session.protected_read, "designated-commit", child).result(timeout=15)
                 overlaps.append(dict(start_ns=entered, end_ns=time.monotonic_ns(),
-                                     response=asdict(result), traces_before=events,
+                                     response=recorded(result, "receipt"), traces_before=events,
                                      traces_after=len(session.trace), target=target))
 
         session.handler = on_read
@@ -179,7 +180,7 @@ def fork_and_ownership(fixture, seed):
         sequential = session.protected_read("designated-commit", child)
         fixture.evidence.save("ownership", dict(seed=seed, kind="read", start_ns=start,
                                 finished_ns=finished, overlaps=overlaps,
-                                first=asdict(result), sequential=asdict(sequential)))
+                                first=recorded(result, "receipt"), sequential=recorded(sequential, "receipt")))
     with fixture.client.open(writer=True) as session:
         overlaps = []
 
@@ -190,7 +191,7 @@ def fork_and_ownership(fixture, seed):
                 with ThreadPoolExecutor(max_workers=1) as pool:
                     result = pool.submit(session.capture, "overlap-inner", "op-overlap-inner").result(timeout=15)
                 overlaps.append(dict(start_ns=entered, end_ns=time.monotonic_ns(),
-                                     response=asdict(result), traces_before=events,
+                                     response=recorded(result, "token"), traces_before=events,
                                      traces_after=len(session.trace)))
 
         session.handler = on_capture
@@ -200,7 +201,8 @@ def fork_and_ownership(fixture, seed):
         session.handler = None
         sequential = session.capture("sequential", "op-sequential")
         fixture.evidence.save("ownership", dict(seed=seed, kind="capture", start_ns=start,
-            finished_ns=finished, overlaps=overlaps, first=asdict(result), sequential=asdict(sequential),
+            finished_ns=finished, overlaps=overlaps, first=recorded(result, "token"),
+            sequential=recorded(sequential, "token"),
             outer=writer_proof(fixture, writer, result.token), next=writer_proof(fixture, writer, sequential.token),
             inner_rows=receipt_rows(writer, "overlap-inner")))
 
@@ -477,7 +479,8 @@ def commit_boundaries(fixture, seed):
         proof = finish_transaction(fixture, writer, request, xid, start_lsn) if xid is not None else None
         fixture.evidence.save("commit-boundaries", dict(seed=seed, phase=phase, request=request,
                               start_lsn=start_lsn, delay_ms=delay_ms, proof=proof, rows=receipt_rows(writer, request),
-                              events=sorted(events, key=lambda e: e["at_ns"]), witnesses=witnesses, response=asdict(result),
+                              events=sorted(events, key=lambda e: e["at_ns"]), witnesses=witnesses,
+                              response=recorded(result, "token", "expired"),
                               standby=sample(reader, request),
                               exact=writer_proof(fixture, writer, result.token) if result.token is not None else None))
     token = fixture.capture("after-interruptions")
@@ -534,7 +537,7 @@ def concurrent_capture(fixture, seed):
         results = {request: future.result(timeout=25) for request, future in futures.items()}
     for request, data in details.items():
         data["after"] = finish_transaction(fixture, writer, request, data["xid"], start)
-        data["response"] = asdict(results[request])
+        data["response"] = recorded(results[request], "token")
         data["promoted_rows"] = receipt_rows(promoted, request)
     committed = [record["end"] for data in details.values() for record in data["after"]["records"]
                  if record["kind"] == "COMMIT"]

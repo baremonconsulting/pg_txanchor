@@ -16,14 +16,14 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "test"))
 
-from test_txa28_timeout_diagnostics import load  # noqa: E402  (the psycopg2 stand-in loader)
+import scripted_backend as sb  # noqa: E402  (the loader of the lab modules)
 
-statement_log, unqualified, negotiation, direct, checks, matrix, matrix_audit = load(
-    "statement_log", "verify_unqualified_client", "negotiation", "direct_client", "verify_negotiation",
+statement_log, unqualified, negotiation, contract, checks, matrix, matrix_audit = sb.load(
+    "statement_log", "verify_unqualified_client", "negotiation", "contract_sql", "verify_negotiation",
     "verify_candidate_matrix", "audit_candidate_matrix")
 
-NEGOTIATE = " ".join(negotiation.NEGOTIATE_SQL.split())
-IDENTITY = " ".join(direct.IDENTITY_SQL.split())
+SESSION, NEGOTIATE, IDENTITY = (" ".join(sql.split()) for sql in (
+    contract.SESSION_SQL, contract.NEGOTIATE_SQL, contract.IDENTITY_SQL))
 
 
 def logged(pid, sql, prefix=""):
@@ -40,7 +40,7 @@ class StatementLogTests(unittest.TestCase):
                          statement_log.statements(text))
 
     def test_a_statement_of_several_lines_is_one_statement(self):
-        text = logged(4242, negotiation.NEGOTIATE_SQL) + logged(4242, direct.IDENTITY_SQL)
+        text = logged(4242, contract.NEGOTIATE_SQL) + logged(4242, contract.IDENTITY_SQL)
         self.assertEqual([(4242, NEGOTIATE), (4242, IDENTITY)], statement_log.statements(text))
 
     def test_the_application_name_field_of_the_lab_prefix_is_accepted(self):
@@ -74,37 +74,50 @@ class UnqualifiedClientTests(unittest.TestCase):
 
     REFUSED = "UNSUPPORTED:SERVER_VERSION_UNQUALIFIED"
 
-    def test_a_session_refused_by_its_only_statement_passes(self):
-        unqualified.judge("writer", self.REFUSED, [NEGOTIATE])
+    def test_a_session_refused_by_its_negotiation_passes(self):
+        unqualified.judge("writer", self.REFUSED, [SESSION, NEGOTIATE])
 
     def test_a_session_that_opened_fails(self):
         with self.assertRaisesRegex(RuntimeError, "writer session: expected .*UNQUALIFIED, got None"):
-            unqualified.judge("writer", None, [NEGOTIATE, IDENTITY])
+            unqualified.judge("writer", None, [SESSION, NEGOTIATE, IDENTITY])
 
     def test_another_refusal_fails(self):
         # The refusal of arm, which a session reaches only after its negotiation.
         with self.assertRaisesRegex(RuntimeError, "reader session: expected .*UNQUALIFIED, got UNSUPPORTED$"):
-            unqualified.judge("reader", "UNSUPPORTED", [NEGOTIATE])
+            unqualified.judge("reader", "UNSUPPORTED", [SESSION, NEGOTIATE])
 
     def test_a_failure_names_the_error_behind_the_refusal(self):
         with self.assertRaisesRegex(RuntimeError, r"got AUTHORITY_UNKNOWN \(connection refused\)$"):
             unqualified.judge("writer", "AUTHORITY_UNKNOWN", [], cause="connection refused\n")
 
     def test_a_session_that_sent_another_statement_fails(self):
-        for sent in ([NEGOTIATE, IDENTITY], [IDENTITY], [], [NEGOTIATE, NEGOTIATE]):
+        for sent in ([SESSION, NEGOTIATE, IDENTITY], [SESSION, IDENTITY], [SESSION], [], [NEGOTIATE],
+                     [NEGOTIATE, SESSION], [SESSION, NEGOTIATE, NEGOTIATE]):
             with self.subTest(statements=len(sent)):
                 with self.assertRaisesRegex(RuntimeError, "writer session: sent"):
                     unqualified.judge("writer", self.REFUSED, sent)
 
     def test_another_expected_refusal_is_judged_the_same_way(self):
-        unqualified.judge("reader", "UNSUPPORTED:42883", [NEGOTIATE], want="UNSUPPORTED:42883")
+        unqualified.judge("reader", "UNSUPPORTED:42883", [SESSION, NEGOTIATE], want="UNSUPPORTED:42883")
         with self.assertRaisesRegex(RuntimeError, "reader session: expected UNSUPPORTED:42883, got UNSUPPORTED:58P01"):
-            unqualified.judge("reader", "UNSUPPORTED:58P01", [NEGOTIATE], want="UNSUPPORTED:42883")
+            unqualified.judge("reader", "UNSUPPORTED:58P01", [SESSION, NEGOTIATE], want="UNSUPPORTED:42883")
 
     def test_the_identity_statement_calls_validate(self):
-        # The reason the negotiation comes first: the next statement of a session calls validate.
+        # The reason the negotiation comes before it.  The settings call nothing of the extension.
         self.assertIn("txanchor.validate(", IDENTITY)
         self.assertNotIn("txanchor.validate(NULL", NEGOTIATE)
+        self.assertNotIn("txanchor", SESSION)
+
+    def test_the_error_behind_a_refusal_is_the_one_of_the_driver(self):
+        # The client keeps the SQLSTATE; what the server said is for the check alone.
+        failure = sb.sql_error("42883", "function txanchor.negotiate() does not exist")
+        backend = sb.Backend(writer=True, answers={contract.NEGOTIATE_SQL: failure})
+        self.addCleanup(backend.dispose)
+        with self.assertRaises(sb.Refusal) as refused, sb.Client(backend).open(writer=True):
+            self.fail("the session opened")
+        self.assertEqual("UNSUPPORTED:42883", refused.exception.outcome)
+        self.assertIs(failure, unqualified.driver_error(refused.exception))
+        self.assertIsNone(unqualified.driver_error(sb.Refusal("UNSUPPORTED:PROTOCOL_UNPROVED")))
 
 
 class NegotiationCheckTests(unittest.TestCase):
@@ -302,7 +315,7 @@ class CandidateMatrixTests(unittest.TestCase):
 
         def refuse(name):
             dials.append(name)
-            raise direct.Refusal(outcome)
+            raise sb.Refusal(outcome)
 
         with tempfile.TemporaryDirectory() as path:
             document = Path(path) / "authority.json"

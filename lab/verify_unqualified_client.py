@@ -8,8 +8,9 @@ with the grants of a writer and of a reader, and declares the server as the writ
 reader.  Each call opens one writer session and one reader session.
 
 The check passes when both sessions are refused with UNSUPPORTED:SERVER_VERSION_UNQUALIFIED
-and the server logged one statement for each of them, the negotiation statement.  A session
-then reached neither its identity statement, which calls validate, nor arm.
+and the server logged two statements for each of them: the settings of the session, which call
+nothing of the extension, and the negotiation.  A session then reached neither its identity
+statement, which calls validate, nor arm.
 """
 
 import argparse
@@ -21,25 +22,35 @@ import subprocess
 import time
 from pathlib import Path
 
-import negotiation
 from capture_boundaries import configure
 from capture_oracle import connect, query, require, value
-from direct_authority import AuthorityFile, Refusal
+from contract_sql import NEGOTIATE_SQL, SESSION_SQL
+from direct_authority import AuthorityFile
 from direct_client import DirectClient
+from outcomes import Refusal
+from protected_cycle import StatementFailed
+from request_bounds import Deadline
 from statement_log import statements
 
 ROLE = "txa60_client"
 HOST = "unqualified.txa60.invalid"
 REFUSED = "UNSUPPORTED:SERVER_VERSION_UNQUALIFIED"
-NEGOTIATE = " ".join(negotiation.NEGOTIATE_SQL.split())
+SESSION, NEGOTIATE = (" ".join(sql.split()) for sql in (SESSION_SQL, NEGOTIATE_SQL))
+SESSION_S = 60
+
+
+def driver_error(refusal):
+    """The driver's error behind a refusal, or None.  The refusal itself keeps only the SQLSTATE."""
+    cause = refusal.__cause__
+    return cause.__cause__ if isinstance(cause, StatementFailed) else cause
 
 
 def judge(kind, outcome, sent, cause=None, want=REFUSED):
-    """One session: refused by its negotiation, the only statement that it sent."""
+    """One session: refused by its negotiation, before any other statement of the protocol."""
     require(outcome == want, f"{kind} session: expected {want}, got {outcome}" +
             (f" ({str(cause).strip()})" if cause else ""))
-    require(sent == [NEGOTIATE],
-            f"{kind} session: sent {len(sent)} statement(s), expected the negotiation statement alone")
+    require(sent == [SESSION, NEGOTIATE],
+            f"{kind} session: sent {len(sent)} statement(s), expected its settings and its negotiation")
 
 
 def prepare(args):
@@ -99,10 +110,10 @@ def sessions(args):
     for kind, label, writer in (("writer", None, True), ("reader", "reader", False)):
         offset = args.log.stat().st_size
         try:
-            with client.open(label, writer=writer):
+            with client.open(label, writer=writer, deadline=Deadline(SESSION_S)):
                 outcome, cause = None, None
         except Refusal as refusal:
-            outcome, cause = refusal.outcome, refusal.__cause__
+            outcome, cause = refusal.outcome, driver_error(refusal)
         with args.log.open("rb") as log:
             log.seek(offset)
             sent = [sql for _, sql in statements(log.read().decode("utf-8", "replace"))]
@@ -130,7 +141,7 @@ def main():
             out.write(json.dumps(dict(phase=args.phase, session=kind, outcome=outcome, statements=sent),
                                  sort_keys=True) + "\n")
     print(f"laboratory client ({args.phase}): {', '.join(outcomes)}; "
-          "each session sent the negotiation statement and nothing else")
+          "each session sent its settings and the negotiation statement, and nothing else")
 
 
 if __name__ == "__main__":

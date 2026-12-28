@@ -348,6 +348,10 @@ class DirectSession:
     def _identity(self):
         return self._backend.identity
 
+    @property
+    def _negotiation(self):
+        return self._backend.kept
+
 
 def require_read_options(isolation, wait_ms):
     if not isinstance(isolation, str) or isolation not in ISOLATIONS:

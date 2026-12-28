@@ -97,6 +97,11 @@ class VerifiedBackend:
     def provider(self):
         return self._provider.provider
 
+    @property
+    def kept(self):
+        """The negotiation result that the next cycle starts with, or None when it has to negotiate."""
+        return self._kept
+
     def designated(self):
         """What the provider says now, without how it reaches its targets.
 

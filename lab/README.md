@@ -499,17 +499,21 @@ lists what each check observed and where its evidence ends.
 Version 0.6.0 adds an experimental way to receive the result without
 `take_commit_token`. The value format and the new signature may change.
 
-On a direct connection, negotiate once, outside a transaction block, before the
-first use:
+On a direct connection, [negotiate](#contract-negotiation-experimental) once,
+outside a transaction block, before the first use, and ask for the privilege in
+the same statement:
 
 ```sql
-SELECT txanchor.capabilities(),
+SELECT txanchor.negotiate(),
        pg_catalog.has_function_privilege(
            pg_catalog.to_regprocedure('txanchor.arm(text, text)'), 'EXECUTE');
 ```
 
-Use the token report only if the first column contains the word `token-report`
-and the second is true. Otherwise use `take_commit_token`. Arm with
+Use the token report only if the state is `ready`, `capabilities` in the
+document contains the word `token-report` and the second column is true.
+Otherwise use `take_commit_token`. With extension version 0.6.0, which has no
+`negotiate()`, the word is in the text that `txanchor.capabilities()` returns.
+Arm with
 `SELECT txanchor.arm('request-1', 'report')`. Only the reply `ARMED:<seq>` arms
 the transaction. Any other reply refuses it, as for `arm(text)`. `<seq>` is a
 decimal number that each backend counts up by one from a random start below
@@ -555,8 +559,8 @@ token. A later `take_commit_token` finds nothing.
 
 To upgrade an installation, grant EXECUTE on `txanchor.arm(text, text)` to every
 role that has `txanchor.arm(text)`; a client without it stays with
-`take_commit_token`. Negotiation also needs EXECUTE on
-`txanchor.capabilities()`. A negotiation that fails with SQLSTATE 42501 (no
+`take_commit_token`. With extension version 0.6.0 the negotiation needs EXECUTE
+on `txanchor.capabilities()`, and one that fails with SQLSTATE 42501 (no
 privilege) or 42883 (a library without the function) also means
 `take_commit_token`. If the library is in `shared_preload_libraries`, restart
 the server after installing the new library and before
@@ -569,8 +573,10 @@ library must reconnect after the new library is installed; in such a session
 `ALTER EXTENSION pg_txanchor UPDATE` fails in the same way.
 
 `lab/token_report.py` holds these client rules. The reference client takes
-`delivery="report"` in `DirectSession.capture` and falls back to
-`take_commit_token` when negotiation refuses or fails with 42501 or 42883.
+`delivery="report"` in `DirectSession.capture`. It reads the word and the
+privilege from the negotiation of the session, so it does not need
+`txanchor.capabilities()`, and it falls back to `take_commit_token` when one of
+them is missing.
 `./lab/verify_report_capture.sh` runs the bulk sample of the capture matrix with
 the token report on the running lab, and `lab/verify_report_client.py` runs the
 reference client on its own disposable writer.

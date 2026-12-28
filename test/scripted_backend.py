@@ -7,9 +7,9 @@ move its transaction state, and a COMMIT without a transaction is acknowledged w
 test replaces single answers.  The connection has a real socket, so that shutting it down ends a
 statement that would block.
 
-Client is the laboratory's own client; only the connections that it opens are scripted.  The modules
-are loaded once here, with a stand-in for psycopg2 on a host without it, and tests take them from
-this module: a class loaded twice would be two classes."""
+Client is the laboratory's own client; only the connections that it opens are scripted.  load() gives
+every test the same modules, with a stand-in for psycopg2 on a host without it: a class loaded twice
+would be two classes."""
 
 import importlib
 import importlib.util
@@ -23,6 +23,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 ROOT = Path(__file__).resolve().parents[1]
+LAB = ROOT / "lab"
 IDLE, INTRANS, INERROR = 0, 2, 3
 
 
@@ -49,22 +50,33 @@ def stand_in_psycopg2():
             "psycopg2.extras": extras, "psycopg2.sql": sql}
 
 
+# The lab modules that load() has imported so far, and the stand-in on a host without psycopg2.
+_LOADED = stand_in_psycopg2() if importlib.util.find_spec("psycopg2") is None else {}
+
+
+def _taken():
+    """Take the lab modules and the stand-in out of sys.modules."""
+    taken = {name: module for name, module in sys.modules.items()
+             if name in _LOADED or Path(getattr(module, "__file__", None) or "/").parent == LAB}
+    for name in taken:
+        del sys.modules[name]
+    return taken
+
+
 def load(*names):
-    """Import lab modules; without psycopg2 behind the stand-in, which is removed again afterwards."""
-    lab = str(ROOT / "lab")
-    before, added = set(sys.modules), lab not in sys.path
+    """Import lab modules, each of them once for all tests of the process.  Afterwards sys.modules and
+    sys.path are as they were: a test with a loader of its own does not meet them."""
+    others, added = _taken(), str(LAB) not in sys.path
     if added:
-        sys.path.insert(0, lab)
-    stand_in = importlib.util.find_spec("psycopg2") is None
+        sys.path.insert(0, str(LAB))
+    sys.modules.update(_LOADED)
     try:
-        if stand_in:
-            sys.modules.update(stand_in_psycopg2())
         return [importlib.import_module(name) for name in names]
     finally:
-        for module in set(sys.modules) - before:
-            del sys.modules[module]
+        _LOADED.update(_taken())
+        sys.modules.update(others)
         if added:
-            sys.path.remove(lab)
+            sys.path.remove(str(LAB))
 
 
 (client, transport, leases, statements, negotiation, lineage, outcomes, bounds, cycle, receipts, token_report,

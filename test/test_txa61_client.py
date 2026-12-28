@@ -257,6 +257,7 @@ class WorkloadCheckTests(unittest.TestCase):
                         ("1:1:", sb.STARTED, -1, "[]"), ("1:1:", sb.STARTED, True, sb.json.dumps([row])),
                         ("1:1:", sb.STARTED, "1", sb.json.dumps([row])), ("1:1:", sb.STARTED, 1, [row]),
                         ("1:1:", sb.STARTED, 1, "[]"), ("1:1:", sb.STARTED, 1, "{"), ("1:1:", sb.STARTED, 1, "[7]"),
+                        ("1:1:", sb.STARTED, 1, "7"), ("1:1:", sb.STARTED, 1, '{"rows": []}'),
                         ("1:1:", sb.STARTED, 1, "[[]]"), ("1:1:", sb.STARTED, 0),
                         ("x" * 8193, sb.STARTED, 0, "[]")):
             with self.subTest(columns=columns[2:]):
@@ -267,12 +268,35 @@ class WorkloadCheckTests(unittest.TestCase):
                 self.assertEqual(("HISTORY_UNKNOWN", "UNEXPECTED_ANSWER", None),
                                  (result.outcome, result.reason, caller.rows(result)))
 
+    def test_an_answer_of_the_receipt_write_that_is_no_receipt(self):
+        """A known refusal gives its reason; what the client does not know does not get through."""
+        for answer, reason in (("UNAVAILABLE:REQUEST_MISMATCH", "REQUEST_MISMATCH"), ("UNAVAILABLE", "UNKNOWN_ANSWER"),
+                               ("UNAVAILABLE:", "UNKNOWN_ANSWER"), ("UNAVAILABLE:mixed_Case", "UNKNOWN_ANSWER"),
+                               ("UNAVAILABLE:TWO WORDS", "UNKNOWN_ANSWER"), ("OTHER:REASON", "UNKNOWN_ANSWER"),
+                               ("captured", "UNKNOWN_ANSWER"), (None, "UNKNOWN_ANSWER"), (7, "UNKNOWN_ANSWER")):
+            with self.subTest(answer=answer):
+                session, _ = opened(self, Backend(writer=True, answers={sb.receipts.WRITE_SQL: (answer,)}))
+                result = session.capture("request", "op")
+                self.assertEqual(("WRITE_FAILED", reason, "NOT_COMMITTED", None),
+                                 (result.outcome, result.reason, result.state, result.token))
+
+    def test_the_observation_point_of_the_receipt_read(self):
+        """The audits compare the receipts, the snapshot and its time with the server's own records."""
+        session, _ = opened(self, Backend())
+        seen = {}
+        session.handler = lambda session, name, details: seen.setdefault(name, details)
+        session.protected_read("dependency", DEPENDENCY, isolation="repeatable read")
+        self.assertEqual(dict(isolation="repeatable read", snapshot="760:760:", stamp=sb.STARTED,
+                              receipts={"dependency": ("dependency", "op", sb.XID)}), seen["snapshot"])
+
     def test_the_dependency_of_another_client_is_refused_before_the_lease(self):
         session, _ = opened(self, backend := Backend())
         backend.statements()
         facade = CALLERS[1].facade(session)
         for dependency in (DEPENDENCY, None, sb.application._Dependency(DEPENDENCY, object(), sb.LINEAGE[2]),
-                           sb.application._Dependency(DEPENDENCY, "issuer", None)):
+                           sb.application._Dependency(DEPENDENCY, "issuer", None),
+                           sb.application._Dependency("TXA1:v2:exact:broken", "issuer", sb.LINEAGE[2]),
+                           sb.application._Dependency(None, "issuer", sb.LINEAGE[2])):
             self.assertEqual("INVALID_TOKEN", facade.read(dependency, sb.KEY).outcome)
         self.assertEqual([], backend.statements())
 

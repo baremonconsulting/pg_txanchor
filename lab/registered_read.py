@@ -51,7 +51,7 @@ def decode(columns, *, rows, octets):
         snapshot, stamp, count, payload = columns
     except (TypeError, ValueError):
         raise malformed from None
-    if type(count) is not int or count < 0 or not isinstance(snapshot, str) or not 0 < len(snapshot) <= SNAPSHOT_LIMIT:
+    if type(count) is not int or not isinstance(snapshot, str) or not 0 < len(snapshot) <= SNAPSHOT_LIMIT:
         raise malformed
     if count > rows or payload is None or isinstance(payload, str) and len(payload.encode("utf-8", "replace")) > octets:
         raise Refusal("UNSUPPORTED:RESULT_LIMIT")

@@ -123,7 +123,7 @@ class AdmissionGateTests(unittest.TestCase):
             gate.leave("r1")
 
     def test_invalid_limits_are_refused(self):
-        for limit, queue_limit in ((0, 0), (-1, 0), (1, -1), (None, 1), (1.5, 0)):
+        for limit, queue_limit in ((0, 0), (-1, 0), (1, -1), (None, 1), (1.5, 0), (True, 0), (1, 1.5), (1, True)):
             with self.subTest(limit=limit, queue_limit=queue_limit), self.assertRaises(ValueError):
                 AdmissionGate(limit=limit, queue_limit=queue_limit)
 

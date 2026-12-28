@@ -49,6 +49,8 @@ class DeadlineTests(unittest.TestCase):
         deadline = bounds.Deadline(5, clock=clock)
         self.assertEqual(4000, bounds.wait_budget(deadline, 1.0, 60000))
         self.assertEqual(250, bounds.wait_budget(deadline, 1.0, 250))
+        clock.now = 104 - 1 / 512
+        self.assertEqual(1, bounds.wait_budget(deadline, 1.0, 60000))
         clock.now = 103.9995
         self.assertIsNone(bounds.wait_budget(deadline, 1.0, 60000), "less than the smallest wait is no wait")
         clock.now = 110
@@ -141,6 +143,19 @@ class WatchdogTests(unittest.TestCase):
         with self.watchdog.watch(bounds.Deadline(0.01), expire=fired.set):
             self.assertTrue(fired.wait(SLACK))
 
+    def test_an_operation_without_a_deadline_to_serve_does_not_wake_the_thread(self):
+        """A wake-up for each operation would cost every request a switch between two threads."""
+        with self.watchdog.watch(bounds.Deadline(60)):
+            limit = time.monotonic() + SLACK
+            while self.watchdog._wake_at is None and time.monotonic() < limit:
+                time.sleep(0.001)
+        self.assertIsNotNone(self.watchdog._wake_at)
+        with mock.patch.object(self.watchdog._condition, "notify_all") as wake:
+            for _ in range(3):
+                with self.watchdog.watch(bounds.Deadline(60)):
+                    pass
+        wake.assert_not_called()
+
     def test_a_failing_action_does_not_end_the_thread(self):
         fired = threading.Event()
         with self.watchdog.watch(bounds.Deadline(0.01), expire=lambda: 1 / 0, abandon=fired.set):
@@ -168,6 +183,46 @@ class WatchdogTests(unittest.TestCase):
         closing.join(SLACK)
         self.assertFalse(closing.is_alive())
         self.assertIsNone(self.watchdog.thread())
+
+    def test_the_last_operation_to_leave_ends_a_closed_client_at_once(self):
+        """The thread sleeps towards a deadline that is far away; it does not make close() wait for it."""
+        watchdog, leave, closed = bounds.Watchdog(linger_s=60), threading.Event(), []
+
+        def operation():
+            with watchdog.watch(bounds.Deadline(60)):
+                leave.wait(10)
+
+        worker = threading.Thread(target=operation)
+        worker.start()
+        closing = threading.Thread(target=lambda: closed.append(watchdog.close(10)))
+        closing.start()
+        time.sleep(SHORT)
+        self.assertEqual([], closed)
+        start = time.monotonic()
+        leave.set()
+        closing.join(10)
+        worker.join(10)
+        self.assertEqual([True], closed)
+        self.assertLess(time.monotonic() - start, SLACK)
+
+    def test_a_thread_that_was_ended_from_outside_is_replaced(self):
+        fired = threading.Event()
+        with self.watchdog.watch(bounds.Deadline(0.01), expire=sys.exit):
+            first = self.watchdog.thread()
+            first.join(SLACK)
+        self.assertFalse(first.is_alive())
+        self.assertIs(first, self.watchdog.thread())
+        with self.watchdog.watch(bounds.Deadline(0.01), expire=fired.set):
+            self.assertTrue(fired.wait(SLACK))
+
+    def test_an_operation_without_a_thread_to_end_it_does_not_start(self):
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("no thread")):
+            with self.assertRaises(bounds.NotWatched):
+                with self.watchdog.watch(bounds.Deadline(1)):
+                    self.fail("nothing would end this operation")
+        self.assertEqual(0, self.watchdog.watched())
+        with self.watchdog.watch(bounds.Deadline(1)):
+            self.assertTrue(self.watchdog.thread().is_alive())
 
     def test_a_client_is_not_carried_over_a_fork(self):
         with mock.patch.object(bounds.os, "getpid", return_value=-1), self.assertRaises(RuntimeError):
@@ -250,6 +305,13 @@ class CancelTests(unittest.TestCase):
         self.cancels.start("writer", lambda: 1 / 0)
         self.assertTrue(self.cancels.join(SLACK))
         self.assertEqual(0, self.bound.open("writer"))
+
+    def test_a_cancel_whose_thread_does_not_start_is_no_cancel(self):
+        """The caller counts it as a failed action; its place is free again."""
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("no thread")):
+            with self.assertRaises(RuntimeError):
+                self.cancels.start("writer", lambda: self.fail("a cancel without a thread"))
+        self.assertEqual((0, 0), (self.bound.open("writer"), self.cancels.running()))
 
     def test_joining_is_bounded(self):
         release = threading.Event()

@@ -218,6 +218,16 @@ class CycleTests(unittest.TestCase):
         self.assertEqual(["state-untrue"], self.written("COMMITTED", "COMMITTED", [], outcome="COMMITTED_NO_TOKEN"))
 
 
+def shown(request):
+    """What the writer shows of a committed write."""
+    start, end = whole.RECORD
+    return dict(token=whole.token(request, 700), status="committed", flush=end, history=dict(tli=1, forks=[]),
+                rows=[[request, f"op-{request}", "700"]], system=whole.SYSTEM, database=whole.DATABASE,
+                record=dict(outcome="VERIFIED", observed=dict(
+                    start=start, end=end, xid=700, kind="COMMIT", manager="Transaction",
+                    commit_time_us=whole.COMMIT_TIME_US)))
+
+
 class RecordedCaseTests(unittest.TestCase):
     """Each record of the suite is judged together with what the client said about its request."""
 
@@ -241,30 +251,56 @@ class RecordedCaseTests(unittest.TestCase):
                          trace=whole.compared(4242, "HISTORY_UNKNOWN", "DIVERGED"), final=dict(at_ns=2, replay=None)),
                     **changes))
 
+    def interrupted(self, phase, steps, response, **shown):
+        """The findings about a capture that the fixture interrupted at this boundary."""
+        events = [dict(phase="capture-started"), *steps, dict(phase="capture-returned")]
+        return self.judged(lambda results, row: audit.commit_case(results, 19001, phase, row),
+                           dict(shown, response=response, request="r1", backend=4242, delay_ms=50,
+                                events=[dict(step, at_ns=at) for at, step in enumerate(events)]))
+
     def test_an_interrupted_capture_that_its_cycle_does_not_explain_fails(self):
+        def judged(**changes):
+            answer = dict(whole.envelope("WRITE_FAILED", 4242, state="NOT_COMMITTED", reason="57014"), token=None)
+            return self.interrupted("before_arm", whole.write_steps("r1", 700, 1), {**answer, **changes}, proof=None,
+                                    rows=[], witnesses=[dict(sqlstate="57014", elapsed_ms=50)])
+
         for changes, found in (({}, set()), (dict(reason="57P01"), {"reason-differs"}),
                                (self.OTHER, {"other-backend"}), (dict(state="UNKNOWN"), {"state-differs"})):
-            steps = [dict(phase="capture-started"), *whole.write_steps("r1", 700, 1), dict(phase="capture-returned")]
             with self.subTest(**changes):
-                self.assertEqual(found, self.judged(
-                    lambda results, row: audit.commit_case(results, 19001, "before_arm", row),
-                    dict(response=dict(whole.envelope("WRITE_FAILED", 4242, state="NOT_COMMITTED", reason="57014"),
-                                       token=None), request="r1", backend=4242, delay_ms=50, proof=None, rows=[],
-                         events=[dict(step, at_ns=at) for at, step in enumerate(steps)],
-                         witnesses=[dict(sqlstate="57014", elapsed_ms=50)]), **changes))
+                self.assertEqual(found, judged(**changes))
+        with self.assertRaisesRegex(RuntimeError, "exposed a token"):
+            judged(token=whole.token("r1", 700))
+
+    def test_a_cancelled_wait_for_the_standby_delivers_the_token_with_its_warning(self):
+        committed = dict(shown("r1"), request="r1", xid=700,
+                         records=[dict(kind="COMMIT", xid=700, end=whole.RECORD[1])])
+        waited = dict(active=[["active", "COMMIT", "SyncRep"]], durable=committed, cancel_delivered=True,
+                      standby=dict(replay=whole.RECORD[0], at_ns=9))
+        for warnings, found in ((["01000"], set()), ([], {"warning-differs"})):
+            answer = dict(whole.envelope("EXACT", 4242, state="COMMITTED", warnings=warnings),
+                          token=whole.token("r1", 700))
+            with self.subTest(warnings=warnings):
+                self.assertEqual(found, self.interrupted(
+                    "during-cancel", whole.write_steps("r1", 700), answer, proof=committed, exact=committed,
+                    rows=committed["rows"], witnesses=[waited]))
 
     def test_a_capture_under_a_moved_authority_that_its_cycle_does_not_explain_fails(self):
-        aborted = dict(status="aborted", request="r1", xid=700, rows=[], flush=9,
-                       records=[dict(kind="ABORT", xid=700, end=8)])
-        for changes, found in (({}, set()), (dict(reason="LINEAGE"), {"reason-differs"}),
-                               (self.OTHER, {"other-backend"}), (dict(state="UNKNOWN"), {"state-differs"})):
-            with self.subTest(**changes):
-                self.assertEqual(found, self.judged(
-                    lambda results, request: audit.concurrent_case(results, 19001, "r1", request, 2),
-                    dict(response=dict(whole.envelope("TOPOLOGY_CHANGED", 4242, state="NOT_COMMITTED",
-                                                      reason="GENERATION"), token=None), phase="before_commit", at_ns=1,
-                         activity=[["active"]], before=dict(status="in progress"), after=aborted, promoted_rows=[],
-                         target=dict(rows=[]), trace=whole.write_steps("r1", 700, 3), backend=4242), **changes))
+        ended = dict(request="r1", xid=700, flush=whole.RECORD[1])
+        aborted = dict(ended, status="aborted", rows=[], records=[dict(kind="ABORT", xid=700, end=whole.RECORD[1])])
+        committed = dict(ended, status="committed", rows=[["r1", "op-r1", "700"]],
+                         records=[dict(kind="COMMIT", xid=700, end=whole.RECORD[1])])
+        for phase, before, after, reached, outcome, state in (
+                ("before_commit", dict(status="in progress"), aborted, 3, "TOPOLOGY_CHANGED", "NOT_COMMITTED"),
+                ("committed", committed, committed, 4, "COMMITTED_NO_TOKEN", "COMMITTED")):
+            for changes, found in (({}, set()), (dict(reason="LINEAGE"), {"reason-differs"}),
+                                   (self.OTHER, {"other-backend"}), (dict(state="UNKNOWN"), {"state-differs"})):
+                with self.subTest(phase=phase, **changes):
+                    self.assertEqual(found, self.judged(
+                        lambda results, request: audit.concurrent_case(results, 19001, "r1", request, 2),
+                        dict(response=dict(whole.envelope(outcome, 4242, state=state, reason="GENERATION"), token=None),
+                             phase=phase, at_ns=1, activity=[["active"]], before=before, after=after, promoted_rows=[],
+                             target=dict(rows=[], replay=whole.RECORD[0], at_ns=3),
+                             trace=whole.write_steps("r1", 700, reached), backend=4242), **changes))
 
 
 class OwnershipTests(unittest.TestCase):
@@ -272,60 +308,57 @@ class OwnershipTests(unittest.TestCase):
 
     BUSY = dict(whole.unopened("UNSUPPORTED", reason="LEASE_BUSY"), trace=[], backend=None, token=None)
     STATES = dict(read=None, capture="NOT_STARTED")
-    COMMON, CHILD = (SimpleNamespace(request=name, xid=700, token=whole.token(name, 700), end=whole.RECORD[1])
-                     for name in ("common", "child"))
+    LATER = 0xB00200, 0xB00228
+    COMMON, CHILD = (SimpleNamespace(request=name, xid=700, token=whole.token(name, 700, record), end=record[1])
+                     for name, record in (("common", whole.RECORD), ("child", LATER)))
     # The one change in each answer that shows whether anything has judged it.
     CHANGES = dict(first=(dict(incarnation=dict(whole.home(4242), pid=4243)), "other-backend"),
                    contender=(dict(reason="SESSION_BUSY"), "no-cycle"))
     CHANGES["sequential"] = CHANGES["first"]
 
-    def proof(self, request):
-        """What the writer shows of a committed write."""
-        start, end = whole.RECORD
-        return dict(token=whole.token(request, 700), status="committed", flush=end, history=dict(tli=1, forks=[]),
-                    rows=[[request, f"op-{request}", "700"]], system=whole.SYSTEM, database=whole.DATABASE,
-                    record=dict(outcome="VERIFIED", observed=dict(
-                        start=start, end=end, xid=700, kind="COMMIT", manager="Transaction",
-                        commit_time_us=whole.COMMIT_TIME_US)))
+    def wrote(self, request):
+        return dict(whole.envelope("EXACT", 4242, state="COMMITTED"), backend=4242,
+                    trace=whole.write_steps(request, 700), token=whole.token(request, 700))
 
-    def answer(self, request, snapshot=None, **answered):
-        """The answer of a write, or of a read with this snapshot."""
-        steps, state = ((whole.write_steps(request, 700), "COMMITTED") if snapshot is None else
-                        (whole.compared(4242) + whole.released(4242, snapshot), None))
-        return dict(whole.envelope("EXACT" if snapshot is None else "SATISFIED", 4242, state=state), backend=4242,
-                    trace=steps, **answered)
+    def read(self, anchor, snapshot, **answered):
+        """The answer of a read whose node has replayed no more than its own dependency."""
+        at = dict(completed=dict(tli=1, end=anchor.end))
+        steps = [*whole.compared(4242, **at),
+                 *whole.released(4242, snapshot, "COVERED", whole.seen(4242, **at), **at)]
+        return dict(whole.envelope("SATISFIED", 4242), backend=4242, trace=steps, **answered)
 
     def receipts(self, kind):
         if kind == "capture":
-            answers = {name: self.answer(request, token=whole.token(request, 700))
+            answers = {name: self.wrote(request)
                        for name, request in (("first", "overlap-outer"), ("sequential", "sequential"))}
-            shown = dict(outer=self.proof("overlap-outer"), next=self.proof("sequential"), inner_rows=[])
+            witnesses = dict(outer=shown("overlap-outer"), next=shown("sequential"), inner_rows=[])
         else:
-            answers = {name: self.answer(anchor.request, dict(phase="snapshot", receipts={}),
-                                         receipt=audit.snapshot_receipt(anchor))
+            answers = {name: self.read(anchor, dict(phase="snapshot", receipts={}),
+                                       receipt=audit.snapshot_receipt(anchor))
                        for name, anchor in (("first", self.COMMON), ("sequential", self.CHILD))}
-            shown = {}
+            witnesses = {}
         answers["contender"] = dict(self.BUSY, receipt=None, state=self.STATES[kind])
         return answers, lambda results: audit.ownership_case(results, 19001, kind, dict(
-            shown, start_ns=1, finished_ns=9, first=answers["first"], sequential=answers["sequential"], overlaps=[dict(
-                start_ns=2, end_ns=3, traces_before=0, traces_after=0, response=answers["contender"],
-                target=dict(replay=whole.RECORD[1], at_ns=4))]), self.COMMON, self.CHILD)
+            witnesses, start_ns=1, finished_ns=9, first=answers["first"], sequential=answers["sequential"],
+            overlaps=[dict(start_ns=2, end_ns=3, traces_before=0, traces_after=0, response=answers["contender"],
+                           target=dict(replay=self.CHILD.end, at_ns=4))]), self.COMMON, self.CHILD)
 
     def rows(self, kind):
         overlap = dict(start_ns=2, end_ns=3, traces_before=0, traces_after=0)
         contender = dict(self.BUSY, rows=None, has_dependency=False, state=self.STATES[kind])
         if kind == "capture":
-            answers = dict(first=self.answer("app-outer", token=whole.token("app-outer", 700)), contender=contender)
+            answers = dict(first=self.wrote("app-outer"), contender=contender)
             contender.update(overlap)
             answers["first"].update(start_ns=1, finished_ns=9, overlaps=[contender], outer=[[1500, 70]], inner=[],
-                                    record=self.proof("app-outer")["record"])
+                                    record=shown("app-outer")["record"])
             recorded = answers["first"]
         else:
-            answers = {name: self.answer("r", dict(phase="application_snapshot", rows=[]), rows=rows)
-                       for name, rows in (("first", [[400, 50]]), ("sequential", [[1400, 60]]))}
+            answers = {name: self.read(anchor, dict(phase="application_snapshot", rows=[]), rows=rows)
+                       for name, anchor, rows in (("first", self.COMMON, [[400, 50]]),
+                                                  ("sequential", self.CHILD, [[1400, 60]]))}
             answers["contender"] = contender
             recorded = dict(answers, start_ns=1, finished_ns=9, overlaps=[dict(
-                overlap, response=contender, target=dict(completed=dict(end=whole.RECORD[1])))])
+                overlap, response=contender, target=dict(completed=dict(end=self.CHILD.end)))])
         return answers, lambda results: audit.application_ownership_case(
             results, 19001, kind, recorded, dict(common=self.COMMON, horizon=self.CHILD))
 

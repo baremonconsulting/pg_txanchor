@@ -127,7 +127,7 @@ def parse(row):
         document, octets, session_user, current_user, validate, arm, take, report = row
     except (TypeError, ValueError):
         raise Refusal(MALFORMED) from None
-    if document is None and type(octets) is int and octets > LIMIT:
+    if type(octets) is int and octets > LIMIT:
         raise Refusal("UNSUPPORTED:NEGOTIATION_LIMIT")
     if type(document) is not str:
         raise Refusal(MALFORMED)

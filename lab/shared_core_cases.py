@@ -488,7 +488,8 @@ def exchanged_reads(run, caller, statements):
         link = run.relay.link(session._connection)
         run.relay.before(link, statements["read"], lambda _: run.relay.lose_answer(link))
 
-    run.read(caller, "lost-read", ("TOPOLOGY_CHANGED", None), dependency, during, transport="relay", group="lost")
+    run.read(caller, "lost-read", ("TOPOLOGY_CHANGED", "CONNECTION_LOST"), dependency, during, transport="relay",
+             group="lost")
 
 
 def resume_soon(run, after):

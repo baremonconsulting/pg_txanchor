@@ -37,6 +37,10 @@ class OutcomeTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual("HISTORY_UNKNOWN", outcomes.known_refusal(value))
         self.assertEqual("HISTORY_UNKNOWN", outcomes.known_refusal("SATISFIED"), "no server value is SATISFIED")
+        # Nor is a known code with something after it that is no reason.
+        for reason in ("", ":", "two words", "A:", "\u017e", "A" * 65, "A\n"):
+            with self.subTest(reason=reason):
+                self.assertEqual("HISTORY_UNKNOWN", outcomes.known_refusal("BEHIND:" + reason))
         for value in ("BEHIND", "DIVERGED", "UNSUPPORTED", "UNSUPPORTED:42883", "CLUSTER_MISMATCH"):
             self.assertEqual(value, outcomes.known_refusal(value))
 
@@ -110,14 +114,17 @@ class EnvelopeTests(unittest.TestCase):
 
     def test_satisfied_and_diverged_name_their_generation_and_observation(self):
         for outcome in ("SATISFIED", "DIVERGED"):
-            with self.subTest(outcome=outcome), self.assertRaises(ValueError):
-                self.envelope(outcome)
+            for fields in ({}, dict(authority=(1, "ab")), dict(validity="observation")):
+                with self.subTest(outcome=outcome, fields=fields), self.assertRaises(ValueError):
+                    self.envelope(outcome, **fields)
             kept = self.envelope(outcome, authority=(1, "ab"), validity="observation")
             self.assertEqual(((1, "ab"), "observation"), (kept.authority, kept.validity))
 
     def test_another_outcome_carries_neither(self):
-        with self.assertRaises(ValueError):
-            self.envelope("BEHIND", authority=(1, "ab"), validity="observation")
+        for fields in (dict(authority=(1, "ab"), validity="observation"), dict(authority=(1, "ab")),
+                       dict(validity="observation")):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                self.envelope("BEHIND", **fields)
 
     def test_a_result_with_an_unknown_code_or_state_is_never_built(self):
         with self.assertRaises(ValueError):

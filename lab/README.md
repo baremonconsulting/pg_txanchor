@@ -432,7 +432,8 @@ statement, which calls `validate`. It returns the document together with the
 session user, the current user and the privileges on `validate`, `arm(text)`,
 `arm(text, text)` and `take_commit_token`, and the server bounds the document
 to 8192 bytes. What the client does not know fails closed, before the first
-statement of the protocol:
+statement of the protocol. The rows about errors hold for the settings and the
+identity statement as well:
 
 | Negotiation | Outcome of the session or the cycle |
 | --- | --- |

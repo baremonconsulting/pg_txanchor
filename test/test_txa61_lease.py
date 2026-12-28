@@ -4,9 +4,13 @@ answer over real sockets; the client, its lease and its transport are the real o
 The groups follow the contract: what a session proves before its first cycle, one request per
 lease, where every deciding answer comes from, and what ends a lease."""
 
+import dataclasses
+import os
+import socket
 import sys
 import threading
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -22,6 +26,12 @@ READ = [sb.receipts.READER_ROLE_SQL, statements.OBSERVE_SQL, statements.BEGIN_RE
         sb.receipts.ReceiptRead.statement, "COMMIT", statements.OBSERVE_SQL]
 WRITE = ["BEGIN", statements.ARM_SQL, sb.receipts.WRITE_SQL, statements.TRANSACTION_ID_SQL, "COMMIT",
          statements.TAKE_SQL]
+
+
+class StillOpen:
+    """What the connection says about a backend whose transaction does not end."""
+    ssl_in_use = True
+    transaction_status = property(lambda self: sb.INTRANS, lambda self, value: None)
 
 
 def elsewhere(backend, sql, **changes):
@@ -59,10 +69,38 @@ class OpeningTests(unittest.TestCase):
         self.assertEqual("TOPOLOGY_CHANGED", refused(self, backend))
         self.assertTrue(backend.closed)
 
+    def test_a_statement_without_parameters_is_sent_as_it_is(self):
+        """With an empty list of parameters the driver would read each % of the text as a placeholder."""
+        backend = Backend()
+        session, _ = opened(self, backend)
+        session.protected_read("dependency", DEPENDENCY)
+        plain = {*OPENING, sb.receipts.READER_ROLE_SQL, statements.BEGIN_READ["read committed"], "COMMIT"}
+        self.assertEqual({None}, {params for sql, params in backend.log if sql in plain})
+        self.assertNotIn(None, [params for sql, params in backend.log if sql not in plain])
+
+    def test_the_client_asks_libpq_for_the_codes_of_warnings(self):
+        calls = []
+        with mock.patch.object(sb.transport, "_SET_VERBOSITY", lambda *call: calls.append(call) or 1):
+            backend = Backend()
+            backend.pgconn_ptr = 4711
+            opened(self, backend)
+        self.assertEqual([(4711, 3)], calls)
+
     def test_the_identity_comes_from_the_negotiated_backend(self):
         backend = Backend()
         backend.answers[statements.IDENTITY_SQL] = elsewhere(backend, statements.IDENTITY_SQL, pid=backend.pid)
         self.assertEqual("TOPOLOGY_CHANGED", refused(self, backend))
+
+    def test_the_identity_agrees_with_the_incarnation_in_its_own_answer(self):
+        """Two functions of the server say who it is, and the start time ties them together."""
+        for started in (None, sb.STARTED + timedelta(microseconds=1)):
+            with self.subTest(started=started):
+                backend = Backend()
+                system, database, pid, _, recovery = backend.identity()
+                backend.answers[statements.IDENTITY_SQL] = (backend.document(), system, database, pid, started,
+                                                            recovery)
+                self.assertEqual("TOPOLOGY_CHANGED", refused(self, backend))
+                self.assertTrue(backend.closed)
 
     def test_another_cluster_or_database_is_refused(self):
         for name, value in (("system", sb.SYSTEM + 1), ("database", sb.DATABASE + 1)):
@@ -78,22 +116,20 @@ class OpeningTests(unittest.TestCase):
                 backend.recovery = writer
                 self.assertEqual("TOPOLOGY_CHANGED", refused(self, backend))
 
-    def test_an_error_of_the_identity_statement(self):
-        for code, outcome in (("42501", "UNSUPPORTED"), ("42883", "UNSUPPORTED"), ("3F000", "UNSUPPORTED"),
-                              ("XX000", "AUTHORITY_UNKNOWN"), (None, "AUTHORITY_UNKNOWN")):
-            with self.subTest(code=code):
-                backend = Backend(answers={statements.IDENTITY_SQL: sb.sql_error(code)})
-                self.assertEqual(outcome, refused(self, backend))
-                self.assertTrue(backend.closed)
-
-    def test_an_error_while_the_session_state_is_set(self):
-        for code, outcome in (("57014", "CANCELLED"), ("57P01", "TOPOLOGY_CHANGED"), (None, "TOPOLOGY_CHANGED"),
-                              ("42501", "UNSUPPORTED:42501")):
-            with self.subTest(code=code):
-                backend = Backend(answers={statements.SESSION_SQL: sb.sql_error(code)})
-                self.assertEqual(outcome, refused(self, backend))
-                self.assertEqual(OPENING[:1], backend.statements())
-                self.assertTrue(backend.closed)
+    def test_an_error_of_an_opening_statement(self):
+        """One rule for all of them: a cancel and a lost backend have their own codes, and any other
+        error says that the server does not offer what this client needs."""
+        for sent, sql in enumerate(OPENING, 1):
+            for code, outcome in (("57014", "CANCELLED"), ("57P01", "TOPOLOGY_CHANGED"), (None, "TOPOLOGY_CHANGED"),
+                                  ("42501", "UNSUPPORTED"), ("42883", "UNSUPPORTED"), ("3F000", "UNSUPPORTED"),
+                                  ("XX000", "UNSUPPORTED")):
+                with self.subTest(sql=sent, code=code):
+                    backend = Backend(answers={sql: sb.sql_error(code)})
+                    result = sb.Client(backend).read_once("reader", "dependency", DEPENDENCY, deadline=sb.Deadline(5))
+                    self.addCleanup(backend.dispose)
+                    self.assertEqual((outcome, code or "CONNECTION_LOST"), (result.envelope.code, result.reason))
+                    self.assertEqual(OPENING[:sent], backend.statements())
+                    self.assertTrue(backend.closed)
 
     def test_the_session_state_is_set_by_a_statement(self):
         """An intermediary may drop startup parameters; a statement reaches the backend."""
@@ -123,6 +159,54 @@ class OpeningTests(unittest.TestCase):
                     self.assertEqual("REJECTED", refused(self, backend))
                 self.assertEqual([], backend.statements())
                 self.assertTrue(backend.closed)
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "needs the list of open descriptors")
+    def test_no_descriptor_stays_open(self):
+        """A client that serves many requests would run out of them."""
+        def descriptors():
+            return len(os.listdir("/proc/self/fd"))
+
+        def read(direct):
+            with direct.open("reader") as session:
+                self.assertEqual("SATISFIED", session.protected_read("dependency", DEPENDENCY).outcome)
+
+        def refuse(direct, *expected):
+            with self.assertRaises(sb.Refusal) as caught, direct.open("reader"):
+                pass
+            self.assertEqual(expected, (caught.exception.outcome, caught.exception.reason))
+
+        def no_duplicate(direct):
+            """The descriptor was duplicated, but it cannot become a socket."""
+            with mock.patch.object(sb.transport.socket, "socket", side_effect=OSError(24, "too many open files")):
+                refuse(direct, "REJECTED", "NOT_WATCHED")
+
+        def another_backend(direct):
+            direct.backends[-1].startup_pid += 1
+            refuse(direct, "TOPOLOGY_CHANGED", "INCARNATION")
+
+        def closed_client(direct):
+            self.assertTrue(direct.close())
+            refuse(direct, "REJECTED", "NOT_WATCHED")
+
+        def interrupted(direct):
+            direct.backends[-1].answers[statements.IDENTITY_SQL] = KeyboardInterrupt()
+            with self.assertRaises(KeyboardInterrupt), direct.open("reader"):
+                pass
+
+        def gone(direct):
+            """The connection was lost as soon as it was made."""
+            direct.backends[-1].fileno = lambda: (_ for _ in ()).throw(sb.psycopg2.InterfaceError("closed"))
+            refuse(direct, "AUTHORITY_UNKNOWN", "CONNECTION")
+
+        for use in (read, read, no_duplicate, another_backend, closed_client, interrupted, gone):
+            with self.subTest(use.__name__):
+                backend = Backend()
+                before, direct = descriptors() - 2, sb.Client(backend)
+                use(direct)
+                self.assertTrue(backend.closed)
+                self.assertEqual(0, direct.connections.open("reader"))
+                backend.dispose()
+                self.assertEqual(before, descriptors())
 
 
 class OneRequestTests(unittest.TestCase):
@@ -173,13 +257,17 @@ class OneRequestTests(unittest.TestCase):
         backend = Backend()
         session, _ = opened(self, backend)
         backend.statements()
-        backend.info.transaction_status = sb.INTRANS
-        result = session.protected_read("dependency", DEPENDENCY)
-        self.assertEqual(("UNSUPPORTED", "SESSION_BUSY"), (result.outcome, result.reason))
-        self.assertEqual([], backend.statements())
-        self.assertFalse(backend.closed)
-        backend.info.transaction_status = sb.IDLE
-        self.assertEqual("SATISFIED", session.protected_read("dependency", DEPENDENCY).outcome)
+        for name, busy, idle in (("transaction_status", sb.INTRANS, sb.IDLE), ("autocommit", False, True)):
+            with self.subTest(name):
+                owner = backend.info if name == "transaction_status" else backend
+                setattr(owner, name, busy)
+                result = session.protected_read("dependency", DEPENDENCY)
+                self.assertEqual(("UNSUPPORTED", "SESSION_BUSY"), (result.outcome, result.reason))
+                self.assertEqual([], backend.statements())
+                self.assertFalse(backend.closed)
+                setattr(owner, name, idle)
+                self.assertEqual("SATISFIED", session.protected_read("dependency", DEPENDENCY).outcome)
+                backend.statements()
 
     def test_a_session_of_the_other_role_is_refused(self):
         reader, _ = opened(self, Backend())
@@ -201,6 +289,31 @@ class ReadAnswerTests(unittest.TestCase):
         self.assertEqual("SATISFIED", self.read(backend).outcome)
         self.assertEqual(READ, backend.statements())
 
+    def test_the_observation_points_of_the_adapter(self):
+        """The timeout suites take the budget of a WAIT from here, and the matrix the isolation."""
+        backend = Backend(validations=[sb.BEHIND, sb.COVERED])
+        session, _ = opened(self, backend)
+        seen = {}
+        session.handler = lambda session, name, details: seen.setdefault(name, details)
+        session.protected_read("dependency", DEPENDENCY, wait_ms=1000, isolation="repeatable read")
+        self.assertEqual(dict(target=sb.lsn_text(sb.END), timeout_ms=1000), seen["wait_started"])
+        self.assertEqual(dict(isolation="repeatable read"), seen["transaction_open"])
+
+    def test_what_an_observation_point_raises(self):
+        """A driver error and a refusal end the cycle; the failed check of a suite stays what it is."""
+        for raised, expected in ((sb.sql_error("57P01"), ("TOPOLOGY_CHANGED", "57P01")),
+                                 (sb.psycopg2.OperationalError("lost"), ("TOPOLOGY_CHANGED", "CONNECTION_LOST")),
+                                 (sb.Refusal("AUTHORITY_UNKNOWN", "OBSERVED"), ("AUTHORITY_UNKNOWN", "OBSERVED"))):
+            with self.subTest(expected=expected):
+                session, _ = opened(self, Backend())
+                session.handler = mock.Mock(side_effect=[None, raised, None])
+                result = session.protected_read("dependency", DEPENDENCY)
+                self.assertEqual(expected, (result.outcome, result.reason))
+        session, _ = opened(self, Backend())
+        session.handler = mock.Mock(side_effect=AssertionError("a check of the suite"))
+        with self.assertRaisesRegex(AssertionError, "a check of the suite"):
+            session.protected_read("dependency", DEPENDENCY)
+
     def test_an_answer_of_another_backend(self):
         cases = dict(role=(sb.receipts.READER_ROLE_SQL, 1), rows=(sb.receipts.ReceiptRead.statement, 4))
         for name, (sql, sent) in cases.items():
@@ -212,6 +325,12 @@ class ReadAnswerTests(unittest.TestCase):
                                  (result.outcome, result.reason, result.receipt))
                 self.assertEqual(READ[:sent], backend.statements())
                 self.assertTrue(backend.closed)
+        # What another backend says about its users does not matter any more.
+        backend = Backend()
+        document = elsewhere(backend, sb.receipts.READER_ROLE_SQL)(())[0]
+        backend.answers[sb.receipts.READER_ROLE_SQL] = (document, "other", "other", False, True)
+        result = self.read(backend)
+        self.assertEqual(("TOPOLOGY_CHANGED", "INCARNATION"), (result.outcome, result.reason))
 
     def test_an_observation_of_another_backend(self):
         """Also when the other backend has the same process ID and start time."""
@@ -240,8 +359,50 @@ class ReadAnswerTests(unittest.TestCase):
             backend.recovery = False
 
         backend.answers[statements.OBSERVE_SQL] = promoted
-        self.assertEqual("TOPOLOGY_CHANGED", self.read(backend).outcome)
+        session, direct = opened(self, backend)
+        result = session.protected_read("dependency", DEPENDENCY)
+        self.assertEqual(("TOPOLOGY_CHANGED", "RECOVERY"), (result.outcome, result.reason))
         self.assertTrue(backend.closed)
+        self.assertEqual(1, direct.counters.snapshot()["lease", "RECOVERY"])
+
+    def test_an_observation_without_a_usable_history(self):
+        for timeline, history, reason in ((None, None, None), (2, None, None), (None, sb.history_text(), None),
+                                          (2, "no history", "HISTORY_MALFORMED"), (2, "\u017e", "HISTORY_MALFORMED")):
+            with self.subTest(timeline=timeline, history=history):
+                backend = Backend()
+                backend.answers[statements.OBSERVE_SQL] = (*backend.observation()[:-2], timeline, history)
+                result = self.read(backend)
+                self.assertEqual(("HISTORY_UNKNOWN", reason), (result.outcome, result.reason))
+        # A standby that has replayed nothing yet has no position at all.
+        backend, seen = Backend(), []
+        backend.answers[statements.OBSERVE_SQL] = (*backend.observation()[:-6], None, None, None, None, 2,
+                                                   sb.history_text())
+        session, _ = opened(self, backend)
+        session.handler = lambda session, name, details: name == "replay" and seen.append(details["observation"])
+        self.assertEqual("HISTORY_UNKNOWN", session.protected_read("dependency", DEPENDENCY).outcome)
+        self.assertEqual((sb.lineage.Point(0, 0),) * 2, (seen[0].completed, seen[0].started))
+
+    def test_a_step_never_joins_a_transaction_that_the_client_did_not_open(self):
+        """The backend says after an observation that it has a transaction open: the WAIT could not run
+        in it, and the read would use its snapshot."""
+        for wait_ms, unsent in ((1000, statements.WAIT_SQL), (None, statements.BEGIN_READ["read committed"])):
+            with self.subTest(wait_ms=wait_ms):
+                backend = Backend(validations=[sb.BEHIND if wait_ms else sb.COVERED])
+
+                def left_open(params):
+                    backend.info.transaction_status = sb.INTRANS
+
+                backend.answers[statements.OBSERVE_SQL] = left_open
+                result = self.read(backend, wait_ms=wait_ms)
+                self.assertEqual(("UNSUPPORTED", "SESSION_BUSY"), (result.outcome, result.reason))
+                self.assertNotIn(unsent, backend.statements())
+
+    def test_a_read_whose_transaction_does_not_end(self):
+        backend = Backend()
+        backend.answers["COMMIT"] = lambda params: setattr(backend, "info", StillOpen()) or "COMMIT"
+        result = self.read(backend)
+        self.assertEqual(("UNSUPPORTED", "SESSION_BUSY", None), (result.outcome, result.reason, result.receipt))
+        self.assertEqual(READ[:5], backend.statements())
 
     def test_a_deciding_statement_has_exactly_one_row(self):
         for sql in (sb.receipts.READER_ROLE_SQL, statements.OBSERVE_SQL, sb.receipts.ReceiptRead.statement):
@@ -388,6 +549,37 @@ class WriteAnswerTests(unittest.TestCase):
         self.assertEqual(WRITE[:5], backend.statements())
         self.assertTrue(backend.closed)
 
+    def test_an_error_of_commit_is_the_reason_of_the_unknown_state(self):
+        for code, reason in (("57P01", "57P01"), ("XX000", "XX000"), (None, "CONNECTION_LOST")):
+            with self.subTest(code=code):
+                backend = Backend(writer=True, answers={"COMMIT": sb.sql_error(code)})
+                result = self.capture(backend)
+                self.assertEqual(("COMMIT_UNKNOWN", "UNKNOWN", reason), (result.outcome, result.state, result.reason))
+                self.assertTrue(backend.closed)
+
+    def test_a_transaction_that_is_still_open_after_commit(self):
+        """The token of a transaction that is not over yet would name a commit that is not there."""
+        backend = Backend(writer=True)
+        backend.answers["COMMIT"] = lambda params: setattr(backend, "info", StillOpen()) or "COMMIT"
+        result = self.capture(backend)
+        self.assertEqual(("COMMITTED_NO_TOKEN", "SESSION_BUSY", None), (result.outcome, result.reason, result.token))
+        self.assertEqual(WRITE[:5], backend.statements())
+        self.assertTrue(backend.closed)
+
+    def test_a_kept_role_is_asked_once_for_a_negotiation(self):
+        """The writer of the application profile: its role rests with the kept negotiation result."""
+        backend = Backend(writer=True)
+        session, _ = opened(self, backend)
+        facade = sb.application._ApplicationSession(session, "issuer")
+        backend.statements()
+        for _ in range(3):
+            self.assertEqual("EXACT", facade.capture("request", "insert", sb.KEY, 7).outcome)
+        self.assertEqual(1, backend.statements().count(sb.application.WRITER_ROLE_SQL))
+        # A new result comes with no role of the earlier one.
+        session._backend.forget_negotiation()
+        self.assertEqual("EXACT", facade.capture("request", "insert", sb.KEY, 7).outcome)
+        self.assertEqual([statements.NEGOTIATE_SQL, sb.application.WRITER_ROLE_SQL], backend.statements()[:2])
+
     def test_other_warnings_of_commit_are_reported_with_the_result(self):
         """A cancelled wait for a synchronous standby: committed, with a warning."""
         backend = Backend(writer=True)
@@ -514,6 +706,49 @@ class WriteAnswerTests(unittest.TestCase):
 
 
 class InvalidationTests(unittest.TestCase):
+    def test_each_property_of_the_connection_alone(self):
+        """The object, whether it is open, the authentication, the socket and the process of its start
+        are compared before every statement.  Each of them alone can be the one that changed."""
+        class SameSocket:
+            def __init__(self, backend):
+                self._backend = backend
+
+            def __getattr__(self, name):
+                return getattr(self._backend, name)
+
+        def another_object(session, backend):
+            session._connection = SameSocket(backend)
+
+        def unauthenticated(session, backend):
+            backend.info.ssl_in_use = False
+
+        def another_socket(session, backend):
+            replaced = backend.local
+            backend.local, peer = socket.socketpair()
+            self.addCleanup(peer.close)
+            self.addCleanup(replaced.close)
+
+        def another_process(session, backend):
+            backend.startup_pid += 1
+
+        for change in (another_object, unauthenticated, another_socket, another_process):
+            with self.subTest(change.__name__):
+                backend = Backend()
+                session, direct = opened(self, backend)
+                backend.statements()
+
+                def handler(session, name, details, change=change):
+                    if name == "pre_snapshot":
+                        change(session, backend)
+
+                session.handler = handler
+                result = session.protected_read("dependency", DEPENDENCY)
+                self.assertEqual(("TOPOLOGY_CHANGED", "CONNECTION", None),
+                                 (result.outcome, result.reason, result.receipt))
+                self.assertEqual(READ[:2], backend.statements())
+                self.assertTrue(backend.closed)
+                self.assertEqual(1, direct.counters.snapshot()["lease", "CONNECTION"])
+
     def test_an_error_ends_the_session(self):
         for code, outcome in (("57014", "CANCELLED"), ("57P01", "TOPOLOGY_CHANGED"), ("08006", "TOPOLOGY_CHANGED"),
                               (None, "TOPOLOGY_CHANGED"), ("40001", "TOPOLOGY_CHANGED"), ("XX000", "HISTORY_UNKNOWN")):
@@ -583,6 +818,27 @@ class InvalidationTests(unittest.TestCase):
                 declarations.replace()
                 result = (session.capture("request", "op") if writer else
                           session.protected_read("dependency", DEPENDENCY))
+                self.assertEqual(("TOPOLOGY_CHANGED", "DESIGNATION"), (result.outcome, result.reason))
+                self.assertEqual([], backend.statements())
+                self.assertTrue(backend.closed)
+
+    def test_a_declaration_of_another_database_or_cluster(self):
+        """The session was opened for one database of one cluster, whatever the label says now."""
+        def database(declaration):
+            return dataclasses.replace(declaration, database="another")
+
+        def system(declaration):
+            return dataclasses.replace(declaration, authority=dataclasses.replace(
+                declaration.authority, system=sb.SYSTEM + 1))
+
+        for change in (database, system):
+            with self.subTest(change.__name__):
+                backend, declarations = Backend(), sb.Declarations()
+                session, _ = opened(self, backend, declarations=declarations)
+                backend.statements()
+                load = declarations.load
+                declarations.load = lambda load=load, change=change: change(load())
+                result = session.protected_read("dependency", DEPENDENCY)
                 self.assertEqual(("TOPOLOGY_CHANGED", "DESIGNATION"), (result.outcome, result.reason))
                 self.assertEqual([], backend.statements())
                 self.assertTrue(backend.closed)

@@ -3,7 +3,6 @@ client, a finite number of connections to each target, and cancel requests that 
 
 None of this belongs to the protected cycle.  The cycle decides; these bounds end what takes too long."""
 
-import math
 import os
 import threading
 import time
@@ -22,7 +21,7 @@ class Deadline:
     WAIT and the snapshot.  It counts on a monotonic clock."""
 
     def __init__(self, seconds, *, clock=time.monotonic):
-        if type(seconds) not in (int, float) or not math.isfinite(seconds) or not 0 < seconds <= MAX_BUDGET_S:
+        if type(seconds) not in (int, float) or not 0 < seconds <= MAX_BUDGET_S:
             raise ValueError(f"a budget is a positive number of seconds, at most {MAX_BUDGET_S}")
         self._clock = clock
         self.at = clock() + seconds

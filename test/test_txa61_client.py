@@ -153,6 +153,51 @@ class EnvelopeTests(unittest.TestCase):
             self.assertEqual(0, declarations.loads)
 
 
+class ArgumentTests(unittest.TestCase):
+    """What a request is refused for before the backend is asked anything."""
+
+    def nothing_sent(self, writer, refusals):
+        backend = Backend(writer=writer)
+        session, _ = opened(self, backend)
+        backend.statements()
+        for call, outcome, reason in refusals:
+            with self.subTest(outcome=outcome, reason=reason):
+                result = call(session)
+                self.assertEqual((outcome, reason), (result.outcome, result.reason))
+                self.assertEqual([], backend.statements())
+                self.assertFalse(backend.closed)
+
+    @both
+    def test_the_options_of_a_read(self, caller):
+        for name, values, reason in (("isolation", ("serializable", "", None, 7, ["read committed"]), "ISOLATION"),
+                                     ("wait_ms", (0, -1, 60001, 1.0, True, "100"), "WAIT_LIMIT")):
+            self.nothing_sent(False, [(lambda session, options={name: value}: caller.read(session, **options),
+                                       "UNSUPPORTED", reason) for value in values])
+
+    def test_a_token_that_is_not_the_one_of_the_request(self):
+        older = "TXA1:v1:" + DEPENDENCY.split(":", 2)[2]
+        self.nothing_sent(False, [
+            (lambda session: session.protected_read("another", DEPENDENCY), "INVALID_TOKEN", "REQUEST_MISMATCH"),
+            (lambda session: session.protected_read("dependency", older), "UNSUPPORTED", "TOKEN_VERSION"),
+            *((lambda session, token=token: session.protected_read("dependency", token), "INVALID_TOKEN", None)
+              for token in (None, 7, "", "TXA1:v3:exact", older + "\0", older + "x" * 4096, older + "\u017e"))])
+
+    @both
+    def test_the_identifier_of_a_write(self, caller):
+        def write(session, request):
+            if caller.name == "receipt":
+                return session.capture(request, "op")
+            return caller.facade(session).capture(request, "insert", sb.KEY, 7)
+
+        self.nothing_sent(True, [(lambda session, request=request: write(session, request),
+                                  "INVALID_TOKEN", "REQUEST_ID")
+                                 for request in (None, 7, "", "two words", "r" * 65, "line\n", "\u017e")])
+
+    def test_the_delivery_of_a_receipt_write(self):
+        self.nothing_sent(True, [(lambda session, way=way: session.capture("request", "op", delivery=way),
+                                  "UNSUPPORTED", "DELIVERY") for way in (None, "", "TAKE", "push")])
+
+
 class WorkloadCheckTests(unittest.TestCase):
     """The workload looks at its rows after the cycle has decided, and can only refuse."""
 
@@ -207,8 +252,10 @@ class WorkloadCheckTests(unittest.TestCase):
 
     @both
     def test_an_answer_of_another_shape_is_refused(self, caller):
+        row = ["dependency", "op", str(sb.XID)] if caller.name == "receipt" else [sb.KEY, 7]
         for columns in ((None, sb.STARTED, 0, "[]"), ("", sb.STARTED, 0, "[]"), ("1:1:", sb.STARTED, None, "[]"),
-                        ("1:1:", sb.STARTED, -1, "[]"), ("1:1:", sb.STARTED, True, "[[1,2]]"),
+                        ("1:1:", sb.STARTED, -1, "[]"), ("1:1:", sb.STARTED, True, sb.json.dumps([row])),
+                        ("1:1:", sb.STARTED, "1", sb.json.dumps([row])), ("1:1:", sb.STARTED, 1, [row]),
                         ("1:1:", sb.STARTED, 1, "[]"), ("1:1:", sb.STARTED, 1, "{"), ("1:1:", sb.STARTED, 1, "[7]"),
                         ("1:1:", sb.STARTED, 1, "[[]]"), ("1:1:", sb.STARTED, 0),
                         ("x" * 8193, sb.STARTED, 0, "[]")):
@@ -217,7 +264,8 @@ class WorkloadCheckTests(unittest.TestCase):
                 backend.answers[caller.read_sql] = lambda params: (backend.document(), *columns)
                 session, _ = opened(self, backend)
                 result = caller.read(session)
-                self.assertEqual(("HISTORY_UNKNOWN", None), (result.outcome, caller.rows(result)))
+                self.assertEqual(("HISTORY_UNKNOWN", "UNEXPECTED_ANSWER", None),
+                                 (result.outcome, result.reason, caller.rows(result)))
 
     def test_the_dependency_of_another_client_is_refused_before_the_lease(self):
         session, _ = opened(self, backend := Backend())
@@ -252,14 +300,24 @@ class LineageTests(unittest.TestCase):
         # The receipt workload is written without one; its token is then not bound.
         self.assertEqual(("EXACT", None), (CALLERS[0].write(session).outcome, CALLERS[0].write(session).lineage))
 
+    def test_a_capture_names_the_lineage_that_its_reader_has_to_present(self):
+        session, _ = opened(self, Backend(writer=True))
+        captured, applied = CALLERS[0].write(session), CALLERS[1].write(session)
+        self.assertEqual((sb.LINEAGE[2],) * 2, (captured.lineage, applied.dependency.lineage))
+        self.assertEqual(("issuing-lineage",) * 2, (captured.envelope.binding, applied.envelope.binding))
+        # A write that is not EXACT gives no dependency, and so no lineage for one.
+        backend = Backend(writer=True, answers={statements.TAKE_SQL: ("UNAVAILABLE:TWO_PHASE",)})
+        session, _ = opened(self, backend)
+        result = CALLERS[0].write(session)
+        self.assertEqual(("COMMITTED_NO_TOKEN", None, None), (result.outcome, result.token, result.lineage))
 
     def test_a_token_that_nobody_bound_to_its_lineage_is_no_dependency(self):
         backend = Backend()
         session, _ = opened(self, backend, kind=sb.StrictClient, deadline=Deadline(5))
         backend.statements()
         result = session.protected_read("dependency", DEPENDENCY)
-        self.assertEqual(("INVALID_TOKEN", "BINDING", "INVALID_TOKEN"),
-                         (result.outcome, result.reason, result.envelope.core))
+        self.assertEqual(("INVALID_TOKEN", "BINDING", "INVALID_TOKEN", None),
+                         (result.outcome, result.reason, result.envelope.core, result.envelope.binding))
         self.assertEqual([], backend.statements())
         self.assertEqual("SATISFIED", session.protected_read("dependency", DEPENDENCY, lineage=sb.LINEAGE[2],
                                                              deadline=Deadline(5)).outcome)
@@ -303,6 +361,21 @@ class DeadlineTests(unittest.TestCase):
                 direct = Client(backend)
                 result = direct.capture_once("request", "op", deadline=Deadline(left, clock=Clock()))
                 self.assertEqual((outcome, dials), (result.outcome, len(direct.connects)))
+
+    def test_a_connection_that_came_too_late_is_not_used(self):
+        """libpq counts its limit in whole seconds, so a connect can end after the deadline."""
+        clock, backend = Clock(), Backend()
+        self.addCleanup(backend.dispose)
+
+        def late():
+            clock.now += 2
+            return backend
+
+        direct = Client()
+        direct.backends = [late]
+        result = direct.read_once("reader", "dependency", DEPENDENCY, deadline=Deadline(1, clock=clock))
+        self.assertEqual(("TIMEOUT", "CONNECTION"), (result.outcome, result.reason))
+        self.assertEqual(([], 1), (backend.statements(), backend.closed))
 
     @both
     def test_a_late_decision_is_a_timeout_without_rows(self, caller):
@@ -474,6 +547,7 @@ class BoundTests(unittest.TestCase):
     def test_a_forked_process_is_refused_and_never_blocks(self):
         """Another thread may hold any lock of the client at the moment of the fork."""
         session, direct = opened(self, Backend())
+        writer, writing = opened(self, Backend(writer=True))
         locks = [direct.watchdog._condition, direct.counters._lock, direct.connections._lock, direct.admission._lock]
         for lock in locks:
             lock.acquire()
@@ -484,9 +558,10 @@ class BoundTests(unittest.TestCase):
                 try:
                     signal.alarm(5)
                     outcomes = [direct.read_once("reader", "dependency", DEPENDENCY, deadline=Deadline(5)),
-                                session.protected_read("dependency", DEPENDENCY)]
+                                session.protected_read("dependency", DEPENDENCY),
+                                writer.capture("request", "op")]
                     status = 0 if [(done.outcome, done.reason) for done in outcomes] == \
-                        [("REJECTED", "FORKED")] * 2 and direct.close() else 2
+                        [("REJECTED", "FORKED")] * 3 and direct.close() and writing.close() else 2
                 finally:
                     os._exit(status)
         finally:
@@ -494,6 +569,14 @@ class BoundTests(unittest.TestCase):
                 lock.release()
         self.assertEqual(0, os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
         self.assertEqual("SATISFIED", session.protected_read("dependency", DEPENDENCY).outcome)
+
+    def test_closing_waits_for_the_cancels_as_well(self):
+        direct, release = Client(), threading.Event()
+        self.addCleanup(release.set)
+        self.assertTrue(direct.cancels.start("reader", lambda: release.wait(10)))
+        self.assertFalse(direct.close(SHORT))
+        release.set()
+        self.assertTrue(direct.close(SLACK))
 
     def test_the_client_without_a_reader_login_uses_one_for_both(self):
         direct = sb.client.DirectClient(sb.Declarations(), user="one", passfile="/p")
@@ -566,6 +649,28 @@ class DiagnosticsTests(unittest.TestCase):
             session, _ = opened(self, Backend(validations=[sb.BEHIND], answers={statements.WAIT_SQL: ("timeout",)}),
                                 diagnostics=recorder)
             self.assertEqual("TIMEOUT", caller.read(session, wait_ms=1000).outcome)
+
+    @both
+    def test_a_timeout_that_no_wait_caused_is_not_recorded(self, caller):
+        """The record describes a WAIT.  The time was over before one could begin."""
+        recorder = self.recorder()
+        session, _ = opened(self, Backend(validations=[sb.BEHIND]), diagnostics=recorder)
+        result = caller.read(session, wait_ms=1000, deadline=Deadline(0.5, clock=Clock()))
+        self.assertEqual(("TIMEOUT", []), (result.outcome, recorder.contexts))
+
+    @both
+    def test_a_wait_that_timed_out_under_another_outcome_is_not_recorded(self, caller):
+        recorder = self.recorder()
+        session, _ = opened(self, Backend(validations=[sb.BEHIND], answers={statements.WAIT_SQL: ("timeout",)}),
+                            diagnostics=recorder)
+
+        def handler(session, name, details):
+            if name == "wait_finished":
+                raise sb.Refusal("AUTHORITY_UNKNOWN")
+
+        session.handler = handler
+        self.assertEqual("AUTHORITY_UNKNOWN", caller.read(session, wait_ms=1000).outcome)
+        self.assertEqual([], recorder.contexts)
 
     @both
     def test_no_other_outcome_is_recorded(self, caller):

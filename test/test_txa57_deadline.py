@@ -95,6 +95,26 @@ class CancelTests(unittest.TestCase):
         self.assertEqual([], connection.executed)
         self.assertTrue(connection.closed)
 
+    def test_the_client_sleeps_until_the_connection_is_ready(self):
+        """In the direction that the connection asks for; an idle loop would cost a processor."""
+        connection = AsynchronousConnection(self, stuck=True)
+
+        def answered():
+            connection.stuck, connection.left = False, 0
+            connection.backend.peer.send(b"answer")
+
+        timer = threading.Timer(SHORT, answered)
+        timer.start()
+        self.addCleanup(timer.join)
+        start = time.monotonic()
+        sb.transport.finish(connection, start + 10)
+        self.assertGreaterEqual(time.monotonic() - start, SHORT * 0.9)
+        self.assertLessEqual(connection.polls, 3)
+
+    def test_the_shortest_connect_timeout_that_libpq_keeps(self):
+        self.assertEqual([2, 2, 1, 1],
+                         [client.connect_minimum(version) for version in (160010, 169999, 170000, 190000)])
+
     def test_a_failing_cancel_is_only_counted(self):
         direct = client.DirectClient(object(), user="u", passfile="/p")
         for error in (psycopg2.OperationalError("refused"), OSError("no route"), TimeoutError("late")):
@@ -174,8 +194,9 @@ class OpenTests(unittest.TestCase):
         self.assertEqual((8, 16, 32), (direct.admission.limit, direct.admission.queue_limit, direct.connections.limit))
 
     def test_limits_are_validated(self):
-        for options in (dict(read_limit=0), dict(read_limit=True), dict(read_limit=None),
+        for options in (dict(read_limit=0), dict(read_limit=True), dict(read_limit=None, read_queue=0),
                         dict(read_limit=2, read_queue=-1), dict(read_reserve_s=-0.1), dict(read_reserve_s=60),
+                        dict(read_reserve_s=float("nan")), dict(read_reserve_s=float("inf")),
                         dict(read_reserve_s="1"), dict(connection_limit=None), dict(connection_limit=0),
                         dict(connection_limit=2)):
             with self.subTest(options=options), self.assertRaises(ValueError):

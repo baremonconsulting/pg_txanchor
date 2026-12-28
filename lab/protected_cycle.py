@@ -53,6 +53,10 @@ class StatementFailed(Exception):
         super().__init__(sqlstate)
         self.sqlstate = sqlstate
 
+    @property
+    def reason(self):
+        return self.sqlstate or "CONNECTION_LOST"
+
 
 @dataclass(frozen=True)
 class Designation:
@@ -319,7 +323,7 @@ def read_cycle(lease, operation, anchor, *, lineage, wait_ms=None, phase=_silent
         return decision(refusal.outcome, refusal.reason)
     except StatementFailed as failure:
         phase("read_error", sqlstate=failure.sqlstate)
-        return decision(failed_statement(failure.sqlstate, "HISTORY_UNKNOWN"), failure.sqlstate)
+        return decision(failed_statement(failure.sqlstate, "HISTORY_UNKNOWN"), failure.reason)
     except Exception as error:
         return decision("HISTORY_UNKNOWN", _broken(lease, error, phase))
     except BaseException:
@@ -481,7 +485,7 @@ def write_cycle(lease, operation, request, *, report=False, require_lineage=Fals
     except Refusal as failure:
         refusal, reason = failure.outcome, failure.reason
     except StatementFailed as failure:
-        reason = failure.sqlstate or "CONNECTION_LOST"
+        reason = failure.reason
         refusal = None if progress.begun else failed_statement(failure.sqlstate, "HISTORY_UNKNOWN")
     except Exception as error:
         reason = _broken(lease, error, phase)

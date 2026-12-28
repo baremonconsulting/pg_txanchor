@@ -142,6 +142,55 @@ class NegotiationVectorTests(unittest.TestCase):
                 negotiation.parse(answer(self.current))
         self.assertEqual("UNSUPPORTED:NEGOTIATION_MALFORMED", refused.exception.outcome)
 
+    def test_the_bound_of_the_document(self):
+        """The server withholds a longer document and says how long it was; the client measures too."""
+        document = json.loads(self.current["document"])
+        document["diagnostics"]["padding"] = ""
+        document["diagnostics"]["padding"] = "x" * (negotiation.LIMIT - len(json.dumps(document)))
+        longest = json.dumps(document)
+        self.assertEqual(negotiation.LIMIT, len(longest))
+        rest = answer(self.current)[2:]
+        self.assertEqual("ready", negotiation.parse((longest, negotiation.LIMIT, *rest)).state)
+        self.assertIsNotNone(negotiation.incarnation_of(longest))
+        self.assertIsNone(negotiation.incarnation_of(longest + " "))
+        for row, outcome in (((None, negotiation.LIMIT + 1), "NEGOTIATION_LIMIT"),
+                             ((longest, negotiation.LIMIT + 1), "NEGOTIATION_LIMIT"),
+                             ((longest + " ", negotiation.LIMIT), "NEGOTIATION_LIMIT"),
+                             ((None, negotiation.LIMIT), "NEGOTIATION_MALFORMED"),
+                             ((None, None), "NEGOTIATION_MALFORMED")):
+            with self.subTest(outcome=outcome, octets=row[1]), self.assertRaises(Refusal) as refused:
+                negotiation.parse((*row, *rest))
+            self.assertEqual("UNSUPPORTED:" + outcome, refused.exception.outcome)
+
+    def test_a_row_of_another_shape(self):
+        whole = answer(self.current)
+        for row in (None, (), whole[:-1], (*whole, True), 7):
+            with self.subTest(columns=row and len(row) if isinstance(row, tuple) else row):
+                with self.assertRaises(Refusal) as refused:
+                    negotiation.parse(row)
+                self.assertEqual("UNSUPPORTED:NEGOTIATION_MALFORMED", refused.exception.outcome)
+
+    def test_an_incarnation_is_read_with_every_state(self):
+        """A state that allows null does not allow anything else in its place."""
+        incarnation = negotiation.parse(answer(self.current)).incarnation
+        for state in negotiation.WITHOUT_INCARNATION:
+            document = json.loads(self.current["document"])
+            document["contracts"][negotiation.CONTRACT]["state"] = state
+            with self.subTest(state=state):
+                result = negotiation.parse(answer(dict(self.current, document=json.dumps(document))))
+                self.assertEqual((state, incarnation), (result.state, result.incarnation))
+                document["incarnation"]["backend_pid"] = 0
+                with self.assertRaises(Refusal) as refused:
+                    negotiation.parse(answer(dict(self.current, document=json.dumps(document))))
+                self.assertEqual("UNSUPPORTED:NEGOTIATION_MALFORMED", refused.exception.outcome)
+
+    def test_both_users_have_a_name(self):
+        for user in ("", None, 7):
+            for name in ("session_user", "current_user"):
+                with self.subTest(user=user, name=name), self.assertRaises(Refusal) as refused:
+                    negotiation.parse(answer(dict(self.current, **{name: user})))
+                self.assertEqual("UNSUPPORTED:NEGOTIATION_MALFORMED", refused.exception.outcome)
+
     def test_refusals_that_end_a_kept_result(self):
         for reply in ("UNSUPPORTED:SERVER_VERSION_UNQUALIFIED", "UNSUPPORTED:PROTOCOL_UNPROVED",
                       "UNSUPPORTED:BACKEND_INCARNATION_UNAVAILABLE",

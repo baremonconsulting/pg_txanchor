@@ -17,7 +17,7 @@ from threading import Lock
 import contract_sql
 import negotiation
 from lineage import PG_EPOCH, HistoryError, Observation, Point, parse_history, parse_lsn
-from outcomes import Refusal
+from outcomes import Refusal, split
 from protected_cycle import Designation, RoleAnswer, StatementFailed
 
 
@@ -36,52 +36,45 @@ class VerifiedBackend:
         # The capability words that the requests of this client require.  The laboratory workloads
         # require none: every server of the contract delivers by take.
         self._required = required
-        self._kept, self._users, self._roles = None, None, {}
         self.incarnation = self.identity = None
         self._lock = Lock()
         self.evidence = transport.node_evidence()
-        try:
-            transport.send(contract_sql.SESSION_SQL)
-        except StatementFailed as failure:
-            raise Refusal(negotiation.error_outcome(failure.sqlstate)) from failure
+        self._ask(contract_sql.SESSION_SQL)
         self._kept = self._negotiate()
         self._identify(declaration)
+
+    def _ask(self, sql):
+        """Send a statement that comes before the cycle.  A cancel and a lost backend have codes of
+        their own.  Any other error says that the server does not offer what this client needs."""
+        try:
+            return self.transport.send(sql)
+        except StatementFailed as failure:
+            outcome = negotiation.error_outcome(failure.sqlstate)
+            raise Refusal(outcome, split(outcome)[1] or failure.reason) from failure
 
     def _negotiate(self):
         """Negotiate the contract on this backend: the result, or a refusal.
 
         A writer that is answered PROTOCOL_UNPROVED sends one more top-level statement and asks once
-        more.  An error ends the session: a cancel and a lost connection keep their codes, every
-        other error is UNSUPPORTED with its SQLSTATE."""
+        more."""
         repeated = False
         while True:
-            try:
-                result = negotiation.parse(self.transport.send(contract_sql.NEGOTIATE_SQL))
-                decision = negotiation.decide(result, write=self.writer, required=self._required, repeated=repeated)
-                if decision == negotiation.REPEAT:
-                    self.transport.send(contract_sql.REPEAT_SQL)
-            except StatementFailed as failure:
-                raise Refusal(negotiation.error_outcome(failure.sqlstate)) from failure
+            result = negotiation.parse(self._ask(contract_sql.NEGOTIATE_SQL))
+            decision = negotiation.decide(result, write=self.writer, required=self._required, repeated=repeated)
             if decision == negotiation.PROCEED:
                 break
             if decision != negotiation.REPEAT:
                 raise Refusal(decision)
+            self._ask(contract_sql.REPEAT_SQL)
             repeated = True
-        # A result is valid only for the backend incarnation that returned it.
-        if self.incarnation is not None and result.incarnation != self.incarnation:
-            self.transport.discard("INCARNATION")
-            raise Refusal("TOPOLOGY_CHANGED", "INCARNATION")
-        self._users = result.session_user, result.current_user
-        self._roles.clear()
+        # The cycle compares the incarnation of the result with the one of its lease.  The roles that
+        # were kept belong to the earlier result.
+        self._users, self._roles = (result.session_user, result.current_user), {}
         return result
 
     def _identify(self, declaration):
         """Tie the identity that validate reports to the incarnation of the negotiation."""
-        try:
-            document, *row = self.transport.send(contract_sql.IDENTITY_SQL)
-        except StatementFailed as failure:
-            supported = failure.sqlstate not in {"3F000", "42501", "42883"}
-            raise Refusal("AUTHORITY_UNKNOWN" if supported else "UNSUPPORTED", failure.sqlstate) from failure
+        document, *row = self._ask(contract_sql.IDENTITY_SQL)
         identity = system, database, pid, started, recovery = _identity(row)
         if (system, database) != (declaration.authority.system, declaration.authority.database):
             raise Refusal("CLUSTER_MISMATCH")
@@ -132,7 +125,6 @@ class VerifiedBackend:
 
     def forget_negotiation(self):
         self._kept = None
-        self._roles.clear()
 
     def role(self, statement, kept):
         answer = self._roles.get(statement) if kept else None
@@ -194,8 +186,9 @@ class BackendLease:
         document, *row = self._transport.one(contract_sql.OBSERVE_SQL, token)
         identity = system, database, pid, _, recovery = _identity(row)
         if identity != self._backend.identity:
-            self.invalidate("RECOVERY" if identity[:4] == self._backend.identity[:4] else "INCARNATION")
-            raise Refusal("TOPOLOGY_CHANGED", "INCARNATION")
+            cause = "RECOVERY" if identity[:4] == self._backend.identity[:4] else "INCARNATION"
+            self.invalidate(cause)
+            raise Refusal("TOPOLOGY_CHANGED", cause)
         outcome, completed, completed_tli, started, started_tli, timeline, raw = row[5:]
         history = None
         if timeline is not None and raw is not None:
@@ -246,6 +239,6 @@ class BackendLease:
         if cause == "GENERATION":
             # The connection is idle and was checked just before.  Every lease verifies it once more,
             # under the declaration that is then in force.
-            self.cause = self.cause or cause
+            self.cause = cause
         else:
             self._transport.discard(cause)

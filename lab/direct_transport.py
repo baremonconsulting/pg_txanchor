@@ -113,9 +113,10 @@ class DirectTransport:
 
     def _report_codes(self):
         try:
-            return _SET_VERBOSITY(self._original.pgconn_ptr, PQERRORS_SQLSTATE) >= 0
+            _SET_VERBOSITY(self._original.pgconn_ptr, PQERRORS_SQLSTATE)
         except (AttributeError, TypeError, ctypes.ArgumentError):
             return False
+        return True
 
     @staticmethod
     def _authenticated(connection):

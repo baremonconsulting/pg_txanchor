@@ -37,8 +37,14 @@ from timeout_record import fingerprint
 REQUEST = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 ISOLATIONS = ("read committed", "repeatable read")
 CONNECT_TIMEOUT_S = 5
-# The shortest connect_timeout that libpq really uses: before version 17 it makes two seconds of one.
-CONNECT_MINIMUM_S = 1 if libpq_version() >= 170000 else 2
+
+
+def connect_minimum(version):
+    """The shortest connect_timeout that libpq really uses: before version 17 it makes two seconds of one."""
+    return 1 if version >= 170000 else 2
+
+
+CONNECT_MINIMUM_S = connect_minimum(libpq_version())
 # The whole life of the short connection that asks the server to cancel a statement.
 CANCEL_LIMIT_S = 1.0
 # The time a protected read keeps after its WAIT for the snapshot and the release check.
@@ -91,7 +97,8 @@ class ReadResult:
 
 def read_result(request, outcome, reason=None, *, decision=None, held=None, in_time=True, binding=None):
     """The Completed read with its envelope."""
-    named = decision is not None and outcome in {"SATISFIED", "DIVERGED"}
+    # Only a cycle decides these two.
+    named = outcome in {"SATISFIED", "DIVERGED"}
     seen = decision.observation if named else None
     envelope = Envelope.of(
         request, outcome, reason=reason, in_time=in_time, core=decision.outcome if decision else None, binding=binding,
@@ -271,9 +278,9 @@ class DirectSession:
 
         The diagnostics sample on their own connections in their own thread and never change the
         outcome.  Only the fingerprint of the token leaves the session."""
+        # A client without diagnostics records no wait.
         waited = self._transport.waited
-        if self._client.diagnostics is None or decision.outcome != "TIMEOUT" or not waited or \
-                waited["status"] != "timeout":
+        if decision.outcome != "TIMEOUT" or not waited or waited["status"] != "timeout":
             return
         try:
             observation = decision.observation
@@ -380,8 +387,7 @@ class DirectClient:
         self.passfile = Path(passfile).absolute()
         # Off by default; see DirectSession._report_timeout.
         self.diagnostics = diagnostics
-        if (type(read_reserve_s) not in (int, float) or not math.isfinite(read_reserve_s) or
-                not 0 <= read_reserve_s < MAX_WAIT_MS / 1000):
+        if type(read_reserve_s) not in (int, float) or not 0 <= read_reserve_s < MAX_WAIT_MS / 1000:
             raise ValueError("read_reserve_s is at least 0 and shorter than the longest wait")
         if read_limit is None:
             raise ValueError("read_limit is a finite number")

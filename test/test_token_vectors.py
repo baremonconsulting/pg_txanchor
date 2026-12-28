@@ -1,16 +1,16 @@
 """The reference client consumes the same fixed vectors as the C checks."""
 
-import importlib.util
 import sys
 import unittest
 from dataclasses import asdict
 from pathlib import Path
-from threading import Lock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lab"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from lineage import (Authority, History, Observation, Point, TokenError,
                      coverage, parse_exact_token)
+from scripted_backend import Backend, opened
 from token_report import report_supported
 from verify_token_vectors import load_vectors
 
@@ -42,20 +42,16 @@ class TokenVectorTests(unittest.TestCase):
                 self.assertEqual({**expected, "token": token, "watermark": False}, asdict(anchor))
                 self.assertEqual(vector["validator"], coverage(authority, observation, anchor))
 
-    @unittest.skipUnless(importlib.util.find_spec("psycopg2"), "psycopg2 is not installed")
     def test_client_rejects_bad_tokens_before_observing_a_server(self):
-        from direct_client import DirectSession
-
-        # No connection: all these outcomes must be determined by preflight.
-        session = object.__new__(DirectSession)
-        session._writer = False
-        session._lease = Lock()
+        backend = Backend()
+        session, _ = opened(self, backend)
+        backend.statements()
         for vector in self.fixture["tokens"]:
             if vector["parsed"] is not None:
                 continue
             with self.subTest(vector=vector["name"]):
-                result = session.protected_read("vector", vector["token"])
-                self.assertEqual(vector["validator"], result.outcome)
+                self.assertEqual(vector["validator"], session.protected_read("vector", vector["token"]).outcome)
+        self.assertEqual([], backend.statements())
 
     def test_report_capability(self):
         for vector in self.fixture["capabilities"]:

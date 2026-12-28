@@ -16,7 +16,7 @@ NOT_STARTED, NOT_COMMITTED, UNKNOWN, COMMITTED = "NOT_STARTED", "NOT_COMMITTED",
 WRITE_STATES = frozenset({NOT_STARTED, NOT_COMMITTED, UNKNOWN, COMMITTED})
 
 PROVENANCE = "trusted-origin"
-REASON = re.compile(r"[A-Za-z0-9_]{1,64}(?::[A-Za-z0-9_]{1,64})*")
+REASON = re.compile(r"(?=.{1,64}\Z)[A-Za-z0-9_]+(?::[A-Za-z0-9_]+)*")
 
 
 def split(outcome):
@@ -47,6 +47,17 @@ def known_refusal(value):
     return "HISTORY_UNKNOWN"
 
 
+def failed_statement(sqlstate, otherwise):
+    """The outcome of a statement that ended with this SQLSTATE, or with none because its connection
+    was lost.  A cancel and a lost backend have their own codes; `otherwise` is the one of any other
+    error."""
+    if sqlstate == "57014":
+        return "CANCELLED"
+    if sqlstate is None or sqlstate.startswith("08") or sqlstate in {"57P01", "57P02", "40001"}:
+        return "TOPOLOGY_CHANGED"
+    return otherwise
+
+
 @dataclass(frozen=True)
 class ActiveProfile:
     """What a result was decided with: physical profile, transport adapter, topology provider."""
@@ -56,13 +67,16 @@ class ActiveProfile:
 
 
 PROFILE = ActiveProfile("txa-physical/1", "direct", "operator-declaration")
-QUALIFIED_PROFILES = frozenset({PROFILE})
+# The operations that each combination is qualified for.  A combination that serves reads need not
+# serve writes: a write needs other evidence of where its statements ran.
+QUALIFIED = {PROFILE: frozenset({"read", "write"})}
 
 
-def active_profile(physical, adapter, provider):
-    """The profile when exactly this combination is qualified; there is no fallback to another one."""
+def active_profile(operation, physical, adapter, provider):
+    """The profile when exactly this combination is qualified for the operation; there is no fallback
+    to another one."""
     profile = ActiveProfile(physical, adapter, provider)
-    if profile not in QUALIFIED_PROFILES:
+    if operation not in QUALIFIED.get(profile, ()):
         raise Refusal("UNSUPPORTED:PROFILE")
     return profile
 
@@ -72,33 +86,44 @@ class WriteProgress:
     """What a write cycle has sent and what the server has acknowledged.
 
     `escaped` says that the write statement ran on a backend that had no transaction open: it may
-    have committed on its own, and nothing that follows can tell."""
+    have committed on its own, and nothing that follows can tell.  `disowned` says that the backend
+    which acknowledged COMMIT does not know the armed transaction, so that its acknowledgement says
+    nothing about it."""
     begun: bool = False
     commit_sent: bool = False
     rolled_back: bool = False
     committed: bool = False
     escaped: bool = False
+    disowned: bool = False
 
     @property
     def state(self):
+        if self.escaped or self.disowned:
+            return UNKNOWN
         if self.committed:
             return COMMITTED
-        if self.escaped:
-            return UNKNOWN
         if self.commit_sent and not self.rolled_back:
             return UNKNOWN
         return NOT_COMMITTED if self.begun else NOT_STARTED
 
 
-def failed_write(state, refusal, *, expired):
-    """The outcome of a write that has no dependency, from its state first and the clock last."""
+def failed_write(state, refusal):
+    """The outcome of a write that has no dependency.  Its state decides before its refusal does."""
     if state == COMMITTED:
         return "COMMITTED_NO_TOKEN"
     if state == UNKNOWN:
         return "COMMIT_UNKNOWN"
-    if expired:
-        return "TIMEOUT"
     return refusal or "WRITE_FAILED"
+
+
+@dataclass(frozen=True)
+class Validity:
+    """The observation that a SATISFIED or a DIVERGED rests on: the target, its backend, and both
+    replay positions at the last check."""
+    target: str
+    incarnation: object
+    completed: object
+    started: object
 
 
 @dataclass(frozen=True)

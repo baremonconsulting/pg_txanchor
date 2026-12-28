@@ -13,11 +13,16 @@ from hashlib import sha256
 from pathlib import Path
 
 import negotiation
-from token_report import NEGOTIATE_SQL, report_supported
+from token_report import report_supported
 
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "test/data/token_vectors_v2.json"
+# What the server advertises in words, for applications that ask it without negotiate().
+CAPABILITIES_SQL = """
+    SELECT txanchor.capabilities(),
+           pg_catalog.has_function_privilege(pg_catalog.to_regprocedure('txanchor.arm(text, text)'), 'EXECUTE')
+"""
 
 
 def load_vectors():
@@ -36,7 +41,7 @@ def negotiation_row(vector):
         octets = None if document is None else len(document.encode("utf-8"))
     return (document, octets, vector.get("session_user", "txa_writer"),
             vector.get("current_user", "txa_writer"),
-            privileges["validate"], privileges["arm"], privileges["take"])
+            privileges["validate"], privileges["arm"], privileges["take"], privileges.get("report", False))
 
 
 def formatter_initializers(vectors):
@@ -118,7 +123,7 @@ def verify_validator(root, port, fixture):
                     raise AssertionError(f"{vector['name']}: {outcome}, expected {vector['validator']}")
 
             current = next(case for case in fixture["capabilities"] if case["name"] == "current")
-            cursor.execute(NEGOTIATE_SQL)
+            cursor.execute(CAPABILITIES_SQL)
             advertised, allowed = cursor.fetchone()
             if (advertised, allowed) != (current["advertised"], current["allowed"]):
                 raise AssertionError("current capability negotiation differs from the fixture")

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import psycopg2
 
+import negotiation
 import token_report
 from lineage import (
     HistoryError, TokenError, ancestry_digest, history_bytes, parse_exact_token, parse_history,
@@ -207,9 +208,9 @@ class Lab:
 
     def negotiate(self, conn):
         """Rule 1 of report delivery, before the first use on a connection."""
-        capabilities, allowed = query(conn, token_report.NEGOTIATE_SQL)[0]
-        require(token_report.report_supported(capabilities, allowed),
-                f"report delivery not offered: {capabilities!r} {allowed!r}")
+        result = negotiation.parse(query(conn, negotiation.NEGOTIATE_SQL)[0])
+        require(token_report.report_supported(result.capabilities, "report" in result.privileges),
+                f"report delivery not offered: {sorted(result.capabilities)} {sorted(result.privileges)}")
 
     def positive_report(self, conn, observer, case, suffix, savepoints=0, payload="logged-dml"):
         """One eligible transaction armed with report delivery.  The outcome

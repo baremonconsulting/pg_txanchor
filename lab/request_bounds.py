@@ -42,6 +42,10 @@ def wait_budget(deadline, reserve_s, wait_ms):
     return min(wait_ms, left_ms) if left_ms >= 1 else None
 
 
+class NotWatched(RuntimeError):
+    """The operation cannot start, because nothing would end it at its deadline."""
+
+
 class Watched:
     """One running operation.  `expired` and `abandoned` say what the watchdog has done to it."""
 
@@ -96,6 +100,9 @@ class Watchdog:
 
     @contextmanager
     def watch(self, deadline, *, expire=None, abandon=None):
+        if os.getpid() != self._process:
+            # Another thread may have held the lock at the fork, and nobody here would release it.
+            raise NotWatched("a client does not outlive a fork")
         operation = Watched(deadline, expire, abandon)
         try:
             self._enter(operation)
@@ -107,17 +114,18 @@ class Watchdog:
                     self._condition.notify_all()
 
     def _enter(self, operation):
-        if os.getpid() != self._process:
-            raise RuntimeError("a client does not outlive a fork")
         with self._condition:
             if self._closed:
-                raise RuntimeError("the client is closed")
+                raise NotWatched("the client is closed")
             self._operations.add(operation)
             self._used = True
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(target=self._run, name="txanchor-watchdog", daemon=True)
                 self._wake_at = None
-                self._thread.start()
+                try:
+                    self._thread.start()
+                except RuntimeError as error:
+                    raise NotWatched("the watchdog thread did not start") from error
             elif self._wake_at is not None and time.monotonic() + operation.deadline.remaining() < self._wake_at:
                 self._condition.notify_all()
 

@@ -114,7 +114,7 @@ class NegotiationVectorTests(unittest.TestCase):
                                                  "00112233445566778899aabbccddeeff"),
                          result.incarnation)
         self.assertEqual(("txa_writer", "txa_writer"), (result.session_user, result.current_user))
-        self.assertEqual(frozenset({"validate", "arm", "take"}), result.privileges)
+        self.assertEqual(frozenset({"validate", "arm", "take", "report"}), result.privileges)
 
     def test_key_is_the_incarnation_and_both_users(self):
         key = negotiation.parse(answer(self.current)).key
@@ -185,11 +185,12 @@ class NegotiationStatementTests(unittest.TestCase):
         # A name in front of a parenthesis is a function with its schema, or one of two keywords.
         calls = re.findall(r"([A-Za-z_][A-Za-z_0-9.]*)\s*\(", bare)
         self.assertEqual({"MATERIALIZED", "OPERATOR", "txanchor.negotiate", "pg_catalog.octet_length",
-                          "pg_catalog.has_function_privilege"}, set(calls))
+                          "pg_catalog.has_function_privilege", "pg_catalog.to_regprocedure"}, set(calls))
         # Every cast names a type of pg_catalog.
         self.assertEqual({"pg_catalog.text"}, set(re.findall(r"::\s*([A-Za-z_0-9.]+)", bare)))
         # The functions that the privilege columns name carry their schema and that of their argument.
         self.assertEqual({"EXECUTE", "txanchor.validate(pg_catalog.text)", "txanchor.arm(pg_catalog.text)",
+                          "txanchor.arm(pg_catalog.text, pg_catalog.text)",
                           "txanchor.take_commit_token(pg_catalog.text)"}, set(literals))
 
     def test_statement_does_not_use_the_experimental_identifiers(self):

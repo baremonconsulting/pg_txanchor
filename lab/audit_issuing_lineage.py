@@ -72,8 +72,11 @@ ADMISSION = {"INVALID_TOKEN": "dependency", "AUTHORITY_UNKNOWN": "declaration", 
 OBSERVATION = {"TOPOLOGY_CHANGED": "observation", "HISTORY_UNKNOWN": "observation", "TIMEOUT": "deadline"}
 BOUND = {"TOPOLOGY_CHANGED": "session-binding", "TIMEOUT": "deadline"}
 WAIT = {"timeout": "TIMEOUT", "not in recovery": "TOPOLOGY_CHANGED"}
-SNAPSHOT = {"pre_snapshot": ("UNSUPPORTED",), "transaction_open": ("HISTORY_UNKNOWN", "UNSUPPORTED"),
-            "application_snapshot": ("UNSUPPORTED",)}
+SNAPSHOT = {"pre_snapshot": ("UNSUPPORTED",),
+            "transaction_open": ("HISTORY_UNKNOWN", "UNSUPPORTED", "UNSUPPORTED:RESULT_LIMIT"),
+            "application_snapshot": ("UNSUPPORTED",), "snapshot": ("UNSUPPORTED",)}
+# The role of a reader is asked for right after a comparison that passed.
+ROLE = ("UNSUPPORTED:READER_ROLE", "UNSUPPORTED:PRIVILEGE_MISSING")
 
 
 def one(records, label):
@@ -239,7 +242,9 @@ def deciding_check(read, authority):
         # the first phase of the cycle, before an observation and so before any position is used.
         if len(events) == 1 and last["matched"] is False:
             return named("issuing-lineage", "AUTHORITY_UNKNOWN", "authority")
-        return dict(check=UNNAMED, stage="authority")
+        if len(events) == 1 and outcome in ROLE:
+            return dict(check="role", stage="authority")
+        return interrupted("authority", bound=len(events) == 1)
     if phase == "before_history":
         return dict(check=OBSERVATION.get(outcome, UNNAMED), stage=last["stage"])
     if phase == "preliminary":
@@ -256,6 +261,8 @@ def deciding_check(read, authority):
         if compatible != COVERED:
             return named("wait-eligibility", compatible, "initial", client=compatible)
         return interrupted("initial", declaration=True, bound=True)
+    if phase == "wait_started":
+        return interrupted("wait", bound=True)
     if phase == "wait_finished":
         if last["status"] != "success":
             return named("wait", WAIT.get(last["status"], "HISTORY_UNKNOWN"), "wait", status=last["status"])

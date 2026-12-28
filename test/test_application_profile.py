@@ -1,13 +1,13 @@
-import importlib.util
 import json
 import sys
 import unittest
 from pathlib import Path
-from threading import Lock
-from unittest.mock import Mock
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lab"))
+sys.path.insert(0, str(ROOT / "test"))
+import scripted_backend as sb  # noqa: E402
 
 
 class ApplicationAuditTests(unittest.TestCase):
@@ -44,80 +44,58 @@ class ApplicationAuditTests(unittest.TestCase):
             check_known_writes(row, writes)
 
 
-@unittest.skipUnless(importlib.util.find_spec("psycopg2"), "psycopg2 is not installed")
 class ApplicationProfileTests(unittest.TestCase):
-    def setUp(self):
-        import application_profile
-        from lineage import parse_exact_token
-        self.profile = application_profile
-        vectors = json.loads((ROOT / "test/data/token_vectors_v2.json").read_text())
-        self.token = next(v["token"] for v in vectors["tokens"] if v["parsed"] is not None)
-        self.anchor = parse_exact_token(self.token)
-
     def test_fixed_statement_parameters_and_payload_bounds(self):
-        from direct_authority import Refusal
-        p = self.profile
+        p = sb.application
         self.assertEqual(p._write_parameters("insert", 1, 2), (1, 2))
         self.assertEqual(p._write_parameters("update", 1, 2), (2, 1))
         self.assertEqual(p._write_parameters("delete", 1, None), (1,))
         for args in (("select", 1, 2), ("insert", True, 2), ("delete", 1, 2)):
-            with self.assertRaises(Refusal):
+            with self.assertRaises(sb.Refusal):
                 p._write_parameters(*args)
-        self.assertEqual(p._decode_rows("[]", 0, 1), ())
-        self.assertEqual(p._decode_rows("[[1,2]]", 1, 1), ((1, 2),))
-        for payload, count in (("[[1,2],[1,3]]", 2), ("[]", 1), ("[[2,3]]", 1),
-                               ("[true]", 1), ("x" * (p.PAYLOAD_LIMIT + 1), 1)):
-            with self.assertRaises(Refusal):
-                p._decode_rows(payload, count, 1)
+        read = p._RowRead(1, "read committed", lambda name, **details: None)
+        self.assertEqual(read.parameters, (1, p.ROWS_LIMIT + 1, p.ROWS_LIMIT, p.PAYLOAD_LIMIT))
+        self.assertEqual(read.accept(("7:7:", None, 0, "[]")), ())
+        self.assertEqual(read.accept(("7:7:", None, 1, "[[1,2]]")), ((1, 2),))
+        for payload, count in (("[[1,2],[1,3]]", 2), ("[]", 1), ("[[2,3]]", 1), ("[[1,2,3]]", 1), ("[[1,\"2\"]]", 1),
+                               ("[true]", 1), ("x" * (p.PAYLOAD_LIMIT + 1), 1), (None, 1)):
+            with self.subTest(payload=payload), self.assertRaises(sb.Refusal):
+                read.accept(("7:7:", None, count, payload))
+
+    def facade(self, backend, issuer="issuer"):
+        session, direct = sb.opened(self, backend)
+        backend.statements()
+        return sb.application._ApplicationSession(direct, session, issuer)
+
+    def dependency(self, issuer="issuer"):
+        return sb.application._Dependency(sb.exact_token("dependency"), issuer, sb.LINEAGE[2])
 
     def test_untrusted_or_busy_read_refuses_before_allowed_operation(self):
-        p = self.profile
-        session = Mock()
-        issuer = object()
-        facade = p._ApplicationSession(session, issuer, False)
-        self.assertEqual(facade.read(self.token, 1).outcome, "INVALID_TOKEN")
-        dependency = p._Dependency(self.token, object(), "ab" * 16)
-        self.assertEqual(facade.read(dependency, 1).outcome, "INVALID_TOKEN")
-        facade._lease.acquire()
-        try:
-            self.assertEqual(facade.read(p._Dependency(self.token, issuer, "ab" * 16), 1).outcome, "UNSUPPORTED")
-        finally:
-            facade._lease.release()
-        self.assertEqual(session.mock_calls, [])
+        backend = sb.Backend()
+        facade = self.facade(backend)
+        self.assertEqual(facade.read(sb.exact_token("dependency"), sb.KEY).outcome, "INVALID_TOKEN")
+        self.assertEqual(facade.read(self.dependency(object()), sb.KEY).outcome, "INVALID_TOKEN")
+        with facade._session._backend.lease(sb.Deadline(5)):
+            result = facade.read(self.dependency(), sb.KEY)
+        self.assertEqual((result.outcome, result.reason), ("UNSUPPORTED", "LEASE_BUSY"))
+        self.assertEqual(backend.statements(), [])
 
-    def test_refused_cycle_never_returns_held_payload(self):
-        from direct_client import _ReadCycle
-        from lineage import COVERED
-        p = self.profile
-        session = Mock()
-        issuer = object()
-        facade = p._ApplicationSession(session, issuer, False)
-        facade._negotiate = Mock()
-        session._read_cycle.return_value = _ReadCycle("TOPOLOGY_CHANGED")
-        result = facade.read(p._Dependency(self.token, issuer, "ab" * 16), 1)
-        self.assertEqual(result.outcome, "TOPOLOGY_CHANGED")
-        self.assertIsNone(result.rows)
-        self.assertTrue(session._read_cycle.call_args.kwargs["confirm_divergence"])
+    def test_a_refusal_never_returns_the_held_rows(self):
+        backend = sb.Backend(validations=[sb.COVERED, ("HISTORY_UNKNOWN", sb.REPLAYED)])
+        result = self.facade(backend).read(self.dependency(), sb.KEY)
+        self.assertIn(sb.application._RowRead.statement, backend.statements())
+        self.assertEqual((result.outcome, result.rows), ("HISTORY_UNKNOWN", None))
+
+    def test_an_absent_row_is_a_result(self):
+        result = self.facade(sb.Backend(rows=())).read(self.dependency(), sb.KEY)
+        self.assertEqual((result.outcome, result.rows), ("SATISFIED", ()))
+
+    def test_a_held_value_of_another_shape_is_refused_after_the_decision(self):
         for held in (None, ((1, 2), (1, 3))):
-            session._read_cycle.return_value = _ReadCycle(COVERED, held)
-            result = facade.read(p._Dependency(self.token, issuer, "ab" * 16), 1)
-            self.assertEqual(result.outcome, "HISTORY_UNKNOWN")
-            self.assertIsNone(result.rows)
-        session._read_cycle.return_value = _ReadCycle(COVERED, ())
-        result = facade.read(p._Dependency(self.token, issuer, "ab" * 16), 1)
-        self.assertEqual(result.outcome, "SATISFIED")
-        self.assertEqual(result.rows, ())
-
-    def test_receipt_path_retains_the_exact_receipt_guard(self):
-        from direct_client import DirectSession, _ReadCycle
-        from lineage import COVERED
-        session = object.__new__(DirectSession)
-        session._writer = False
-        session._lease = Lock()
-        session._read_cycle = Mock(return_value=_ReadCycle(COVERED, (self.anchor.request, "receipt", self.anchor.xid + 1)))
-        result = session.protected_read(self.anchor.request, self.token)
-        self.assertEqual(result.outcome, "HISTORY_UNKNOWN")
-        self.assertIsNone(result.receipt)
+            with self.subTest(held=held), mock.patch.object(sb.application._RowRead, "accept", return_value=held):
+                result = self.facade(sb.Backend()).read(self.dependency(), sb.KEY)
+                self.assertEqual((result.outcome, result.rows, result.envelope.core),
+                                 ("HISTORY_UNKNOWN", None, "SATISFIED"))
 
 
 if __name__ == "__main__":

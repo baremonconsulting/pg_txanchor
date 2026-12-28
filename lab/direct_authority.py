@@ -111,6 +111,9 @@ def _lineage(value, history):
 class AuthorityFile:
     """Load a bounded, atomically replaced file from a trusted operator directory."""
 
+    # The identifier of this topology provider in the active profile of a client.
+    provider = "operator-declaration"
+
     def __init__(self, path, *, operator_uid):
         self.path = Path(path).absolute()
         self.operator_uid = operator_uid

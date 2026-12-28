@@ -475,7 +475,8 @@
       "privileges": {
         "validate": true,
         "arm": true,
-        "take": true
+        "take": true,
+        "report": true
       },
       "read": "PROCEED",
       "write": "PROCEED",

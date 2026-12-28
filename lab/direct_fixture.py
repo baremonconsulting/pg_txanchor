@@ -17,11 +17,15 @@ import psycopg2
 from capture_boundaries import configure
 from capture_oracle import query, require, value
 from direct_authority import AuthorityFile
-from direct_client import DirectClient, DirectSession
+from direct_client import Deadline, DirectClient, DirectSession
 from lineage import history_bytes, parse_exact_token
 from lineage_lab import Fixture
 
+# The login of writer sessions and the one of reader sessions, which holds no call of the write protocol.
 PROBE_USER = "txa4_probe"
+READER_USER = "txa4_reader"
+# The deadline of a request for which a suite sets none.  No suite relies on it.
+REQUEST_BUDGET_S = 3600
 REPLAY_BARRIER = "txa4-before-replay-completion"
 
 
@@ -34,11 +38,12 @@ def _jsonable(item):
 
 
 class TracedSession(DirectSession):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args):
         self.trace = []
         self.handler = None
         self.witnesses = []
-        super().__init__(*args, **kwargs)
+        super().__init__(*args)
+        self._shared = self._opening
 
     def _phase(self, name, **details):
         self.trace.append(dict(phase=name, **{key: _jsonable(value) for key, value in details.items()}))
@@ -48,19 +53,27 @@ class TracedSession(DirectSession):
     def _snapshot_requests(self, request):
         return [request, *self.witnesses]
 
+    def _budget(self, deadline):
+        """A suite that sends several requests in one session gives them one deadline."""
+        return deadline or self._shared
+
 
 class TracedClient(DirectClient):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    """The client of the conformance suites.  They check the content of what they read against evidence
+    that the client does not use, so they may read a token without its lineage."""
+
+    session_class = TracedSession
+
+    def __init__(self, *args, unbound_tokens=True, **kwargs):
+        super().__init__(*args, unbound_tokens=unbound_tokens, **kwargs)
         self.dials = []
+
+    def open(self, label=None, *, writer=False, deadline=None):
+        return super().open(label, writer=writer, deadline=deadline or Deadline(REQUEST_BUDGET_S))
 
     def _connect(self, endpoint, declaration, **options):
         self.dials.append(endpoint.label)
         return super()._connect(endpoint, declaration, **options)
-
-    def _new_session(self, connection, endpoint, declaration, writer):
-        return TracedSession(self.authority_file, connection, endpoint, declaration, writer,
-                             diagnostics=self.diagnostics)
 
 
 class ProtocolFixture(Fixture):
@@ -74,22 +87,29 @@ class ProtocolFixture(Fixture):
         self.operator = self.path / "operator"
         self.operator.mkdir(mode=0o700)
         self.document = self.operator / "authority.json"
-        self.password = secrets.token_hex(24)
+        self.passwords = {user: secrets.token_hex(24) for user in (PROBE_USER, READER_USER)}
         self.passfile = self.path / "probe.passfile"
         with os.fdopen(os.open(self.passfile, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600),
                        "w", encoding="ascii") as stream:
-            stream.write(f"*:*:*:{PROBE_USER}:{self.password}\n")
+            for user, password in self.passwords.items():
+                stream.write(f"*:*:*:{user}:{password}\n")
         self.client = TracedClient(AuthorityFile(self.document, operator_uid=os.getuid()),
-                                   user=PROBE_USER, passfile=self.passfile)
+                                   user=PROBE_USER, reader_user=READER_USER, passfile=self.passfile)
 
     def init_writer(self, name):
         node = super().init_writer(name)
         with node.connection() as conn:
-            query(conn, f"CREATE ROLE {PROBE_USER} LOGIN PASSWORD %s", self.password)
+            for user, password in self.passwords.items():
+                query(conn, f"CREATE ROLE {user} LOGIN PASSWORD %s", password)
             query(conn, "CREATE ROLE txanchor_client NOLOGIN")
+            query(conn, "CREATE ROLE txanchor_reader NOLOGIN")
             query(conn, "CREATE ROLE txanchor_diagnostics NOLOGIN")
-            query(conn, "GRANT USAGE ON SCHEMA txanchor TO txanchor_client, txanchor_diagnostics")
-            query(conn, "GRANT SELECT (request_id, op_id, full_xid) ON txanchor.capture_receipts TO txanchor_client")
+            query(conn, "GRANT USAGE ON SCHEMA txanchor TO txanchor_client, txanchor_reader, txanchor_diagnostics")
+            query(conn, """
+                GRANT SELECT (request_id, op_id, full_xid) ON txanchor.capture_receipts
+                TO txanchor_client, txanchor_reader
+            """)
+            query(conn, "GRANT EXECUTE ON FUNCTION txanchor.negotiate(), txanchor.validate(text) TO txanchor_reader")
             query(conn, """
                 GRANT EXECUTE ON FUNCTION txanchor.probe_version(), txanchor.capabilities(),
                     txanchor.negotiate(), txanchor.validate(text), txanchor.arm(text), txanchor.arm(text, text),
@@ -100,6 +120,7 @@ class ProtocolFixture(Fixture):
             # Prove the client can operate when this PostgreSQL diagnostic is restricted.
             query(conn, "REVOKE EXECUTE ON FUNCTION pg_catalog.pg_control_system() FROM PUBLIC")
             query(conn, f"GRANT txanchor_client TO {PROBE_USER}")
+            query(conn, f"GRANT txanchor_reader TO {READER_USER}")
             if self.barrier:
                 query(conn, "CREATE EXTENSION injection_points")
             query(conn, "VACUUM (FREEZE, DISABLE_PAGE_SKIPPING)")
@@ -117,8 +138,8 @@ class ProtocolFixture(Fixture):
             (tls / "key.pem").chmod(0o600)
             auth = node.data / "pg_hba.conf"
             previous = auth.read_text()
-            rules = (f"hostssl all {PROBE_USER} 127.0.0.1/32 scram-sha-256\n"
-                     f"hostnossl all {PROBE_USER} 127.0.0.1/32 reject\n")
+            rules = "".join(f"hostssl all {user} 127.0.0.1/32 scram-sha-256\n"
+                            f"hostnossl all {user} 127.0.0.1/32 reject\n" for user in self.passwords)
             if not previous.startswith(rules):
                 auth.write_text(rules + previous)
         configure(node.data, ssl="on", ssl_cert_file=str(tls / "cert.pem"),

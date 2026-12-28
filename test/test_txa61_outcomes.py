@@ -4,6 +4,7 @@ import dataclasses
 import pathlib
 import sys
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lab"))
@@ -60,26 +61,41 @@ class WriteStateTests(unittest.TestCase):
         for name in ("rolled_back", "commit_sent"):
             self.assertEqual("UNKNOWN", dataclasses.replace(progress, **{name: True}).state)
 
+    def test_an_acknowledgement_of_another_backend_is_unknown(self):
+        progress = outcomes.WriteProgress(begun=True, commit_sent=True, committed=True)
+        self.assertEqual("COMMITTED", progress.state)
+        progress.disowned = True
+        self.assertEqual("UNKNOWN", progress.state)
+
     def test_the_code_of_a_failed_write_agrees_with_its_state(self):
         failed = outcomes.failed_write
-        self.assertEqual("COMMITTED_NO_TOKEN", failed("COMMITTED", "TOPOLOGY_CHANGED", expired=True))
-        self.assertEqual("COMMIT_UNKNOWN", failed("UNKNOWN", "TIMEOUT", expired=True))
-        self.assertEqual("TIMEOUT", failed("NOT_COMMITTED", "WRITE_FAILED", expired=True))
-        self.assertEqual("WRITE_FAILED", failed("NOT_COMMITTED", None, expired=False))
-        self.assertEqual("UNSUPPORTED:LATE_LOAD", failed("NOT_COMMITTED", "UNSUPPORTED:LATE_LOAD", expired=False))
-        self.assertEqual("TOPOLOGY_CHANGED", failed("NOT_STARTED", "TOPOLOGY_CHANGED", expired=False))
+        self.assertEqual("COMMITTED_NO_TOKEN", failed("COMMITTED", "TOPOLOGY_CHANGED"))
+        self.assertEqual("COMMIT_UNKNOWN", failed("UNKNOWN", "TIMEOUT"))
+        self.assertEqual("WRITE_FAILED", failed("NOT_COMMITTED", None))
+        self.assertEqual("UNSUPPORTED:LATE_LOAD", failed("NOT_COMMITTED", "UNSUPPORTED:LATE_LOAD"))
+        self.assertEqual("TOPOLOGY_CHANGED", failed("NOT_STARTED", "TOPOLOGY_CHANGED"))
 
 
 class ProfileTests(unittest.TestCase):
     def test_one_combination_of_profile_adapter_and_provider_is_qualified(self):
-        profile = outcomes.active_profile("txa-physical/1", "direct", "operator-declaration")
-        self.assertEqual(("txa-physical/1", "direct", "operator-declaration"), dataclasses.astuple(profile))
-        for combination in (("txa-physical/2", "direct", "operator-declaration"),
-                            ("txa-physical/1", "session-pool", "operator-declaration"),
-                            ("txa-physical/1", "direct", "discovered")):
+        for operation in ("read", "write"):
+            profile = outcomes.active_profile(operation, "txa-physical/1", "direct", "operator-declaration")
+            self.assertEqual(("txa-physical/1", "direct", "operator-declaration"), dataclasses.astuple(profile))
+            self.assertEqual(outcomes.PROFILE, profile)
+        for combination in (("read", "txa-physical/2", "direct", "operator-declaration"),
+                            ("read", "txa-physical/1", "session-pool", "operator-declaration"),
+                            ("read", "txa-physical/1", "direct", "discovered"),
+                            ("cancel", "txa-physical/1", "direct", "operator-declaration")):
             with self.subTest(combination=combination), self.assertRaises(outcomes.Refusal) as caught:
                 outcomes.active_profile(*combination)
             self.assertEqual("UNSUPPORTED:PROFILE", caught.exception.outcome)
+
+    def test_a_combination_can_be_qualified_for_reads_alone(self):
+        pooled = outcomes.ActiveProfile("txa-physical/1", "session-pool", "operator-declaration")
+        with mock.patch.dict(outcomes.QUALIFIED, {pooled: frozenset({"read"})}):
+            self.assertEqual(pooled, outcomes.active_profile("read", *dataclasses.astuple(pooled)))
+            with self.assertRaises(outcomes.Refusal):
+                outcomes.active_profile("write", *dataclasses.astuple(pooled))
 
 
 class EnvelopeTests(unittest.TestCase):

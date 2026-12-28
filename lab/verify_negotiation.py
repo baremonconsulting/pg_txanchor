@@ -29,6 +29,7 @@ import copy
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -271,15 +272,18 @@ class Run:
             return value(conn, STATE_SQL)
 
     def declare(self, writer, readers=()):
+        """Every cluster of this check is a branch of its own, on its first timeline."""
         with writer.connection() as conn:
             system = int(value(conn, "SELECT system_identifier FROM pg_control_system()"))
             database = value(conn, "SELECT oid FROM pg_database WHERE datname = current_database()")
             require(value(conn, "SELECT timeline_id FROM pg_control_checkpoint()") == 1,
                     f"{writer.name} is not on its first timeline")
         endpoints = {node.name: self.fixture.endpoint(node) for node in (writer, *readers)}
+        incarnation = self.fixture.incarnations.setdefault((writer.name, 1), secrets.token_hex(16))
         self.fixture.replace_declaration(dict(
             format=1, system=system, database=writer.db, database_oid=database, timeline=1, history="",
-            writer=writer.name, readers=[node.name for node in readers], endpoints=endpoints))
+            writer=writer.name, readers=[node.name for node in readers], endpoints=endpoints,
+            lineage={"1": incarnation}))
 
     def standby(self, base, name, primary, **settings):
         node = self.fixture.standby(base, name, upstream=primary, start=False)

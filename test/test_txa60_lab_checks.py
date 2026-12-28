@@ -268,6 +268,26 @@ class NegotiationCheckTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "does not name"):
             checks.update_refused(case, Failure("function txanchor.negotiate() does not exist"), "0.6.0", "0.6.0")
 
+    def test_the_authority_file_supplies_an_incarnation_for_the_writer(self):
+        """The client starts no write without one.  Each cluster is a branch of its own and keeps its value."""
+        written = []
+
+        class Connection:
+            __enter__ = lambda self: self  # noqa: E731
+            __exit__ = lambda self, *error: None  # noqa: E731
+
+        run = checks.Run.__new__(checks.Run)
+        run.fixture = SimpleNamespace(endpoint=lambda node: {}, replace_declaration=written.append, incarnations={})
+        primary, standby, other = (SimpleNamespace(name=name, db="postgres", connection=Connection)
+                                   for name in ("primary", "standby", "other"))
+        with mock.patch.object(checks, "value", lambda conn, sql: 1):
+            for writer, readers in ((primary, [standby]), (primary, []), (other, [])):
+                run.declare(writer, readers)
+        first, again, second = (document["lineage"]["1"] for document in written)
+        self.assertRegex(first, "^[0-9a-f]{32}$")
+        self.assertEqual(first, again)
+        self.assertNotEqual(first, second)
+
     def test_every_case_runs_with_an_older_installation_and_injection_points(self):
         self.assertEqual({}, checks.unavailable(old_installation=True, injection_points=True))
 

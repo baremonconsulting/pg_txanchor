@@ -117,10 +117,15 @@ class DirectTransport:
         except (AttributeError, TypeError, ctypes.ArgumentError):
             return False
 
+    @staticmethod
+    def _authenticated(connection):
+        """Whether the connection has checked who is at its other end."""
+        return connection.info.ssl_in_use
+
     def node_evidence(self):
         """What proves that the backend runs on the target's node: TLS with the certificate that the
         provider declares for it.  libpq has checked the certificate and its name already."""
-        if not self._original.info.ssl_in_use:
+        if not self._authenticated(self._original):
             raise Refusal("AUTHORITY_UNKNOWN", "NODE_EVIDENCE")
         return "tls-verify-full"
 
@@ -133,7 +138,7 @@ class DirectTransport:
         if not self._late and self._deadline.expired():
             raise Refusal("TIMEOUT")
         connection = self.connection
-        if (connection is not self._original or connection.closed or not connection.info.ssl_in_use or
+        if (connection is not self._original or connection.closed or not self._authenticated(connection) or
                 _socket_identity(connection) != self._socket or connection.get_backend_pid() != self.pid):
             self.discard("CONNECTION")
             raise Refusal("TOPOLOGY_CHANGED", "CONNECTION")
@@ -201,6 +206,9 @@ class DirectTransport:
             self._phase("transaction_open", isolation=isolation)
             document, *columns = self.one(statement, *parameters)
             held = accept(document, columns)
+            if not self.transaction_open():
+                # The statement ran on its own, and nothing kept it from writing.
+                raise Refusal("TOPOLOGY_CHANGED", "OUTSIDE_TRANSACTION")
             self.send(contract_sql.COMMIT_SQL)
         except Refusal:
             self.discard("TRANSACTION_STATE")

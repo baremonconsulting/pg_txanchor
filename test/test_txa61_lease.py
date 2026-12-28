@@ -277,6 +277,20 @@ class ReadAnswerTests(unittest.TestCase):
                 self.assertEqual(READ[:1], backend.statements())
                 self.assertFalse(backend.closed)
 
+    def test_a_read_that_ran_outside_its_read_only_transaction(self):
+        """BEGIN then went to another backend, and the statement could have written."""
+        backend, sql = Backend(), sb.receipts.ReceiptRead.statement
+
+        def alone(params):
+            backend.info.transaction_status = sb.IDLE
+            return backend.default(sql, params)
+
+        backend.answers[sql] = alone
+        result = self.read(backend)
+        self.assertEqual(("TOPOLOGY_CHANGED", "OUTSIDE_TRANSACTION", None),
+                         (result.outcome, result.reason, result.receipt))
+        self.assertEqual(READ[:4], backend.statements())
+        self.assertTrue(backend.closed)
 
     def test_a_backend_that_has_a_transaction_open_already(self):
         """The read would run on a snapshot that somebody else took, perhaps before the write."""

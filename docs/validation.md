@@ -167,13 +167,13 @@ The receipt client and the bounded application profile run through one protected
 | Library loads, requests that share a session, privileges and users that change, settings of the login and of the environment, many requests that expire together | `lab/verify_shared_core.py` |
 | Deadline, bounded queue and timeout record | `lab/verify_deadline.py`, `lab/verify_overload.py`, `lab/verify_timeout_record.py`, each with `--caller receipt` and `--caller application`; not run in CI |
 
-The candidate matrix, the direct protocol suite and the runtime suite run the receipt client, and the application proof runs the application profile. Every audit of a read compares what the cycle decided with what the caller got. A read that only the workload's own check refused is a finding, because another workload on the same cycle would have received the row. The two exceptions are the limitation witnesses of an equal history, which the audits report apart.
+The candidate matrix, the direct protocol suite and the runtime suite run the receipt client, and the application proof runs the application profile. Every audit of a read compares what the cycle decided with what the caller got. A read that only the workload's own check refused is a finding, because another workload on the same cycle would have received the row. The two exceptions are the limitation witnesses of an equal history, which the audits report apart. A request can also be refused before its cycle begins. Each suite names the cases for which that is right, with their answers, and any other result without the decision, the steps and the backend of a cycle is a finding.
 
 Where the evidence ends:
 
 - The exchange of a backend below a connection is made by a relay of the laboratory, on connections without TLS that only a client of the suite accepts. The suite shows what the cycle decides from the answers alone. The direct adapter excludes such an intermediary by its authenticated connection.
 - Four exchanges on the write path, and one promotion that nobody designated but that has the history of the designated one, do not show in the answers of the servers. The suite keeps them as limitation witnesses, described in the [lab guide](../lab/README.md#validate-txa-61), and each must go on showing its limitation. They are neither a pass nor a failure.
-- One transport adapter and one topology provider exist. That the cycle serves another adapter is a property of its interface, not a result of a test.
+- One transport adapter and one topology provider exist. Unit tests drive the cycle through leases that are written from its interface alone, without a server. No other adapter has been tested against a server.
 - All runs use the pinned PostgreSQL 19.0 build on Linux x86-64, loopback connections and psycopg2.
 
 ## Benchmark and candidate acceptance

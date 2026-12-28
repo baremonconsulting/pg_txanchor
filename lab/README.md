@@ -919,10 +919,9 @@ the shared cycle in the receipt client as well:
 - `DIVERGED` is returned only for a dependency that carries the declared
   incarnation. The file says nothing about another branch, not even that
   it diverged.
-- A file without `lineage` stops the application profile, which cannot tell
-  two branches apart without it: capture and read answer
-  `AUTHORITY_UNKNOWN`. Under such a file the receipt client captures as
-  before, and it refuses to read the token with `INVALID_TOKEN`.
+- A file without `lineage` stops both clients, which cannot tell two
+  branches apart without it: a capture, and a read of a dependency that
+  carries an incarnation, answer `AUTHORITY_UNKNOWN`.
 - A malformed `lineage` makes the whole file unusable for every client,
   the receipt client included, with `AUTHORITY_UNKNOWN`: a value that is
   not an object, a key that is not a timeline of the declared history, an
@@ -1034,7 +1033,11 @@ provenance mode `trusted-origin`, whether it was decided before the deadline,
 and what the cycle had decided before the workload looked at the row.
 `SATISFIED` and `DIVERGED` also name the generation of the authority file and
 the last observation. A write names its state: `NOT_STARTED`, `NOT_COMMITTED`,
-`UNKNOWN` or `COMMITTED`. The interface is not stable.
+`UNKNOWN` or `COMMITTED`. A refusal without a reason is what the comparison of
+the dependency with an observation of the read node found; every other refusal
+names its reason. A defect of a part around the cycle, or a value that the
+driver cannot send, ends the request with the reason `INTERNAL_ERROR` and with
+the true state of its write. The interface is not stable.
 
 The rules of the cycle that this suite exercises:
 
@@ -1044,7 +1047,9 @@ The rules of the cycle that this suite exercises:
   released. The answer to `WAIT` is no evidence; the observation after it
   decides.
 - A session on a node that TLS with the declared certificate does not prove is
-  refused with `AUTHORITY_UNKNOWN` before its first statement.
+  refused with `AUTHORITY_UNKNOWN` before its first statement. Each cycle
+  compares that node with the one that the authority file declares for the
+  target at that moment, and another node is `TOPOLOGY_CHANGED`.
 - A write cycle sends no identity statement. Its evidence is the authenticated
   connection on which the incarnation was read, together with the request
   identifier and the transaction ID in the token. The connection is checked
@@ -1080,7 +1085,7 @@ accepts.
 | Shared session | Five requests on one session with one negotiation, a second request while one runs, and the first writes after a checkpoint |
 | Roles and users | A privilege that the reader must not hold is granted, or one that it needs is revoked, between two reads of a session. The login of the reader joins a role that it may only switch to. The current user of a session changes, for a write also to a user with every privilege that the write needs |
 | Settings | The login or the environment of the client sets a date style, a client encoding, a time zone, a statement timeout or, for a reader, a default isolation level of its own |
-| Expired requests | Thirty writes wait behind one lock when their deadline passes, on the table that they write or on the catalog that their first statement needs. The server has to end all their backends |
+| Expired requests | Thirty writes wait behind one lock when their deadline passes, on the table that they write or on the catalog that their first statement needs. Each result has to come within the bound after its deadline, no cancel request may fail where the table is locked, and the server has to end all their backends |
 | Cancelled write | A write waits for a lock until its deadline, for a login whose `search_path` names other functions, types and operators first |
 | Cascading standby | A standby behind another standby is read. Its upstream is promoted before the read, once the read has proved its coverage, or while the read holds its row, and the operator designates the promoted node or does not. A standby that has not replayed the designated promotion yet is read with a token of the new timeline, and replays it while the read waits |
 
@@ -1330,9 +1335,9 @@ cancel. Both settings are startup options, so they bound the first statement of
 a connection as well. Neither ends a `COMMIT` that waits for a synchronous
 standby.
 
-A request is refused with `UNSUPPORTED:ENVIRONMENT` when the variable
-`PGDATESTYLE` names another style than ISO. psycopg2 would then send a
-statement while it connects, and no deadline could end it.
+A request is refused with `UNSUPPORTED:ENVIRONMENT` unless the variable
+`PGDATESTYLE` is unset, empty or `default`, or begins with `ISO`. psycopg2
+could then send a statement while it connects, and no deadline could end it.
 
 A capture reports the state of its write, also after the deadline, and
 never guesses it. `TIMEOUT` means that `COMMIT` was never sent and nothing

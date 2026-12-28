@@ -178,15 +178,22 @@ class Bounds(unittest.TestCase):
         self.assertIn("checks every half second whether the client of a running statement has gone", self.section)
 
     def test_a_date_style_that_the_client_refuses(self):
-        self.assertIn("`UNSUPPORTED:ENVIRONMENT` when the variable `PGDATESTYLE` names another style than ISO",
-                      self.section)
-        module, = sb.load("direct_client")
-        client = module.DirectClient("unused", user="writer", passfile="unused")
+        self.assertIn("`UNSUPPORTED:ENVIRONMENT` unless the variable `PGDATESTYLE` is unset, empty or `default`, or "
+                      "begins with `ISO`", self.section)
+        module, authority = sb.load("direct_client", "direct_authority")
+        # With an accepted value the client goes on to the authority file, which does not exist.
+        client = module.DirectClient(authority.AuthorityFile(ROOT / "no such file", operator_uid=os.getuid()),
+                                     user="writer", passfile="unused")
         self.addCleanup(client.close)
-        with (unittest.mock.patch.dict(os.environ, PGDATESTYLE="German"),
-              self.assertRaises(module.Refusal) as refused, client.open("reader", deadline=module.Deadline(1))):
-            pass
-        self.assertEqual(("UNSUPPORTED", "ENVIRONMENT"), (refused.exception.outcome, refused.exception.reason))
+        for style, reason in (("German", "ENVIRONMENT"), ("DMY", "ENVIRONMENT"), ("", "DECLARATION"),
+                              ("default", "DECLARATION"), ("ISO, DMY", "DECLARATION"), (None, "DECLARATION")):
+            with self.subTest(style=style), unittest.mock.patch.dict(os.environ):
+                os.environ.pop("PGDATESTYLE", None)
+                if style is not None:
+                    os.environ["PGDATESTYLE"] = style
+                with self.assertRaises(module.Refusal) as refused, client.open("reader", deadline=module.Deadline(1)):
+                    pass
+                self.assertEqual(reason, refused.exception.reason)
 
     def test_connections_that_no_bound_counts(self):
         self.assertIn("neither are the connections of the diagnostics sampler", self.section)
@@ -220,11 +227,18 @@ class Workloads(unittest.TestCase):
                 "The token report of the reference client is still negotiated with",
                 "after its one negotiation statement",
                 "still negotiates the experimental token report", "front of the unchanged reference client",
-                "ran only against scripted answers", "has not been qualified across the laboratory suites")
+                "ran only against scripted answers", "has not been qualified across the laboratory suites",
+                "the receipt client captures as before")
         for name in DOCUMENTS:
             text = squeeze(read(name))
             for words in gone:
                 self.assertNotIn(words, text, name)
+
+    def test_a_file_without_lineage_stops_both(self):
+        """What the clients answer is in LineageTests of test_txa61_client.py."""
+        self.assertIn("A file without `lineage` stops both clients, which cannot tell two branches apart without it: a "
+                      "capture, and a read of a dependency that carries an incarnation, answer `AUTHORITY_UNKNOWN`",
+                      part(read("lab/README.md"), "## Validate TXA-59", "\n## "))
 
     def test_every_suite_with_two_callers_says_so(self):
         guide = squeeze(read("lab/README.md"))

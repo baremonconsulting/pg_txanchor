@@ -21,7 +21,9 @@ STATEMENT_TIMEOUT_S = 65
 CONNECTION_CHECK_MS = 500
 
 # The first statement of a transport session sets the state that the cycles need, because an
-# intermediary may drop a startup parameter.  With pg_catalog alone in the path, the temporary schema
+# intermediary may drop a startup parameter.  Three settings can only be such parameters, see
+# startup_options and the encoding of the connection: psycopg2 would send a statement of its own before
+# this one, and a standby may refuse this one.  With pg_catalog alone in the path, the temporary schema
 # would come before it for types and relations.  A client that shuts its socket down at a deadline
 # leaves its backend running; with the connection check the server ends a statement of such a backend,
 # and a lock that it waits for or holds.  A COMMIT that waits for a synchronous standby is not ended by

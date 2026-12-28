@@ -62,6 +62,13 @@ class WatchdogTests(unittest.TestCase):
         self.watchdog = bounds.Watchdog(linger_s=SHORT, grace_s=2 * SHORT)
         self.addCleanup(self.watchdog.close, 5)
 
+    def asleep(self, watchdog):
+        """Wait until the thread sleeps towards its next action."""
+        limit = time.monotonic() + SLACK
+        while watchdog._wake_at is None and time.monotonic() < limit:
+            time.sleep(0.001)
+        self.assertIsNotNone(watchdog._wake_at)
+
     def test_an_operation_that_ends_in_time_is_left_alone(self):
         calls = []
         with self.watchdog.watch(bounds.Deadline(SHORT), expire=lambda: calls.append("expire"),
@@ -146,10 +153,7 @@ class WatchdogTests(unittest.TestCase):
     def test_an_operation_without_a_deadline_to_serve_does_not_wake_the_thread(self):
         """A wake-up for each operation would cost every request a switch between two threads."""
         with self.watchdog.watch(bounds.Deadline(60)):
-            limit = time.monotonic() + SLACK
-            while self.watchdog._wake_at is None and time.monotonic() < limit:
-                time.sleep(0.001)
-        self.assertIsNotNone(self.watchdog._wake_at)
+            self.asleep(self.watchdog)
         with mock.patch.object(self.watchdog._condition, "notify_all") as wake:
             for _ in range(3):
                 with self.watchdog.watch(bounds.Deadline(60)):
@@ -183,6 +187,14 @@ class WatchdogTests(unittest.TestCase):
         closing.join(SLACK)
         self.assertFalse(closing.is_alive())
         self.assertIsNone(self.watchdog.thread())
+
+    def test_an_idle_client_closes_at_once(self):
+        """The thread stays for the next operation; it does not make close() wait for that."""
+        watchdog = bounds.Watchdog(linger_s=60)
+        with watchdog.watch(bounds.Deadline(60)):
+            self.asleep(watchdog)
+        self.assertTrue(watchdog.close(SLACK))
+        self.assertIsNone(watchdog.thread())
 
     def test_the_last_operation_to_leave_ends_a_closed_client_at_once(self):
         """The thread sleeps towards a deadline that is far away; it does not make close() wait for it."""

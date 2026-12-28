@@ -107,10 +107,11 @@ class Watchdog:
             self._enter(operation)
             yield operation
         finally:
-            with self._condition:
-                self._operations.discard(operation)
-                if self._closed and not self._operations:
-                    self._condition.notify_all()
+            if os.getpid() == self._process:
+                with self._condition:
+                    self._operations.discard(operation)
+                    if self._closed and not self._operations:
+                        self._condition.notify_all()
 
     def _enter(self, operation):
         with self._condition:

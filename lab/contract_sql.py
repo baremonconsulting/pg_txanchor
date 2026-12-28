@@ -20,18 +20,34 @@ STATEMENT_TIMEOUT_S = 65
 # How soon the server notices that the client of a running statement has gone.
 CONNECTION_CHECK_MS = 500
 
-# The first statement of a transport session sets the state that the cycles need.  A startup parameter
-# would do it earlier, but an intermediary may drop one.  With pg_catalog alone in the path, the
-# temporary schema would come before it for types and relations.  A client that shuts its socket down
-# at a deadline leaves its backend running; with the connection check the server ends a statement of
-# such a backend, and a lock that it waits for or holds.  A COMMIT that waits for a synchronous standby
-# is not ended by it.
+# The first statement of a transport session sets the state that the cycles need, because an
+# intermediary may drop a startup parameter.  With pg_catalog alone in the path, the temporary schema
+# would come before it for types and relations.  A client that shuts its socket down at a deadline
+# leaves its backend running; with the connection check the server ends a statement of such a backend,
+# and a lock that it waits for or holds.  A COMMIT that waits for a synchronous standby is not ended by
+# it.
 SESSION_SQL = f"""
     SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', false),
            pg_catalog.set_config('statement_timeout', '{STATEMENT_TIMEOUT_S}s', false),
            pg_catalog.set_config('client_min_messages', 'warning', false),
            pg_catalog.set_config('client_connection_check_interval', '{CONNECTION_CHECK_MS}ms', false)
 """
+
+
+def startup_options(statement_timeout_s, *, isolation):
+    """The `options` that a connection starts with, for what a statement would set too late.
+
+    The first statement already has the limits that it sets for the later ones, and so has the statement
+    of a connection that only asks for a cancel.  With ISO dates psycopg2 has no reason to send SET
+    datestyle before that.  A standby refuses every statement of a login whose default is serializable;
+    with `isolation` the session does not take that default.  A writer keeps it, because it is the
+    isolation of its own transactions."""
+    settings = dict(datestyle="ISO", statement_timeout=f"{statement_timeout_s:g}s",
+                    client_connection_check_interval=f"{CONNECTION_CHECK_MS}ms")
+    if isolation:
+        settings["default_transaction_isolation"] = r"read\ committed"
+    return " ".join(f"-c {name}={value}" for name, value in settings.items())
+
 
 # The first statement of the protocol: alone, outside a transaction block, in the simple query
 # protocol.  It also loads the library.  One evaluation of the function, and the bound applies before

@@ -95,7 +95,7 @@ class ProfileTests(unittest.TestCase):
 
 class EnvelopeTests(unittest.TestCase):
     def envelope(self, outcome, **fields):
-        return outcomes.Envelope.of("r1", outcome, in_time=True, core=outcome, **fields)
+        return outcomes.Envelope.of("r1", outcome, profile=outcomes.PROFILE, in_time=True, core=outcome, **fields)
 
     def test_every_result_names_its_request_code_reason_profile_and_provenance(self):
         envelope = self.envelope("UNSUPPORTED:RESULT_LIMIT")

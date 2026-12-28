@@ -6,6 +6,7 @@ lease, where every deciding answer comes from, and what ends a lease."""
 
 import dataclasses
 import os
+import re
 import socket
 import sys
 import threading
@@ -156,16 +157,62 @@ class OpeningTests(unittest.TestCase):
         self.assertIn("'pg_catalog, pg_temp'", statements.SESSION_SQL)
         self.assertNotIn("txanchor.", statements.SESSION_SQL)
 
-    def test_the_driver_has_no_reason_to_send_a_statement_of_its_own(self):
-        """psycopg2 sends SET datestyle inside connect() when the server's default is not ISO: before
-        the first statement of the contract, and outside connect_timeout and the watchdog.  An own
-        `options` also keeps the environment's PGOPTIONS away from the session."""
+    def test_what_a_connection_starts_with(self):
+        """The first statement has the limits already that it sets for the ones after it, and so does the
+        short connection that asks for a cancel.  psycopg2 sends SET datestyle inside connect() when the
+        server's default is not ISO: before the first statement of the contract, and outside
+        connect_timeout and the watchdog.  An own `options` also keeps the environment's PGOPTIONS away."""
         direct = sb.traced.TracedClient(sb.Declarations(), user="u", passfile="/p")
         declaration = sb.Declarations().load()
-        for cancel in (False, True):
+        for writer, cancel, limit in ((False, False, "65s"), (True, False, "65s"), (False, True, "1s"),
+                                      (True, True, "1s")):
             with mock.patch.object(sb.psycopg2, "connect") as connect:
-                direct._connect(declaration.endpoint("reader"), declaration, cancel=cancel)
-            self.assertEqual("-c datestyle=ISO", connect.call_args.kwargs["options"])
+                direct._connect(declaration.endpoint("reader"), declaration, writer=writer, cancel=cancel)
+            given = connect.call_args.kwargs
+            self.assertEqual("UTF8", given["client_encoding"])
+            # libpq separates the settings at spaces; a backslash keeps one inside a value.
+            settings = dict(setting.replace("\\ ", " ").split("=")
+                            for setting in re.split(r"(?<!\\) ?-c ", given["options"])[1:])
+            expected = {"datestyle": "ISO", "statement_timeout": limit, "client_connection_check_interval": "500ms"}
+            if cancel or not writer:
+                # A write keeps the isolation that its login asks for.
+                expected["default_transaction_isolation"] = "read committed"
+            self.assertEqual(expected, settings)
+
+    def test_an_environment_that_makes_the_driver_send_a_statement(self):
+        """libpq passes PGDATESTYLE on in a startup parameter of its own, which the server applies after
+        `options`.  The client refuses before it dials."""
+        for style in ("German", "SQL, DMY", "Postgres", "MDY", " ISO", "default,ISO"):
+            for writer in (False, True):
+                with self.subTest(style=style, writer=writer), mock.patch.dict(os.environ, PGDATESTYLE=style):
+                    direct = sb.Client()
+                    result = (direct.capture_once("request", "op", deadline=sb.Deadline(5)) if writer else
+                              direct.read_once("reader", "dependency", DEPENDENCY, deadline=sb.Deadline(5)))
+                    self.assertEqual(("UNSUPPORTED", "ENVIRONMENT"), (result.outcome, result.reason))
+                    self.assertEqual([], direct.dials)
+                    self.assertNotIn("admission", {labels[0] for labels in direct.counters.snapshot()})
+        for style in ("", "default", "DEFAULT", "ISO", "iso, dmy", "ISO,MDY"):
+            with self.subTest(style=style), mock.patch.dict(os.environ, PGDATESTYLE=style):
+                self.assertEqual("SATISFIED", opened(self, Backend())[0].protected_read(
+                    "dependency", DEPENDENCY).outcome)
+
+    def test_an_exception_of_the_opening_that_is_no_error_of_the_driver(self):
+        """For example an answer that the driver cannot decode.  The request still gets a result."""
+        broken = UnicodeDecodeError("utf-8", b"\xe9", 0, 1, "invalid continuation byte")
+        for sent, sql in enumerate(OPENING, 1):
+            for writer in (False, True):
+                with self.subTest(sql=sent, writer=writer):
+                    backend = Backend(writer=writer, answers={sql: broken})
+                    self.addCleanup(backend.dispose)
+                    direct = sb.Client(backend)
+                    result = (direct.capture_once("request", "op", deadline=sb.Deadline(5)) if writer else
+                              direct.read_once("reader", "dependency", DEPENDENCY, deadline=sb.Deadline(5)))
+                    self.assertEqual(("HISTORY_UNKNOWN", "INTERNAL_ERROR"), (result.outcome, result.reason))
+                    self.assertEqual(OPENING[:sent], backend.statements())
+                    self.assertTrue(backend.closed)
+        # The driver could not even read why the server refused the connection.
+        result = sb.Client(broken).read_once("reader", "dependency", DEPENDENCY, deadline=sb.Deadline(5))
+        self.assertEqual(("AUTHORITY_UNKNOWN", "CONNECTION"), (result.outcome, result.reason))
 
     def test_without_a_second_descriptor_there_is_no_session(self):
         """The watchdog could not end a statement that does not return."""
@@ -413,6 +460,7 @@ class ReadAnswerTests(unittest.TestCase):
                 result = self.read(backend, wait_ms=wait_ms)
                 self.assertEqual(("UNSUPPORTED", "SESSION_BUSY"), (result.outcome, result.reason))
                 self.assertNotIn(unsent, backend.statements())
+                self.assertTrue(backend.closed)
 
     def test_a_read_whose_transaction_does_not_end(self):
         backend = Backend()
@@ -420,6 +468,7 @@ class ReadAnswerTests(unittest.TestCase):
         result = self.read(backend)
         self.assertEqual(("UNSUPPORTED", "SESSION_BUSY", None), (result.outcome, result.reason, result.receipt))
         self.assertEqual(READ[:5], backend.statements())
+        self.assertTrue(backend.closed)
 
     def test_a_deciding_statement_has_exactly_one_row(self):
         for sql in (sb.receipts.READER_ROLE_SQL, statements.OBSERVE_SQL, sb.receipts.ReceiptRead.statement):
@@ -428,7 +477,9 @@ class ReadAnswerTests(unittest.TestCase):
                     backend = Backend()
                     backend.answers[sql] = lambda params, sql=sql, rows=rows: [backend.default(sql, params)] * rows
                     result = self.read(backend)
-                    self.assertEqual(("HISTORY_UNKNOWN", None), (result.outcome, result.receipt))
+                    self.assertEqual(("HISTORY_UNKNOWN", "UNEXPECTED_ANSWER", None),
+                                     (result.outcome, result.reason, result.receipt))
+                    self.assertTrue(backend.closed)
 
     def test_the_wait_is_no_evidence(self):
         """A successful WAIT only leads to the next observation."""
@@ -513,6 +564,19 @@ class WriteAnswerTests(unittest.TestCase):
         result = self.capture(backend)
         self.assertEqual(("EXACT", exact_token("request"), "COMMITTED"), (result.outcome, result.token, result.state))
         self.assertEqual(WRITE, backend.statements())
+
+    def test_a_transaction_that_appears_before_begin(self):
+        """After the role of an application writer, for example.  The write is not started, and nobody
+        uses this connection again."""
+        backend = Backend(writer=True)
+        role = sb.application.WRITER_ROLE_SQL
+        backend.answers[role] = lambda params: setattr(backend.info, "transaction_status", sb.INTRANS)
+        session, _ = opened(self, backend)
+        backend.statements()
+        result = sb.application._ApplicationSession(session, "issuer").capture("request", "insert", sb.KEY, 7)
+        self.assertEqual(("UNSUPPORTED", "SESSION_BUSY", "NOT_STARTED"), (result.outcome, result.reason, result.state))
+        self.assertEqual([role], backend.statements())
+        self.assertTrue(backend.closed)
 
     def test_a_transaction_that_was_open_before_begin(self):
         backend = Backend(writer=True)

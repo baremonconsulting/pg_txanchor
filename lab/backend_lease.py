@@ -139,13 +139,17 @@ class VerifiedBackend:
         return answer
 
     @contextmanager
-    def lease(self, deadline):
-        """The lease of one request.  The session must wait for a statement with no transaction open."""
+    def lease(self, deadline, prepare=lambda: None):
+        """The lease of one request.  The session must wait for a statement with no transaction open.
+
+        `prepare()` looks at the request itself.  It runs once the backend is reserved, so that a second
+        request is refused as one whatever it asks for, and before the backend is looked at."""
         if not self._lock.acquire(blocking=False):
             raise Refusal("UNSUPPORTED", "LEASE_BUSY")
         try:
+            prepare()
             self.transport.start(deadline)
-            self.transport.idle()
+            self.transport.idle(starting=True)
             yield BackendLease(self)
         finally:
             self._lock.release()

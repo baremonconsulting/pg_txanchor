@@ -99,6 +99,7 @@ class DirectTransport:
         self._phase, self._reserve = phase, reserve_s
         self._record_waits = record_waits
         self._deadline, self._late = None, False
+        self._process = os.getpid()
         # Why the connection was closed before its client was done with it.
         self.cause = None
         # The last WAIT of this lease, for the timeout record.
@@ -145,9 +146,15 @@ class DirectTransport:
             raise Refusal("TOPOLOGY_CHANGED", "CONNECTION")
         return connection
 
-    def idle(self):
+    def idle(self, *, starting=False):
+        """The backend waits for a statement and has no transaction open.
+
+        A session that is busy when a lease starts is refused as it is.  Inside a cycle nobody of this
+        client can have opened the transaction, and nothing may use the connection again."""
         connection = self.check()
         if not connection.autocommit or connection.info.transaction_status != TRANSACTION_STATUS_IDLE:
+            if not starting:
+                self.discard("TRANSACTION_STATE")
             raise Refusal("UNSUPPORTED", "SESSION_BUSY")
 
     def failed(self, error):
@@ -172,6 +179,7 @@ class DirectTransport:
         except DRIVER_ERRORS as error:
             raise self.failed(error) from error
         if len(rows) != 1:
+            self.discard("ERROR")
             raise Refusal("HISTORY_UNKNOWN", "UNEXPECTED_ANSWER")
         return rows[0]
 
@@ -261,11 +269,17 @@ class DirectTransport:
         """Close the connection for good.  Safe under a running watchdog: the duplicate stays open."""
         if self.cause is None:
             self.cause = cause
-        self._original.close()
+        self._close()
+
+    def _close(self):
+        """Close the connection in the process that opened it.  Closing it in a forked process would end
+        the session of the other one."""
+        if os.getpid() == self._process:
+            self._original.close()
 
     def dispose(self):
         """The client is done with this connection and no watchdog looks at it any more."""
         try:
-            self._original.close()
+            self._close()
         finally:
             self._spare.close()

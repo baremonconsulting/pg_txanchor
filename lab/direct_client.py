@@ -14,7 +14,7 @@ import os
 import re
 import time
 from contextlib import closing, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import count
 from pathlib import Path
@@ -24,11 +24,12 @@ from psycopg2.extensions import libpq_version
 
 from admission_gate import AdmissionGate
 from backend_lease import VerifiedBackend
-from contract_sql import CANCEL_SQL, MAX_WAIT_MS
+from contract_sql import CANCEL_SQL, MAX_WAIT_MS, STATEMENT_TIMEOUT_S, startup_options
 from cycle_counters import CycleCounters
 from direct_transport import DRIVER_ERRORS, DirectTransport, finish
 from lineage import TOKEN_LIMIT, TokenError, parse_exact_token
-from outcomes import NOT_COMMITTED, NOT_STARTED, Envelope, Refusal, Validity
+from negotiation import CONTRACT
+from outcomes import NOT_COMMITTED, NOT_STARTED, ActiveProfile, Envelope, Refusal, Validity
 from protected_cycle import UNBOUND, StatementFailed, WriteDecision, read_cycle, write_cycle
 from receipt_workload import ReceiptRead, ReceiptWrite
 from request_bounds import HARD_GRACE_S, Cancels, ConnectionBound, Deadline, NotWatched, Watchdog
@@ -54,12 +55,36 @@ READ_LIMIT, READ_QUEUE = 8, 16
 CONNECTION_LIMIT = 32
 
 
+def _dates_are_iso():
+    """Whether PGDATESTYLE leaves the session with the ISO dates that `options` asks for.
+
+    libpq passes the variable on in a startup parameter of its own, which the server applies after
+    `options`.  With another style psycopg2 sends SET datestyle inside connect(), and nothing would
+    end that statement at a deadline."""
+    style = os.environ.get("PGDATESTYLE", "").lower()
+    return style in ("", "default") or style.startswith("iso")
+
+
+def _in_time(deadline):
+    """Whether the deadline of a request has not passed.  A request without one is refused at once."""
+    return not isinstance(deadline, Deadline) or not deadline.expired()
+
+
 class _ObserverFailed(BaseException):
     """An observation point of the lab driver raised: the failed check of a suite, no result."""
 
     def __init__(self, error):
         super().__init__(error)
         self.error = error
+
+
+@dataclass(frozen=True)
+class DependentRead:
+    """What a caller registers for one read: the operation, the anchor of the dependency's token, and
+    the lineage incarnation that the token was issued with."""
+    operation: object
+    anchor: object
+    lineage: str | None = None
 
 
 @dataclass(frozen=True)
@@ -95,28 +120,6 @@ class ReadResult:
     envelope: Envelope | None = field(default=None, compare=False, repr=False)
 
 
-def read_result(request, outcome, reason=None, *, decision=None, held=None, in_time=True, binding=None):
-    """The Completed read with its envelope."""
-    # Only a cycle decides these two.
-    named = outcome in {"SATISFIED", "DIVERGED"}
-    seen = decision.observation if named else None
-    envelope = Envelope.of(
-        request, outcome, reason=reason, in_time=in_time, core=decision.outcome if decision else None, binding=binding,
-        authority=decision.revision if named else None,
-        validity=Validity(seen.endpoint, seen.incarnation, seen.completed, seen.started) if named else None)
-    return Completed(outcome, envelope.reason, envelope, held, decision)
-
-
-def write_result(request, outcome, reason=None, *, decision=None, in_time=True):
-    """The Completed write with its state and envelope."""
-    state = decision.state if decision else NOT_STARTED
-    envelope = Envelope.of(request, outcome, reason=reason, in_time=in_time, state=state,
-                           core=decision.outcome if decision else None,
-                           binding="issuing-lineage" if decision and decision.lineage else None,
-                           warnings=decision.warnings if decision else ())
-    return Completed(outcome, envelope.reason, envelope, None, decision)
-
-
 def _capture(done):
     decision = done.decision or WriteDecision(done.outcome, NOT_STARTED)
     exact = done.outcome == "EXACT"
@@ -146,13 +149,16 @@ class DirectSession:
             with client.watchdog.watch(deadline, abandon=self._transport.abandon):
                 self._backend = VerifiedBackend(self._transport, client.authority_file, endpoint, declaration,
                                                 writer=writer)
-        except (Refusal, NotWatched) as error:
+        except Exception as error:
             self._transport.dispose()
             if isinstance(error, NotWatched):
                 raise Refusal("REJECTED", "NOT_WATCHED") from error
             if deadline.expired():
                 raise Refusal("TIMEOUT") from error
-            raise
+            if isinstance(error, Refusal):
+                raise
+            # A defect of the client, or an answer that the driver cannot decode.
+            raise Refusal("HISTORY_UNKNOWN", "INTERNAL_ERROR") from error
         except BaseException:
             self._transport.dispose()
             raise
@@ -191,9 +197,9 @@ class DirectSession:
                 self._client._cancel_backend, self._endpoint, self._declaration,
                 self._client.user if self._writer else self._client.reader_user, pid, started))
 
-    def _run(self, deadline, cycle, finished=None):
+    def _run(self, deadline, prepare, cycle, finished=None):
         """Lease the backend, run one cycle under the watchdog, and end the lease."""
-        with self._backend.lease(deadline) as lease:
+        with self._backend.lease(deadline, prepare) as lease:
             watched = None
             try:
                 with self._client.watchdog.watch(deadline, expire=self._expire,
@@ -215,63 +221,82 @@ class DirectSession:
                 finished(decision)
             return decision
 
-    def run_read(self, operation, anchor, *, lineage=None, wait_ms=None, request=None, deadline=None):
+    def run_read(self, prepare, request, *, wait_ms=None, deadline=None):
         """Run a registered read through the protected cycle.
 
-        `lineage` is the lineage incarnation that the token was issued with.  A token without one is no
-        dependency, except for a client of the laboratory that says so (`unbound_tokens`).
+        `prepare()` looks at the arguments of the request and returns the DependentRead.  It runs when the
+        backend is reserved for the request; see VerifiedBackend.lease.  A token without its issuing
+        lineage is no dependency, except for a client of the laboratory (`unbound_tokens`).
         `operation.check` is the workload's own check of the held value.  It runs only after the cycle
         has decided SATISFIED in time, and all it can do is refuse."""
-        request = anchor.request if request is None else request
-        if lineage is None and self._client.unbound_tokens:
-            lineage = UNBOUND
-        binding = None if lineage is None else "none" if lineage is UNBOUND else "issuing-lineage"
-        decision, in_time, held = None, True, None
+        read = lineage = decision = held = None
+
+        def prepared():
+            nonlocal read, lineage
+            read = prepare()
+            # The mode belongs to the client: whoever presents a token cannot ask for it.
+            lineage = None if read.lineage is UNBOUND else read.lineage
+            if lineage is None and self._client.unbound_tokens:
+                lineage = UNBOUND
+
         try:
             self._client.require_own_process()
             deadline = self._budget(deadline)
             if self._writer:
                 raise Refusal("UNSUPPORTED", "WRITER_SESSION")
             decision = self._run(
-                deadline, lambda lease: read_cycle(lease, operation, anchor, lineage=lineage, wait_ms=wait_ms,
-                                                   phase=self._observed),
-                lambda decided: self._report_timeout(decided, request, anchor))
+                deadline, prepared,
+                lambda lease: read_cycle(lease, read.operation, read.anchor, lineage=lineage, wait_ms=wait_ms,
+                                         phase=self._observed),
+                lambda decided: self._report_timeout(decided, request, read.anchor))
             in_time = not deadline.expired()
             if not in_time:
                 raise Refusal("TIMEOUT", decision.reason or "LATE")
             if decision.outcome == "SATISFIED":
-                operation.check(decision.held)
+                _checked(read.operation, decision.held)
                 held = decision.held
             outcome, reason = decision.outcome, decision.reason
         except Refusal as refusal:
             outcome, reason = refusal.outcome, refusal.reason
-        return self._client.counted("read", read_result(request, outcome, reason, decision=decision, held=held,
-                                                        in_time=in_time, binding=binding))
+            if decision is None:
+                in_time = _in_time(deadline)
+        if held is None and decision is not None:
+            # Rows that are not released stay with nobody.
+            decision = replace(decision, held=None)
+        binding = None if lineage is None else "none" if lineage is UNBOUND else "issuing-lineage"
+        return self._client.read_result(request, outcome, reason, decision=decision, held=held, in_time=in_time,
+                                        binding=binding)
 
-    def run_write(self, operation, request, *, report=False, require_lineage=False, read_transaction_id=True,
+    def run_write(self, prepare, request, *, report=False, require_lineage=False, read_transaction_id=True,
                   deadline=None):
         """Run a registered write through the protected cycle.
 
-        The state comes from the cycle alone.  A deadline that passed changes the code of a write that
-        is known not to have committed, and nothing else."""
+        `prepare()` looks at the arguments of the request and returns the operation; see run_read.  The
+        state comes from the cycle alone.  A deadline that passed changes the code of a write that is
+        known not to have committed, and nothing else."""
+        operation = None
+
+        def prepared():
+            nonlocal operation
+            if not isinstance(request, str) or not REQUEST.fullmatch(request):
+                raise Refusal("INVALID_TOKEN", "REQUEST_ID")
+            operation = prepare()
+
         try:
             self._client.require_own_process()
             deadline = self._budget(deadline)
             if not self._writer:
                 raise Refusal("UNSUPPORTED", "READER_SESSION")
-            if not isinstance(request, str) or not REQUEST.fullmatch(request):
-                raise Refusal("INVALID_TOKEN", "REQUEST_ID")
-            decision = self._run(deadline, lambda lease: write_cycle(
+            decision = self._run(deadline, prepared, lambda lease: write_cycle(
                 lease, operation, request, report=report, require_lineage=require_lineage,
                 read_transaction_id=read_transaction_id, phase=self._observed))
         except Refusal as refusal:
-            return self._client.counted("write", write_result(request, refusal.outcome, refusal.reason))
+            return self._client.refused_write(request, refusal, deadline)
         in_time = not deadline.expired()
         outcome = decision.outcome
         if not in_time and decision.state in {NOT_STARTED, NOT_COMMITTED}:
             outcome = "TIMEOUT"
-        return self._client.counted("write", write_result(request, outcome, decision.reason, decision=decision,
-                                                          in_time=in_time))
+        return self._client.write_result(request, outcome, decision.reason, decision=decision, in_time=in_time)
 
     def _report_timeout(self, decision, request, anchor):
         """Hand a TIMEOUT to the diagnostics after the outcome is fixed.
@@ -307,22 +332,27 @@ class DirectSession:
         With delivery "report" the token arrives as the reported parameter pg_txanchor.commit_token
         with COMMIT's ReadyForQuery, if the server and the role offer it; the client pairs it with its
         own arm by sequence number and request ID, compared as strings."""
-        if delivery not in ("take", "report"):
-            return _capture(self._client.counted("write", write_result(request, "UNSUPPORTED", "DELIVERY")))
-        return _capture(self.run_write(ReceiptWrite(request, operation, payload), request,
-                                       report=delivery == "report", **options))
+        def prepare():
+            if delivery not in ("take", "report"):
+                raise Refusal("UNSUPPORTED", "DELIVERY")
+            return ReceiptWrite(request, operation, payload)
 
-    def protected_read(self, request, token, *, isolation="read committed", wait_ms=None, **options):
+        # Without a lineage the token could not be bound to the branch that issues it.
+        return _capture(self.run_write(prepare, request, report=delivery == "report",
+                                       require_lineage=not self._client.unbound_tokens, **options))
+
+    def protected_read(self, request, token, *, isolation="read committed", wait_ms=None, lineage=None,
+                       deadline=None):
         """Validate, take a fresh snapshot, and withhold the receipt until the final check.
 
         `lineage` is what the capture named with the token; see run_read."""
-        try:
+        def prepare():
             anchor = self._receipt_anchor(request, token, isolation, wait_ms)
-        except Refusal as refusal:
-            return _receipt(self._client.counted("read", read_result(request, refusal.outcome, refusal.reason)))
-        operation = ReceiptRead(request, anchor.xid, isolation, requests=self._snapshot_requests(request),
-                                phase=self._observed)
-        return _receipt(self.run_read(operation, anchor, wait_ms=wait_ms, **options))
+            operation = ReceiptRead(request, anchor.xid, isolation, requests=self._snapshot_requests(request),
+                                    phase=self._observed)
+            return DependentRead(operation, anchor, lineage)
+
+        return _receipt(self.run_read(prepare, request, wait_ms=wait_ms, deadline=deadline))
 
     @staticmethod
     def _receipt_anchor(request, token, isolation, wait_ms):
@@ -356,6 +386,16 @@ class DirectSession:
         return self._backend.kept
 
 
+def _checked(operation, held):
+    """The workload's own check.  Its defect is a refusal as well."""
+    try:
+        operation.check(held)
+    except Refusal:
+        raise
+    except Exception as error:
+        raise Refusal("HISTORY_UNKNOWN", "INTERNAL_ERROR") from error
+
+
 def require_read_options(isolation, wait_ms):
     if not isinstance(isolation, str) or isolation not in ISOLATIONS:
         raise Refusal("UNSUPPORTED", "ISOLATION")
@@ -369,9 +409,9 @@ class DirectClient:
     `user` is the login of writer sessions and `reader_user` the one of reader sessions.  A reader
     whose role holds a call of the write protocol is refused in every read cycle.
 
-    `unbound_tokens` accepts a token without its issuing lineage.  Two writer branches can agree in
-    everything that a token carries, so it is for conformance suites that check the content of what
-    they read, and for nothing else.
+    `unbound_tokens` issues and accepts a receipt token without its issuing lineage.  Two writer
+    branches can agree in everything that a token carries, so it is for conformance suites that check
+    the content of what they read, and for nothing else.
 
     A client belongs to the process that made it."""
 
@@ -401,6 +441,12 @@ class DirectClient:
         self.cancels = Cancels(self.connections, self.counters)
         self._tickets = count(1)
 
+    @property
+    def profile(self):
+        """The active profile that every result names.  Whether this combination is qualified for an
+        operation is decided in the cycle."""
+        return ActiveProfile(CONTRACT, self.transport_class.adapter, self.authority_file.provider)
+
     def require_own_process(self):
         """Refuse after a fork, before any lock: another thread may have held it, and it stays held."""
         if os.getpid() != self._process:
@@ -412,16 +458,16 @@ class DirectClient:
             return True
         return self.watchdog.close(timeout_s) and self.cancels.join(timeout_s)
 
-    def _connect(self, endpoint, declaration, *, user=None, timeout=CONNECT_TIMEOUT_S, cancel=False):
+    def _connect(self, endpoint, declaration, *, user=None, timeout=CONNECT_TIMEOUT_S, writer=False, cancel=False):
         # An asynchronous connection is bounded by the client's own clock, not by connect_timeout.
         kind = (dict(application_name="txa4-cancel", async_=1) if cancel else
                 dict(application_name="txa4-direct", connect_timeout=timeout))
         # psycopg2 would send SET datestyle inside connect() when the server's default is not ISO: a
-        # statement before the first one of the contract, which no bound of this client covers.  The
-        # state that the cycles need is set by a statement, not here.
+        # statement before the first one of the contract, which no bound of this client covers.
         return psycopg2.connect(
-            options="-c datestyle=ISO",
-            host=endpoint.host, hostaddr=endpoint.address, port=endpoint.port,
+            options=startup_options(CANCEL_LIMIT_S if cancel else STATEMENT_TIMEOUT_S,
+                                    isolation=cancel or not writer),
+            client_encoding="UTF8", host=endpoint.host, hostaddr=endpoint.address, port=endpoint.port,
             dbname=declaration.database, user=user or self.user, passfile=str(self.passfile),
             sslmode="verify-full", sslrootcert=str(endpoint.ca), gssencmode="disable",
             channel_binding="require", target_session_attrs="any", **kind)
@@ -449,6 +495,8 @@ class DirectClient:
         self.require_own_process()
         if not isinstance(deadline, Deadline):
             raise Refusal("UNSUPPORTED:DEADLINE_REQUIRED")
+        if not _dates_are_iso():
+            raise Refusal("UNSUPPORTED", "ENVIRONMENT")
         declaration = self.authority_file.load()
         endpoint = declaration.endpoint(declaration.writer if writer and label is None else label, writer=writer)
         if writer:
@@ -464,7 +512,8 @@ class DirectClient:
             with self._session(endpoint, declaration, False, deadline) as session:
                 yield session
         finally:
-            self.admission.leave(ticket)
+            if os.getpid() == self._process:
+                self.admission.leave(ticket)
 
     @contextmanager
     def _session(self, endpoint, declaration, writer, deadline):
@@ -478,22 +527,25 @@ class DirectClient:
             # libpq counts connect_timeout in whole seconds, so a connect can outlast the deadline.
             timeout = min(CONNECT_TIMEOUT_S, max(1, math.ceil(deadline.remaining())))
             try:
-                connection = self._connect(endpoint, declaration, timeout=timeout,
+                connection = self._connect(endpoint, declaration, timeout=timeout, writer=writer,
                                            user=self.user if writer else self.reader_user)
-            except psycopg2.Error as error:
+            except (psycopg2.Error, UnicodeError) as error:
+                # UnicodeError: the driver could not decode why the server refused the connection.
                 raise Refusal("TIMEOUT" if deadline.expired() else "AUTHORITY_UNKNOWN", "CONNECTION") from error
             if deadline.expired():
                 raise Refusal("TIMEOUT", "CONNECTION")
             session = self.session_class(self, connection, endpoint, declaration, writer, deadline)
             yield session
         finally:
-            try:
-                if session is not None:
-                    session.dispose()
-                elif connection is not None:
-                    connection.close()
-            finally:
-                self.connections.give_back(endpoint.label)
+            # A forked process inherits the session of this one and must leave it alone.
+            if os.getpid() == self._process:
+                try:
+                    if session is not None:
+                        session.dispose()
+                    elif connection is not None:
+                        connection.close()
+                finally:
+                    self.connections.give_back(endpoint.label)
 
     def capture_once(self, request, operation, payload="txa4-receipt", *, deadline, **options):
         """One write from its arrival to its result.  A refusal before the session exists is a result
@@ -502,7 +554,7 @@ class DirectClient:
             with self.open(writer=True, deadline=deadline) as session:
                 return session.capture(request, operation, payload, **options)
         except Refusal as refusal:
-            return _capture(self.counted("write", write_result(request, refusal.outcome, refusal.reason)))
+            return _capture(self.refused_write(request, refusal, deadline))
 
     def read_once(self, label, request, token, *, deadline, **options):
         """One read from its arrival to its result; see capture_once."""
@@ -510,13 +562,39 @@ class DirectClient:
             with self.open(label, deadline=deadline) as session:
                 return session.protected_read(request, token, **options)
         except Refusal as refusal:
-            return _receipt(self.counted("read", read_result(request, refusal.outcome, refusal.reason)))
+            return _receipt(self.refused_read(request, refusal, deadline))
 
-    def counted(self, side, done):
-        envelope = done.envelope
-        if os.getpid() != self._process:
-            return done
-        self.counters.add("outcome", side, envelope.code, envelope.reason)
-        if envelope.state is not None:
-            self.counters.add("state", envelope.state)
-        return done
+    def refused_read(self, request, refusal, deadline):
+        """The Completed read of a request that no cycle decided."""
+        return self.read_result(request, refusal.outcome, refusal.reason, in_time=_in_time(deadline))
+
+    def refused_write(self, request, refusal, deadline):
+        """The Completed write of a request that no cycle decided."""
+        return self.write_result(request, refusal.outcome, refusal.reason, in_time=_in_time(deadline))
+
+    def read_result(self, request, outcome, reason=None, *, in_time, decision=None, held=None, binding=None):
+        """The Completed read with its envelope."""
+        # Only a cycle decides these two.
+        named = outcome in {"SATISFIED", "DIVERGED"}
+        seen = decision.observation if named else None
+        return self._completed("read", outcome, held, decision, Envelope.of(
+            request, outcome, profile=self.profile, reason=reason, in_time=in_time,
+            core=decision.outcome if decision else None, binding=binding,
+            authority=decision.revision if named else None,
+            validity=Validity(seen.endpoint, seen.incarnation, seen.completed, seen.started) if named else None))
+
+    def write_result(self, request, outcome, reason=None, *, in_time, decision=None):
+        """The Completed write with its state and envelope."""
+        return self._completed("write", outcome, None, decision, Envelope.of(
+            request, outcome, profile=self.profile, reason=reason, in_time=in_time,
+            core=decision.outcome if decision else None, state=decision.state if decision else NOT_STARTED,
+            binding="issuing-lineage" if decision and decision.lineage else None,
+            warnings=decision.warnings if decision else ()))
+
+    def _completed(self, side, outcome, held, decision, envelope):
+        # In a forked process another thread may have held the lock of the counters.
+        if os.getpid() == self._process:
+            self.counters.add("outcome", side, envelope.code, envelope.reason)
+            if envelope.state is not None:
+                self.counters.add("state", envelope.state)
+        return Completed(outcome, envelope.reason, envelope, held, decision)

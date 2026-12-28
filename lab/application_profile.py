@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 from contract_sql import RECEIPT_READ_HELD, RECEIPT_WRITE_HELD, WRITE_CALL_HELD, held_on, role_sql, table_write_held
-from direct_client import read_result, require_read_options, write_result
+from direct_client import DependentRead, require_read_options
 from lineage import Observation, TokenError, parse_exact_token
 from outcomes import Envelope, Refusal
 from registered_read import decode, limits, registered_sql
@@ -54,6 +54,14 @@ class _Dependency:
     # token's timeline when the dependency was issued.  The token itself cannot
     # tell two branches with one timeline, switch point and ancestry apart.
     lineage: str
+
+    @property
+    def request(self):
+        """The request that issued it, or None when its token cannot be read."""
+        try:
+            return parse_exact_token(self.token).request
+        except TokenError:
+            return None
 
 
 @dataclass(frozen=True)
@@ -164,8 +172,7 @@ class ApplicationClient:
             with self.open(writer=True, deadline=deadline) as session:
                 return session.capture(request, operation, key, value)
         except Refusal as refusal:
-            return _capture(self._writer.counted("write", write_result(request, refusal.outcome, refusal.reason)),
-                            self._issuer)
+            return _capture(self._writer.refused_write(request, refusal, deadline), self._issuer)
 
     def read_once(self, label, dependency, key, *, deadline, request=None, **options):
         """One read from its arrival to its result; see capture_once."""
@@ -173,7 +180,13 @@ class ApplicationClient:
             with self.open(label, deadline=deadline) as session:
                 return session.read(dependency, key, request=request, **options)
         except Refusal as refusal:
-            return _rows(self._reader.counted("read", read_result(request, refusal.outcome, refusal.reason)))
+            return _rows(self._reader.refused_read(_named(request, dependency), refusal, deadline))
+
+
+def _named(request, dependency):
+    """The identifier that the result of a read names: the reader's own one, or else the one of the
+    request that issued the dependency."""
+    return dependency.request if request is None and isinstance(dependency, _Dependency) else request
 
 
 def _capture(done, issuer):
@@ -193,32 +206,27 @@ class _ApplicationSession:
     # Composition exposes only the fixed application operations. The receipt
     # methods of the underlying laboratory session do not belong to this lease.
     def __init__(self, session, issuer):
-        self._client, self._session, self._issuer = session._client, session, issuer
+        self._session, self._issuer = session, issuer
 
     def capture(self, request, operation, key, value=None, *, deadline=None, read_transaction_id=True):
-        try:
-            write = _RowWrite(operation, key, value, self._session._observed)
-        except Refusal as refusal:
-            return _capture(self._client.counted("write", write_result(request, refusal.outcome, refusal.reason)),
-                            self._issuer)
-        return _capture(self._session.run_write(write, request, require_lineage=True, deadline=deadline,
-                                                read_transaction_id=read_transaction_id), self._issuer)
+        return _capture(self._session.run_write(
+            lambda: _RowWrite(operation, key, value, self._session._observed), request, require_lineage=True,
+            deadline=deadline, read_transaction_id=read_transaction_id), self._issuer)
 
     def read(self, dependency, key, *, isolation="read committed", wait_ms=None, request=None, deadline=None):
         """Read one row under a dependency.  `request` names this read in its result; without it the
         result names the request that issued the dependency."""
-        try:
-            anchor = self._anchor(dependency, key, isolation, wait_ms)
-        except Refusal as refusal:
-            return _rows(self._client.counted("read", read_result(request, refusal.outcome, refusal.reason)))
-        return _rows(self._session.run_read(_RowRead(key, isolation, self._session._observed), anchor,
-                                            lineage=dependency.lineage, wait_ms=wait_ms, request=request,
+        def prepare():
+            if not _integer(key):
+                raise Refusal("UNSUPPORTED", "PARAMETER")
+            require_read_options(isolation, wait_ms)
+            anchor = self._anchor(dependency)
+            return DependentRead(_RowRead(key, isolation, self._session._observed), anchor, dependency.lineage)
+
+        return _rows(self._session.run_read(prepare, _named(request, dependency), wait_ms=wait_ms,
                                             deadline=deadline))
 
-    def _anchor(self, dependency, key, isolation, wait_ms):
-        if not _integer(key):
-            raise Refusal("UNSUPPORTED", "PARAMETER")
-        require_read_options(isolation, wait_ms)
+    def _anchor(self, dependency):
         # A value without the binding to its issuing lineage is not a dependency.
         if (not isinstance(dependency, _Dependency) or dependency.issuer is not self._issuer or
                 not isinstance(dependency.lineage, str)):

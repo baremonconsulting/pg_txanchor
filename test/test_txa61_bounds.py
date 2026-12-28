@@ -241,6 +241,17 @@ class WatchdogTests(unittest.TestCase):
             with self.watchdog.watch(bounds.Deadline(1)):
                 pass
 
+    def test_a_fork_inside_an_operation_waits_for_no_lock(self):
+        """In the forked process another thread may have held the lock, and nobody there releases it."""
+        manager = self.watchdog.watch(bounds.Deadline(60))
+        manager.__enter__()
+        self.addCleanup(self.watchdog._operations.clear)
+        with self.watchdog._condition, mock.patch.object(bounds.os, "getpid", return_value=-1):
+            leaving = threading.Thread(target=manager.__exit__, args=(None, None, None), daemon=True)
+            leaving.start()
+            leaving.join(SLACK)
+            self.assertFalse(leaving.is_alive())
+
     def test_expiry_abandonment_and_failed_actions_are_counted(self):
         counters, done = cycle_counters.CycleCounters(), threading.Event()
         watchdog = bounds.Watchdog(grace_s=0.01, linger_s=SHORT, counters=counters)

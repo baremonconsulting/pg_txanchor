@@ -5,6 +5,7 @@ cycles, the watchdog and the admission gate are the real ones."""
 
 import ast
 import pathlib
+import re
 import sys
 import threading
 import time
@@ -142,8 +143,9 @@ class CancelTests(unittest.TestCase):
                          [options["application_name"] for options in calls])
         for options in calls:
             self.assertEqual(("verify-full", "require"), (options["sslmode"], options["channel_binding"]))
-            # The session state is set by a statement, and a cancel needs none.
-            self.assertEqual("-c datestyle=ISO", options["options"])
+        # The statement timeout of the server is the one of the statements that each kind sends.
+        self.assertEqual(["65s", "65s", "1s"], [re.search(r"statement_timeout=(\S+)", options["options"])[1]
+                                                for options in calls])
 
 
 class OpenTests(unittest.TestCase):

@@ -89,14 +89,17 @@ class PlanTests(unittest.TestCase):
             writes, reads = cases.write_statements(caller), cases.read_statements(caller)
             for name, swap in audit.SWAPS.items():
                 self.assertIn(swap.statement, writes, name)
+                self.assertIn(swap.lost, {None, *writes}, name)
                 self.assertIn(swap.other, plan.STATES, name)
             self.assertLessEqual({statement for statement, _ in plan.LOST_WRITES.values()}, set(writes))
             self.assertLessEqual({statement for statement, _, _ in plan.SWAPPED_READS.values()}, set(reads))
         self.assertLessEqual({*plan.ELSEWHERE, *plan.WAITING}, set(plan.SWAPPED_READS))
         self.assertLessEqual(set(cases.EXTENDED), set(plan.LOADING))
-        # A caller is spared a case only where its table cannot hold what the case needs.
+        # A caller is spared a case only where its table cannot hold what the case needs, or where it has
+        # no use for a report.
         self.assertEqual({"commit-twin", "take-twin"}, plan.write_cases("application") - plan.write_cases("receipt"))
-        self.assertEqual(set(), plan.write_cases("receipt") - plan.write_cases("application"))
+        self.assertEqual({name for name, swap in plan.SWAPPED_WRITES.items() if swap.options == plan.REPORT},
+                         plan.write_cases("receipt") - plan.write_cases("application"))
 
     def test_only_the_relayed_client_waives_the_authentication(self):
         plain = mock.Mock()

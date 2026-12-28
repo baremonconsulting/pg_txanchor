@@ -24,7 +24,7 @@ from types import MappingProxyType
 
 ROOT = Path(__file__).resolve().parents[1]
 LAB = ROOT / "lab"
-IDLE, INTRANS, INERROR = 0, 2, 3
+IDLE, INTRANS, INERROR, UNKNOWN = 0, 2, 3, 4
 
 
 def stand_in_psycopg2():
@@ -297,6 +297,8 @@ class Backend:
     def close(self):
         if not self.closed:
             self.closed = 1
+            # libpq has no status for a connection that is gone.
+            self.info.transaction_status = UNKNOWN
             self.local.close()
 
     # What tests use.

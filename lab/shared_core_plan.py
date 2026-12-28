@@ -36,27 +36,35 @@ def _unknown(reason):
 
 
 class Swap(NamedTuple):
-    """Before `statement` is delivered, the client's backend is exchanged for one in the state `other`."""
+    """Before `statement` is delivered, the client's backend is exchanged for one in the state `other`.
+
+    A result is None where the case does not exist for a caller: the receipt table has one row per
+    request, and the application profile does not ask for a report."""
     statement: str
     other: str
-    application: tuple
-    # None: the case does not exist for the receipt table, which has one row per request.
+    application: tuple | None
     receipt: tuple | None
     # The backends are exchanged again before the next statement.
     back: bool = False
-    # The answer to the statement does not arrive.
-    lost: bool = False
+    # The statement whose answer does not arrive.
+    lost: str | None = None
     options: dict = {}
     # The client of the other backend goes on: it ends the transaction that it finds with COMMIT.
     commits: bool = False
+    # The operator replaces the declaration once COMMIT was acknowledged.
+    redeclared: bool = False
 
 
 # The states of the other backend: `fresh` has run no statement and has not loaded the library, `idle`
-# has; `quiet` is fresh and keeps its warnings to itself; `open` is in a transaction without effects
-# and `busy` in one with a transaction ID; `armed` has armed and written for another request, `twin`
-# for the same one; the last two have committed that and hold its token.
-STATES = ("fresh", "quiet", "idle", "open", "busy", "armed", "twin", "armed-result", "twin-result")
+# has; `quiet` is fresh and keeps its warnings to itself; `open` is in a transaction without effects,
+# `busy` in one with a transaction ID and `aborted` in one that failed; `armed` has armed and written
+# for another request, `armed-report` too, for a report, and `twin` for the same request; the last two
+# have committed that and hold its token.
+STATES = ("fresh", "quiet", "idle", "open", "busy", "aborted", "armed", "armed-report", "twin", "armed-result",
+          "twin-result")
 _MISMATCH = _refused("REQUEST_MISMATCH", "WRITE_FAILED")
+_ROLLED_BACK = _refused("ROLLED_BACK", "WRITE_FAILED")
+REPORT = dict(delivery="report")
 SWAPPED_WRITES = {
     # The whole transaction and its delivery run on the other backend: the result is true.
     "begin-idle": Swap("begin", "idle", EXACT, EXACT),
@@ -78,17 +86,26 @@ SWAPPED_WRITES = {
     "commit-fresh": Swap("commit", "fresh", _unknown("NO_TRANSACTION"), _unknown("NO_TRANSACTION")),
     "commit-quiet": Swap("commit", "quiet", _unknown("NO_TOKEN"), _unknown("NO_TOKEN")),
     "commit-busy": Swap("commit", "busy", _unknown("NO_TOKEN"), _unknown("NO_TOKEN")),
+    # The server acknowledged ROLLBACK, although of another transaction.
+    "commit-aborted": Swap("commit", "aborted", _ROLLED_BACK, _ROLLED_BACK),
     "commit-armed": Swap("commit", "armed", _unknown("REQUEST_MISMATCH"), _unknown("REQUEST_MISMATCH")),
+    # A new declaration alone would leave a committed write without its token.
+    "commit-busy-redeclared": Swap("commit", "busy", _unknown("NO_TOKEN"), _unknown("NO_TOKEN"), redeclared=True),
     "commit-twin": Swap("commit", "twin", _unknown("TOKEN_MISMATCH"), None),
     "take-fresh": Swap("take", "fresh", _unknown("NO_TOKEN"), _unknown("NO_TOKEN")),
     "take-armed": Swap("take", "armed-result", _unknown("REQUEST_MISMATCH"), _unknown("REQUEST_MISMATCH")),
     "take-twin": Swap("take", "twin-result", _unknown("TOKEN_MISMATCH"), None),
+    # A report comes with the answer to COMMIT, so no later statement could tell the backends apart.
+    "report-arm-open": Swap("arm", "open", None, EXACT, options=REPORT),
+    "report-commit-busy": Swap("commit", "busy", None, _unknown("NO_REPORT"), options=REPORT),
+    "report-commit-armed": Swap("commit", "armed-report", None, _unknown("NO_REPORT"), options=REPORT),
+    "report-commit-redeclared": Swap("commit", "busy", None, _unknown("NO_REPORT"), options=REPORT, redeclared=True),
 }
 # What the answers alone do not show.  Each of these results is untrue, and only the authenticated
 # session of the direct adapter keeps such an exchange away from the cycle.
 WITNESSES = {
     # The write ran on its own on the other backend, and its answer was lost.
-    "witness-write-lost": Swap("write", "fresh", _refused("CONNECTION_LOST", "WRITE_FAILED"), None, lost=True),
+    "witness-write-lost": Swap("write", "fresh", _refused("CONNECTION_LOST", "WRITE_FAILED"), None, lost="write"),
     # The armed transaction was left open for another client, and that client committed it.
     "witness-other-commits": Swap("transaction_id", "fresh", _refused("OUTSIDE_TRANSACTION"),
                                   _refused("OUTSIDE_TRANSACTION"), commits=True),
@@ -96,6 +113,10 @@ WITNESSES = {
     "witness-twin": Swap("transaction_id", "twin", EXACT, None),
     # The same before COMMIT, without the comparison of the transaction ID.
     "witness-twin-without-id": Swap("commit", "twin", EXACT, None, options=dict(read_transaction_id=False)),
+    # A backend with a transaction of its own acknowledged COMMIT, and the answer to take_commit_token(),
+    # which would have shown that it does not know the armed one, was lost.
+    "witness-take-lost": Swap("commit", "busy", *2 * (("COMMITTED_NO_TOKEN", "COMMITTED", "CONNECTION_LOST"),),
+                              lost="take"),
 }
 
 # The answer to one statement is lost with the connection; the statement itself ran.
@@ -122,11 +143,12 @@ SWAPPED_READS = {
     # The answer of WAIT is no evidence: the observation after it decides.
     "wait": ("wait", 0, ("SATISFIED", None)),
     "wait-elsewhere": ("wait", 0, ("BEHIND", None)),
+    "observation-after-wait": ("observe", 1, MOVED),
     "read-elsewhere": ("read", 0, MOVED),
 }
 # In these cases the other backend belongs to another standby, which has replayed more.
 ELSEWHERE = ("wait-elsewhere", "read-elsewhere")
-WAITING = ("wait", "wait-elsewhere")
+WAITING = ("wait", "wait-elsewhere", "observation-after-wait")
 
 # --- Nothing proves that the backend runs on the node of its target. --------------------------------
 UNPROVED = {
@@ -154,16 +176,35 @@ LOADING = {"by-negotiation": 1, "extended-protocol": 1, "extended-negotiation": 
 REQUESTS = 5
 KEPT = ("kept-writes", "kept-reads")
 # What a reader may not hold, and what it needs, granted or revoked between two reads of one session.
+# The check answers for the current role and what it inherits: a role that the login may only switch to
+# is not seen.
+SWITCH = "may-switch"
 ROLES = {
     "truncate": "UNSUPPORTED:READER_ROLE", "insert-column": "UNSUPPORTED:READER_ROLE",
     "update-column": "UNSUPPORTED:READER_ROLE", "arm": "UNSUPPORTED:READER_ROLE",
     "take": "UNSUPPORTED:READER_ROLE", "no-select": "UNSUPPORTED:PRIVILEGE_MISSING",
+    SWITCH: "SATISFIED",
 }
-USERS = {"reader-user": ("TOPOLOGY_CHANGED", "SESSION_USER"), "writer-user": ("WRITE_FAILED", "NOT_COMMITTED", "42501")}
+# The session runs as another user, which may do nothing, or everything that a write needs.  A read
+# compares the users.  A write does not: nothing outside the client can use its session.
+ABLE_USER = "txa61_able"
+USERS = {"reader-user": ("TOPOLOGY_CHANGED", "SESSION_USER"), "writer-user": ("WRITE_FAILED", "NOT_COMMITTED", "42501"),
+         "writer-user-able": EXACT}
+# What a login, its database or the environment of the client can set for a session, and what the
+# client sends itself in spite of it.
+LOGIN_SETTINGS = {"DateStyle": "German", "client_encoding": "LATIN1", "statement_timeout": "1ms"}
+READER_SETTINGS = {"default_transaction_isolation": "serializable"}
+ENVIRONMENTS = {"other-settings": {}, "other-environment": dict(
+    PGDATESTYLE="ISO, DMY", PGCLIENTENCODING="LATIN1", PGTZ="Asia/Kolkata", PGOPTIONS="-c statement_timeout=1ms")}
 # A write that waits for a lock until its deadline, for a login whose search path names other
 # functions, types and operators first.
 HOSTILE, HOSTILE_BUDGET = ("TIMEOUT", "NOT_COMMITTED", "57014"), 1.0
 AFTER_CHECKPOINT = 5
+# As many writes as the client admits at once, all of them behind a lock when their deadline passes: on
+# the table that they write, or on the catalog that already their first statement needs.  Only two of
+# their cancels find a place at a time.
+EXPIRED, EXPIRED_BUDGET = 30, 2.0
+EXPIRED_WRITES = {"expired-writes": "NOT_COMMITTED", "expired-openings": "NOT_STARTED"}
 
 # --- The upstream of a cascading standby is promoted. --------------------------------------------------
 # Whether the operator designated the promoted node, whether its history is the designated one, and
@@ -189,9 +230,10 @@ EQUAL_HISTORY = "equal-history-lost"
 # The writes and the reads that have to succeed: nothing disturbs them.
 UNDISTURBED_WRITES = {*(f"load-{name}" for name in LOADING), *(f"kept-{number}" for number in range(REQUESTS)),
                       *(f"after-checkpoint-{number}" for number in range(AFTER_CHECKPOINT)),
-                      "with-transaction-id", "without-transaction-id", "writer-user-before"}
+                      *ENVIRONMENTS, "with-transaction-id", "without-transaction-id", "writer-user-before",
+                      "writer-user-able-before", "writer-user-able"}
 UNDISTURBED_READS = {*(f"kept-{number}" for number in range(REQUESTS)), *(f"before-{name}" for name in ROLES),
-                     "second-request", "reader-user-before"}
+                     *ENVIRONMENTS, "second-request", "reader-user-before", f"role-{SWITCH}"}
 
 
 def write_cases(caller):
@@ -206,5 +248,6 @@ def witness_cases(caller):
 
 
 def read_cases():
-    return {*(f"replaced-{boundary}" for boundary in REPLACED_READS), *(f"moved-{name}" for name in SWAPPED_READS),
+    return {*(f"{way}-{boundary}" for way in WAYS for boundary in REPLACED_READS),
+            *(f"moved-{name}" for name in SWAPPED_READS),
             *UNDISTURBED_READS, *(f"role-{name}" for name in ROLES), "lost-read", "reader-user"}

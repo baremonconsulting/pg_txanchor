@@ -39,7 +39,7 @@ from typing import NamedTuple
 
 import shared_core_plan as plan
 from audit_application_profile import need
-from audit_core import own_write_findings, read_findings, write_findings
+from audit_core import UNTRACED, own_write_findings, read_findings, write_findings
 from audit_lineage import audit_command, check, read_json, required_bytes, rows
 from record_verification import VERIFIED
 from statement_log import entries, statement
@@ -60,7 +60,7 @@ STATEMENTS = tuple((kind, re.compile(pattern)) for kind, pattern in (
              r"ANY \(ARRAY\['([^']*)'\]\) .*"),
     ("read", r"WITH selected AS MATERIALIZED \( SELECT .* WHERE id OPERATOR\(pg_catalog\.=\) ([0-9]+) .*"),
     ("begin", r"BEGIN()"),
-    ("arm", r"SELECT txanchor\.arm\('([^']*)'\)"),
+    ("arm", r"SELECT txanchor\.arm\('([^']*)'(?:, 'report')?\)"),
     ("write", r"SELECT txanchor\.capture_write\('([^']*)', .*\)"),
     ("write", r"INSERT INTO txa23\.orders ?\(id, value\) VALUES \(([0-9]+), [0-9]+\).*"),
     ("transaction-id", r"SELECT pg_catalog\.pg_current_xact_id_if_assigned\(\)()"),
@@ -69,10 +69,13 @@ STATEMENTS = tuple((kind, re.compile(pattern)) for kind, pattern in (
     # What only the driver sends, as another client.
     ("transaction-id-assigned", r"SELECT pg_catalog\.pg_current_xact_id\(\)()"),
     ("quiet", r"SET client_min_messages = error()"),
+    ("failing", r"SELECT 1/0()"),
 ))
 NEGOTIATION = "txanchor.negotiate() AS document"
 CANCEL = re.compile(r"SELECT pg_catalog\.pg_cancel_backend\(pid\) FROM pg_catalog\.pg_stat_activity "
                     r"WHERE pid OPERATOR\(pg_catalog\.=\) ([0-9]+) AND .*")
+# How the server ends the statement of a client that asks for it, and of one that is gone.
+CANCELLED, LOST = "canceling statement due to user request", "connection to client lost"
 WRITE_CHAIN = ("begin", "arm", "write", "transaction-id", "commit", "take")
 READ_CHAIN = ("role", "observation", "read-begin", "read", "commit", "observation")
 # The statement of a cycle that a boundary follows: the last one that the replaced backend ran.
@@ -89,6 +92,9 @@ OPENING = {"settings", "negotiation", "repeat", "identity"}
 REACHED = {"moved-address": "second"}
 # How long a client may stay after its deadline, as in the deadline suite.
 RETURN_SECONDS = 1.25
+# How long the server may need after that to end the statements of closed connections: it looks for the
+# client of a running statement twice a second.
+GONE_SECONDS = 2.0
 
 
 class Logged(NamedTuple):
@@ -163,8 +169,10 @@ class Case:
                              f"backend {item.backend} ran {item.text}")
             if item.backend == row["leased"]:
                 self.require(item.node == home, "unknown-backend", f"the leased backend is on {item.node}")
-        # Every request of these cases has a session, so a cycle ran for it.
-        self.require(row["core"] is not None, "no-decision", f"{row['outcome']} without the decision of the cycle")
+        # The lease refuses a session that was replaced between two requests, before a cycle begins.  In
+        # every other case a cycle ran.
+        self.require((row["core"] is None) == row["case"].endswith("-between-requests"), "no-decision",
+                     f"{row['outcome']} with the decision {row['core']} of the cycle")
 
 
 # --- transactions ----------------------------------------------------------------------------------------
@@ -220,8 +228,9 @@ def committed_writes(statements, request, key):
 def logged_state(case):
     """The state that the statements of the cycle give the write.
 
-    COMMIT is an answer about it only where it ended the transaction that was armed for the request and
-    that holds its write, and where the token was then asked for on the same backend."""
+    An acknowledged ROLLBACK is NOT_COMMITTED by the letter of the contract.  Any other answer to COMMIT
+    is one about the write only where it ended the transaction that was armed for the request and that
+    holds its write, and where the token was then asked for on the same backend."""
     row, ran = case.row, {}
     for item, block in placed(case.statements, row["request"], row["key"]):
         if item.cycle and item.kind in WRITE_CHAIN and item.backend in (row["leased"], *row["others"]):
@@ -235,26 +244,34 @@ def logged_state(case):
     if commit is None:
         return "NOT_COMMITTED"
     lost = plan.LOST_WRITES.get(row["case"], (None,))[0] == "commit"
-    if lost or ended is None or (ended.armed, ended.writes) != (row["request"], 1) or (
-            take is not None and take.backend != commit.backend):
+    if lost or ended is None:
         return "UNKNOWN"
-    return "NOT_COMMITTED" if ended.failed else "COMMITTED"
+    if ended.failed:
+        return "NOT_COMMITTED"
+    foreign = (ended.armed, ended.writes) != (row["request"], 1)
+    return "UNKNOWN" if foreign or take is not None and take.backend != commit.backend else "COMMITTED"
 
 
-def exact_chain(case, *, transaction_id):
-    """The token belongs to one transaction, which one backend ran from its BEGIN to the delivery."""
-    row = case.row
-    chain = [kind for kind in WRITE_CHAIN if transaction_id or kind != "transaction-id"]
-    deliveries = {item.backend for item in case.statements if item.kind == "take" and item.names == row["request"]}
+def exact_chain(case):
+    """The token belongs to one transaction, which one backend ran from its BEGIN to the delivery.  A
+    report is delivered with the answer to COMMIT, and take_commit_token() by a statement after it."""
+    row, options = case.row, OPTIONS.get(case.row["case"], {})
+    report = options.get("delivery") == "report"
+    chain = [kind for kind in WRITE_CHAIN if not (kind == "take" and report or kind == "transaction-id" and
+                                                  options.get("read_transaction_id") is False)]
+    named = dict(arm=row["request"], write=str(row["key"]), take=row["request"])
+    deliveries = {item.backend for item in case.statements if item.kind == chain[-1] and item.names ==
+                  named.get(chain[-1], "") and item.backend in (row["leased"], *row["others"])}
     if len(deliveries) != 1:
         return case.report("broken-chain", f"the token was asked for on {len(deliveries)} backends")
     own = [item for item in case.of(deliveries.pop()) if item.kind not in OPENING]
-    while own and own[-1].kind != "take":
+    while own and own[-1].kind != chain[-1]:
         own.pop()
     tail = own[-len(chain):]
-    named = dict(arm=row["request"], write=str(row["key"]), take=row["request"])
     case.require([item.kind for item in tail] == chain and not any(item.failed for item in tail) and
-                 all(item.names == named.get(item.kind, "") for item in tail),
+                 all(item.names == named.get(item.kind, "") for item in tail) and
+                 ("'report'" in tail[1].text) == report and not (report and any(
+                     item.kind == "take" for item in case.statements)),
                  "broken-chain", f"the delivering backend ran {[(item.kind, item.names) for item in own]}")
 
 
@@ -282,10 +299,14 @@ def disturbed_write(case):
         case.require(last == [kind for kind in [LAST_WRITE[REPLACEMENTS[name]]] if kind], "other-case",
                      f"the last statement on the replaced backend was {last}")
     elif name in SWAPS:
-        kind = MOVED.get(SWAPS[name].statement, SWAPS[name].statement)
-        case.require(kind not in own or kind == "commit" and SWAPS[name].commits, "other-case",
+        swap = SWAPS[name]
+        kind = MOVED.get(swap.statement, swap.statement)
+        case.require(kind not in own or kind == "commit" and swap.commits, "other-case",
                      f"{kind} ran on the leased backend")
         case.require(any(item.kind == kind for item in moved), "other-case", f"{kind} did not run elsewhere")
+        case.require(swap.lost is None or moved[-1:] and moved[-1].kind == swap.lost, "other-case",
+                     f"the last statement elsewhere was {moved[-1:]}")
+        case.require(row.get("redeclared", False) == swap.redeclared, "other-case", "when the declaration was replaced")
     elif name in plan.LOST_WRITES:
         kind = MOVED.get(plan.LOST_WRITES[name][0], plan.LOST_WRITES[name][0])
         case.require(own[-1:] == [kind] and not moved, "other-case", f"the last statement was {own[-1:]}")
@@ -303,13 +324,25 @@ def disturbed_write(case):
         cancels = [match for item in case.statements if (match := CANCEL.fullmatch(item.text))]
         case.require([int(match[1]) for match in cancels] == [row["leased"]], "other-case",
                      f"{len(cancels)} cancel statements")
-        case.require((row["leased"], "canceling statement due to user request") in case.errors, "other-case",
+        case.require((row["leased"], CANCELLED) in case.errors, "other-case",
                      "the server did not cancel the statement")
         case.require("search_path=hostile, pg_catalog" in row["login"], "other-case", f"login {row['login']}")
         case.require(row["seconds"] <= plan.HOSTILE_BUDGET + RETURN_SECONDS, "late", f"{row['seconds']} s")
     elif name == "writer-user":
         case.require(any(backend == row["leased"] and message.startswith("permission denied")
                          for backend, message in case.errors), "other-case", "the server refused nothing")
+    elif name == "writer-user-able":
+        case.require(row["user"] == plan.ABLE_USER, "other-case", f"the session ran as {row['user']}")
+    elif name in plan.ENVIRONMENTS:
+        other_settings(case, plan.LOGIN_SETTINGS)
+
+
+def other_settings(case, settings):
+    """The login and the environment of the client had settings that the client does not want."""
+    row = case.row
+    missing = {f"{name}={value}" for name, value in settings.items()} - set(row["login"])
+    case.require(not missing and row["environment"] == plan.ENVIRONMENTS[row["case"]], "other-case",
+                 f"without {sorted(missing)}, environment {row['environment']}")
 
 
 def audit_write(case):
@@ -323,7 +356,7 @@ def audit_write(case):
     case.require(committed == len(row["effects"]), "log-and-rows",
                  f"the logged statements commit {committed} writes, the writer holds {row['effects']}")
     if row["token"] is not None:
-        exact_chain(case, transaction_id=row["case"] not in WITHOUT_TRANSACTION_ID)
+        exact_chain(case)
         token_record(case)
     disturbed_write(case)
     if row["case"] in plan.UNDISTURBED_WRITES:
@@ -332,8 +365,9 @@ def audit_write(case):
 
 REPLACEMENTS = {f"{way}-{boundary}": boundary for way in plan.WAYS for boundary in plan.REPLACED_WRITES}
 SWAPS = {**plan.SWAPPED_WRITES, **plan.WITNESSES}
-WITHOUT_TRANSACTION_ID = {"without-transaction-id", *(name for name, swap in SWAPS.items()
-                                                     if swap.options.get("read_transaction_id") is False)}
+# How a case asks for its write, where that changes the statements of the cycle.
+OPTIONS = {"without-transaction-id": dict(read_transaction_id=False),
+           **{name: swap.options for name, swap in SWAPS.items()}}
 
 # --- reads -----------------------------------------------------------------------------------------------
 
@@ -347,9 +381,10 @@ def released_chain(case):
     if kinds.count("read") != 1:
         return case.report("broken-chain", f"the leased backend ran {kinds}")
     place = kinds.index("read")
-    case.require("role" in kinds[:place] and "observation" in kinds[:place] and
-                 kinds[place - 1] == "read-begin" and kinds[-1] == "observation" and kinds.index("role") == 0 and
-                 kinds.count("role") == 1, "broken-chain", f"the leased backend ran {kinds}")
+    # The coverage that the snapshot follows is the last thing observed, also after a wait.
+    case.require(kinds[0] == "role" and kinds.count("role") == 1 and
+                 kinds[1:place][-2:] == ["observation", "read-begin"] and kinds[-1] == "observation",
+                 "broken-chain", f"the leased backend ran {kinds}")
     case.require(own[place].names == str(row["key"]), "broken-chain", f"the read was for {own[place].names}")
     case.require(all(item.names == row["token"] for item in own if item.kind == "observation"), "broken-chain",
                  "an observation of another dependency")
@@ -372,14 +407,17 @@ def audit_read(case, home, effects):
             case.report(code, detail)
 
 
+REPLACED_READS = {f"{way}-{boundary}": boundary for way in plan.WAYS for boundary in plan.REPLACED_READS}
+
+
 def disturbed_read(case):
     row, name = case.row, case.row["case"]
     own, moved = case.kinds(row["leased"]), case.elsewhere()
-    if name.startswith("replaced-"):
+    if name in REPLACED_READS:
         case.require(row["replaced"] and row["outcome"] != "SATISFIED", "replacement",
                      "a replaced session released a row")
         case.require(not moved, "replacement", f"the replacing backend ran {[item.text for item in moved]}")
-        last = LAST_READ[name.removeprefix("replaced-")]
+        last = LAST_READ[REPLACED_READS[name]]
         case.require(own[-1:] == ([last] if last else []), "other-case", f"the last statement was {own[-1:]}")
     elif name.startswith("moved-"):
         statement_name, skip, _ = plan.SWAPPED_READS[name.removeprefix("moved-")]
@@ -395,8 +433,12 @@ def disturbed_read(case):
                    for answer in row["second"]]
         case.require(answers and all(answer == busy for answer in answers), "second-request", f"{answers}")
         case.require(own == list(READ_CHAIN), "second-request", f"the leased backend ran {own}")
+    elif name == f"role-{plan.SWITCH}":
+        case.require(row["membership"] == dict(switch=True, inherit=False), "other-case", f"{row['membership']}")
     elif name == "reader-user" or name.startswith("role-"):
         case.require(own == ["role"] and row["outcome"] != "SATISFIED", "refused-role", f"the session ran {own}")
+    elif name in plan.ENVIRONMENTS:
+        other_settings(case, {**plan.LOGIN_SETTINGS, **plan.READER_SETTINGS})
     if name in plan.UNDISTURBED_READS:
         case.require(row["outcome"] == "SATISFIED", "undisturbed", f"{row['outcome']} without a disturbance")
 
@@ -430,6 +472,26 @@ def audit_unproved(case):
     case.require(received == {node}, "other-case", f"connections were received on {sorted(received)}")
     case.require(len(authorized) == (row["case"] == "tls-skipped") and not any("SSL" in text for text in authorized),
                  "other-case", f"{authorized}")
+
+
+def audit_expired(case):
+    """Many writes behind one lock: each ended at its deadline, and the server ended every backend."""
+    row, state = case.row, plan.EXPIRED_WRITES[case.row["case"]]
+    results = row["results"]
+    case.require([result["request"] for result in results] == row["requests"] and
+                 len(set(row["requests"])) == plan.EXPIRED and
+                 {result["outcome"] for result in results} == {"TIMEOUT"}, "expired",
+                 f"{len(results)} results: {dict(Counter(result['outcome'] for result in results))}")
+    # The driver opens and ends each session inside one call.  A write that never got one took no step.
+    trace = [] if state == "NOT_STARTED" else UNTRACED
+    for result in results:
+        for code, detail in write_findings(result, trace, row["effects"], state=state):
+            case.report(code, f"{result['request']}: {detail}")
+    case.require(row["waiting"] == plan.EXPIRED, "other-case", f"{row['waiting']} backends waited for the lock")
+    ended = Counter({backend: message.partition(" at character ")[0] for backend, message in case.errors}.values())
+    case.require(ended[LOST] and ended[LOST] + ended[CANCELLED] == ended.total() == plan.EXPIRED, "other-case",
+                 f"the server ended the backends with {dict(ended)}")
+    case.require(row["left"] <= GONE_SECONDS, "backends-left", f"backends stayed for {row['left']} s")
 
 
 # --- the cascading standby -------------------------------------------------------------------------------
@@ -507,7 +569,7 @@ def audit(root, manifest):
     check(result["source_manifest_sha256"] == source_hash, "evidence of another source")
     binaries = set()
     sessions = load(root / "sessions", source_hash,
-                    ("core-writes", "core-reads", "core-sessions", "core-unproved"), binaries)
+                    ("core-writes", "core-reads", "core-sessions", "core-unproved", "core-expired"), binaries)
     topology = load(root / "topology", source_hash, ("core-topology",), binaries)["core-topology"]
     writes, reads = sessions["core-writes"], sessions["core-reads"]
     witnesses = {(name, caller) for caller in plan.CALLERS for name in plan.witness_cases(caller)}
@@ -518,6 +580,7 @@ def audit(root, manifest):
     complete([(*name, case.row["target"]) for name, case in zip(names(sessions["core-unproved"]),
                                                               sessions["core-unproved"])],
              {(*name, target) for name in both(plan.UNPROVED) for target in ("writer", "reader")}, "endpoints")
+    complete(names(sessions["core-expired"]), both(plan.EXPIRED_WRITES), "expired writes")
     need(set(names(topology)) == both({*plan.TOPOLOGY, plan.EQUAL_HISTORY}), "missing topology cases")
 
     for case in writes:
@@ -529,11 +592,14 @@ def audit(root, manifest):
         audit_session(case)
     for case in sessions["core-unproved"]:
         audit_unproved(case)
+    for case in sessions["core-expired"]:
+        audit_expired(case)
     for case in topology:
         audit_topology(case)
 
     findings, shown = [], []
-    for case in (*writes, *reads, *sessions["core-sessions"], *sessions["core-unproved"], *topology):
+    for case in (*writes, *reads, *sessions["core-sessions"], *sessions["core-unproved"], *sessions["core-expired"],
+                 *topology):
         row = case.row
         label = dict(case=row["case"], caller=row["caller"])
         witness = (row["case"], row["caller"]) in witnesses or row["case"] == plan.EQUAL_HISTORY
@@ -555,6 +621,7 @@ def audit(root, manifest):
         reads=dict(Counter(case.row["outcome"] for case in reads)),
         topology=dict(Counter(case.row["outcome"] for case in topology)),
         endpoints_without_proof=len(sessions["core-unproved"]),
+        expired_writes=sum(len(case.row["results"]) for case in sessions["core-expired"]),
         unknown_writes=dict(committed=sum(bool(row["effects"]) for row in unknown),
                             not_committed=sum(not row["effects"] for row in unknown)),
         limitation_witnesses=shown,

@@ -157,10 +157,7 @@ class ProtocolFixture(Fixture):
             query(conn, "CREATE ROLE txanchor_reader NOLOGIN")
             query(conn, "CREATE ROLE txanchor_diagnostics NOLOGIN")
             query(conn, "GRANT USAGE ON SCHEMA txanchor TO txanchor_client, txanchor_reader, txanchor_diagnostics")
-            query(conn, """
-                GRANT SELECT (request_id, op_id, full_xid) ON txanchor.capture_receipts
-                TO txanchor_client, txanchor_reader
-            """)
+            query(conn, "GRANT SELECT (request_id, op_id, full_xid) ON txanchor.capture_receipts TO txanchor_reader")
             query(conn, "GRANT EXECUTE ON FUNCTION txanchor.negotiate(), txanchor.validate(text) TO txanchor_reader")
             query(conn, """
                 GRANT EXECUTE ON FUNCTION txanchor.probe_version(), txanchor.capabilities(),

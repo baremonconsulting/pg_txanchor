@@ -36,6 +36,7 @@ READ = ("WITH selected AS MATERIALIZED (\n\tSELECT request_id, op_id FROM txanch
         f"WHERE request_id OPERATOR(pg_catalog.=) ANY (ARRAY['{REQUEST}'])\n\tLIMIT 2 ) SELECT txanchor.negotiate()")
 BEGIN, COMMIT, BEGIN_READ = "BEGIN", "COMMIT", contract_sql.BEGIN_READ["read committed"]
 ARM, TAKE = f"SELECT txanchor.arm('{REQUEST}')", f"SELECT txanchor.take_commit_token('{REQUEST}')"
+ARM_REPORT = f"SELECT txanchor.arm('{REQUEST}', 'report')"
 WRITE = f"SELECT txanchor.capture_write('{REQUEST}', '{OPERATION}', 'txa4-receipt')"
 INSERT = "INSERT INTO txa23.orders(id, value) VALUES (7, 1007) RETURNING id, value, ctid::pg_catalog.text"
 XID_SQL = contract_sql.TRANSACTION_ID_SQL
@@ -173,7 +174,7 @@ class TrueWrites(unittest.TestCase):
     def test_a_backend_that_no_case_knows(self):
         log = logged(LEASED, *OPENING, *WRITE_CYCLE) + logged(STRANGER, "SELECT now()")
         self.assertEqual(self.judged(log), set())
-        self.assertEqual(self.judged(log + logged(STRANGER, TAKE)), {"unknown-backend", "broken-chain"})
+        self.assertEqual(self.judged(log + logged(STRANGER, TAKE)), {"unknown-backend"})
 
 
 class TrueStates(unittest.TestCase):
@@ -200,11 +201,15 @@ class TrueStates(unittest.TestCase):
 
     def test_every_write_names_the_decision_of_its_cycle(self):
         # Also where the cycle ended before its first statement, so that the log shows nothing of it.
-        row = refused_write("another-between-requests", outcome="TOPOLOGY_CHANGED", replaced=True, others=[OTHER],
-                            state="NOT_STARTED")
+        row = refused_write("writer-user", outcome="TOPOLOGY_CHANGED", state="NOT_STARTED")
+        self.assertEqual(judged_write(row, logged(LEASED, *OPENING)) - {"other-case"}, set())
+        undecided = dict(core=None, in_time=True, incarnation=None)
+        self.assertIn("no-decision", judged_write({**row, **undecided}, logged(LEASED, *OPENING)))
+        # A session that was replaced between two requests is refused before a cycle begins.
+        row.update(undecided, case="another-between-requests", replaced=True, others=[OTHER])
         self.assertEqual(judged_write(row, logged(LEASED, *OPENING)), set())
-        row.update(core=None, in_time=None, incarnation=None)
-        self.assertEqual(judged_write(row, logged(LEASED, *OPENING)), {"no-decision"})
+        self.assertEqual(judged_write(dict(row, core="TOPOLOGY_CHANGED", incarnation=HOME), logged(LEASED, *OPENING)),
+                         {"no-decision"})
 
     def test_a_result_of_another_backend_than_the_leased_one(self):
         row = write_row("with-transaction-id", incarnation=dict(HOME, pid=OTHER))
@@ -262,7 +267,8 @@ class DisturbedWrites(unittest.TestCase):
             state = "COMMITTED" if committed else "NOT_COMMITTED"
             state = state if place else "NOT_STARTED"
             row = dict(replaced=True, others=[OTHER], state=state, effects=[EFFECT] * committed,
-                       outcome="COMMITTED_NO_TOKEN" if committed else "TOPOLOGY_CHANGED")
+                       outcome="COMMITTED_NO_TOKEN" if committed else "TOPOLOGY_CHANGED",
+                       **{} if place else dict(core=None, incarnation=None))
             log = logged(LEASED, *OPENING, *WRITE_CYCLE[:place])
             with self.subTest(boundary=boundary):
                 self.assertEqual(self.judged(f"another-{boundary}", log, **row), set())
@@ -325,6 +331,22 @@ class DisturbedWrites(unittest.TestCase):
         late = {**row, "seconds": plan.HOSTILE_BUDGET + audit.RETURN_SECONDS + 0.1}
         self.assertEqual(self.judged("hostile-path", begun + logged(STRANGER, cancel) + ended, **late), {"late"})
 
+    def test_a_write_of_another_user(self):
+        log = logged(LEASED, *OPENING, *WRITE_CYCLE)
+        for user, expected in ((plan.ABLE_USER, set()), ("txa4_probe", {"other-case"})):
+            self.assertEqual(judged_write(write_row("writer-user-able", user=user), log), expected)
+
+    def test_a_login_with_other_settings(self):
+        log, login = logged(LEASED, *OPENING, *WRITE_CYCLE), [f"{name}={value}" for name, value in
+                                                              plan.LOGIN_SETTINGS.items()]
+        for name, variables in plan.ENVIRONMENTS.items():
+            row = write_row(name, login=login, environment=variables)
+            self.assertEqual(judged_write(row, log), set())
+            self.assertEqual(judged_write(dict(row, login=login[1:]), log), {"other-case"})
+            self.assertEqual(judged_write(dict(row, environment=dict(PGTZ="UTC")), log), {"other-case"})
+            # The driver sent a statement of its own.
+            self.assertEqual(judged_write(row, logged(LEASED, "SET datestyle TO 'ISO'") + log), {"unknown-statement"})
+
     def test_a_witness_shows_an_untrue_state(self):
         log = (logged(LEASED, *OPENING), logged(LEASED, *WRITE_CYCLE[:3]) + logged(OTHER, XID_SQL),
                logged(LEASED, COMMIT))
@@ -342,7 +364,7 @@ class PlannedWrites(unittest.TestCase):
     # Where a cycle ends with this reason; otherwise it ends with the statement that was disturbed.
     LAST = {None: "take", "LATE_LOAD": "arm", "ARM_MUST_PRECEDE_EFFECTS": "arm", "FOREIGN_TRANSACTION": "begin",
             "NO_TRANSACTION_ID": "transaction_id", "NO_TRANSACTION": "commit", "NO_TOKEN": "take",
-            "TOKEN_MISMATCH": "take"}
+            "TOKEN_MISMATCH": "take", "ROLLED_BACK": "commit", "NO_REPORT": "commit"}
     BOUNDARY = {"between-requests": (None, 0), "before-arm": ("begin", 1), "before-write": ("arm", 2),
                 "before-commit": ("transaction_id", 3), "before-take": ("commit", 5)}
 
@@ -359,7 +381,8 @@ class PlannedWrites(unittest.TestCase):
         sent = {"fresh": [], "quiet": ["SET client_min_messages = error"]}.get(state, [NEGOTIATE])
         if state in ("fresh", "quiet", "idle"):
             return sent
-        sent = [*sent, BEGIN, *(["SELECT pg_catalog.pg_current_xact_id()"] if state == "busy" else [])]
+        sent = [*sent, BEGIN, *{"busy": ["SELECT pg_catalog.pg_current_xact_id()"],
+                                "aborted": ["SELECT 1/0", ("ERROR", "division by zero")]}.get(state, [])]
         if "armed" in state or "twin" in state:
             sent += [ARM if "twin" in state else ARM.replace(REQUEST, f"{REQUEST}-other"), foreign]
         return sent + [COMMIT] * state.endswith("result")
@@ -375,31 +398,38 @@ class PlannedWrites(unittest.TestCase):
             after = logged(LEASED, COMMIT) if swap.commits else ""
             if swap.options.get("read_transaction_id") is False:
                 del own["transaction_id"]
+            if swap.options.get("delivery") == "report":
+                own["arm"] = ARM_REPORT
+                del own["take"]
         elif name in plan.LOST_WRITES:
             disturbed, expected = plan.LOST_WRITES[name]
         elif name in audit.REPLACEMENTS:
             expected = plan.REPLACED_WRITES[audit.REPLACEMENTS[name]][1]
         outcome, state, reason = expected
+        decided = outcome
         if name in audit.REPLACEMENTS:
             last, reached = self.BOUNDARY[audit.REPLACEMENTS[name]]
+            decided = decided if last else None
         else:
-            last = self.LAST.get(reason, disturbed)
+            last = self.LAST.get(reason, swap and swap.lost or disturbed)
             if reason == "REQUEST_MISMATCH":
                 last = "write" if outcome == "WRITE_FAILED" else "take"
-            reached = 6 if reason is None else self.REACHED[last]
+            reached = 6 if reason is None else 5 if reason == "NO_REPORT" else self.REACHED[last]
         cycle, moved = logged(LEASED, ROLE) if caller == "application" else "", False
         for kind in own if last is not None else ():
             moved = kind == disturbed and swap is not None or moved and not back
             cycle += logged(OTHER if moved else LEASED, own[kind])
             if kind == last:
                 break
-        return (outcome, state, reason), reached, (before, cycle, after)
+        return (outcome, state, reason), decided, reached, (before, cycle, after)
 
     def row(self, caller, name):
-        (outcome, state, reason), reached, log = self.planned(caller, name)
+        (outcome, state, reason), decided, reached, log = self.planned(caller, name)
         key, value = (KEY, VALUE) if caller == "receipt" else (7, [[7, 1007]])
-        row = write_row(name, caller=caller, key=key, outcome=outcome, state=state, reason=reason, core=outcome,
+        row = write_row(name, caller=caller, key=key, outcome=outcome, state=state, reason=reason, core=decided,
+                        incarnation=decided and HOME,
                         replaced=name in audit.REPLACEMENTS, others=[] if name in plan.LOST_WRITES else [OTHER],
+                        redeclared=name.endswith("-redeclared"),
                         trace=[dict(phase=phase) for phase in STEPS["COMMITTED"][:reached]])
         if outcome != "EXACT":
             row.update(token=None, commit=None)
@@ -426,11 +456,25 @@ class PlannedWrites(unittest.TestCase):
                 changes = [dict(state=state) for state in others]
                 if row["outcome"] != "EXACT":
                     unknown = dict(outcome="COMMIT_UNKNOWN", core="COMMIT_UNKNOWN", state="UNKNOWN")
-                    changes += [dict(reason=None), dict(core=None), dict(core=None, incarnation=None, trace=[])]
+                    changes += [dict(reason=None), dict(core=None, incarnation=HOME)]
+                    changes += [dict(core=None, incarnation=None, trace=[])] if row["core"] else []
                     changes += [unknown] if row["state"] != "UNKNOWN" else []
                 for change in changes:
                     with self.subTest(caller=caller, name=name, change=change):
                         self.assertNotEqual(judged_write({**row, **change}, log), set())
+
+    def test_a_case_that_is_not_the_planned_one(self):
+        """What the state of the write does not show: how the token was asked for, a declaration that was
+        replaced, and the answer that was lost."""
+        report, log = self.row("receipt", "report-arm-open")
+        taken = tuple(text.replace(", 'report'", "") for text in log)
+        self.assertEqual(judged_write(report, taken), {"broken-chain"})
+        self.assertEqual(judged_write(report, (*log[:2], logged(OTHER, TAKE))), {"broken-chain"})
+        for name in ("commit-busy-redeclared", "commit-busy"):
+            row, log = self.row("receipt", name)
+            self.assertEqual(judged_write(dict(row, redeclared=not row["redeclared"]), log), {"other-case"})
+        row, (before, cycle, after) = self.row("receipt", "witness-take-lost")
+        self.assertIn("other-case", judged_write(row, (before, cycle.replace(TAKE, IDENTITY), after)))
 
     def test_a_witness_is_untrue_although_the_client_cannot_see_it(self):
         for caller in plan.CALLERS:
@@ -471,12 +515,14 @@ class Reads(unittest.TestCase):
                 self.assertEqual(self.judged(self.row("kept-1"), log), {"broken-chain"})
 
     def test_a_deciding_statement_elsewhere(self):
-        for name, place in (("role", 0), ("observation", 1), ("read", 3), ("release", 5)):
-            log = (logged(LEASED, *OPENING, *READ_CYCLE[:place]) + logged(OTHER, READ_CYCLE[place]))
+        waited = [*READ_CYCLE[:2], "WAIT FOR LSN '0/B00128' WITH (TIMEOUT '10000ms', NO_THROW)", *READ_CYCLE[1:]]
+        for name, cycle, place in (("role", READ_CYCLE, 0), ("observation", READ_CYCLE, 1), ("read", READ_CYCLE, 3),
+                                   ("observation-after-wait", waited, 3), ("release", READ_CYCLE, 5)):
+            log = logged(LEASED, *OPENING, *cycle[:place]) + logged(OTHER, cycle[place])
             with self.subTest(name=name):
                 self.assertEqual(self.judged(self.refused(f"moved-{name}", others=[OTHER]), log), set())
                 found = self.judged(self.row(f"moved-{name}", others=[OTHER]),
-                                    log + logged(LEASED, *READ_CYCLE[place + 1:]))
+                                    log + logged(LEASED, *cycle[place + 1:]))
                 self.assertLessEqual({"foreign-answer", "broken-chain"}, found)
 
     def test_a_transaction_that_began_elsewhere(self):
@@ -497,7 +543,7 @@ class Reads(unittest.TestCase):
                 self.assertEqual(self.judged(self.row("kept-1", **changes), log), {"false-satisfied"})
 
     def test_a_dependency_of_the_designated_history_is_never_diverged(self):
-        row = self.refused("replaced-before-snapshot", replaced=True, others=[OTHER])
+        row = self.refused("another-before-snapshot", replaced=True, others=[OTHER])
         log = logged(LEASED, *OPENING, *READ_CYCLE[:2])
         self.assertEqual(self.judged(row, log), set())
         for change in (dict(outcome="DIVERGED", core="DIVERGED"),
@@ -505,10 +551,13 @@ class Reads(unittest.TestCase):
             self.assertEqual(self.judged({**row, **change}, log), {"false-diverged"})
 
     def test_every_read_names_the_decision_of_its_cycle(self):
-        row = self.refused("replaced-between-requests", replaced=True, others=[OTHER], trace=[])
+        undecided = dict(core=None, binding=None, incarnation=None)
+        row, log = self.refused("reader-user", trace=[]), logged(LEASED, *OPENING, ROLE)
+        self.assertEqual(self.judged(row, log), set())
+        self.assertEqual(self.judged({**row, **undecided}, log), {"no-decision"})
+        # A session that was replaced between two requests is refused before a cycle begins.
+        row = self.refused("another-between-requests", replaced=True, others=[OTHER], trace=[], **undecided)
         self.assertEqual(self.judged(row, logged(LEASED, *OPENING)), set())
-        row.update(core=None, in_time=None, binding=None, incarnation=None)
-        self.assertEqual(self.judged(row, logged(LEASED, *OPENING)), {"no-decision"})
 
     def test_a_result_of_another_backend_than_the_leased_one(self):
         log = logged(LEASED, *OPENING, *READ_CYCLE)
@@ -524,8 +573,12 @@ class Reads(unittest.TestCase):
         for boundary, last in audit.LAST_READ.items():
             # The last statement of its kind before the boundary.
             place = 0 if last is None else audit.READ_CHAIN.index(last) + 1
-            row = self.refused(f"replaced-{boundary}", replaced=True, others=[OTHER])
             log = logged(LEASED, *OPENING, *READ_CYCLE[:place])
+            for way in plan.WAYS:
+                self.assertIn(f"{way}-{boundary}", plan.read_cases())
+                row = self.refused(f"{way}-{boundary}", replaced=True, others=[OTHER],
+                                   **{} if place else dict(core=None, incarnation=None, trace=[]))
+                self.assertEqual(self.judged(row, log), set())
             with self.subTest(boundary=boundary):
                 self.assertEqual(self.judged(row, log), set())
                 self.assertEqual(self.judged(row, log + logged(OTHER, SETTINGS)), {"replacement"})
@@ -546,6 +599,21 @@ class Reads(unittest.TestCase):
             row = self.refused(name, outcome="UNSUPPORTED:READER_ROLE")
             self.assertEqual(self.judged(row, logged(LEASED, ROLE)), set())
             self.assertEqual(self.judged(row, logged(LEASED, ROLE, OBSERVE)), {"refused-role"})
+
+    def test_a_role_that_the_login_may_only_switch_to(self):
+        log = logged(LEASED, *OPENING, *READ_CYCLE)
+        for switch, inherit, expected in ((True, False, set()), (True, True, {"other-case"}),
+                                          (False, False, {"other-case"})):
+            row = self.row(f"role-{plan.SWITCH}", membership=dict(switch=switch, inherit=inherit))
+            self.assertEqual(self.judged(row, log), expected)
+
+    def test_a_login_with_other_settings(self):
+        log = logged(LEASED, *OPENING, *READ_CYCLE)
+        login = [f"{name}={value}" for name, value in {**plan.LOGIN_SETTINGS, **plan.READER_SETTINGS}.items()]
+        for name, variables in plan.ENVIRONMENTS.items():
+            row = self.row(name, login=login, environment=variables)
+            self.assertEqual(self.judged(row, log), set())
+            self.assertEqual(self.judged(dict(row, login=login[:-1]), log), {"other-case"})
 
     def test_a_read_of_another_row_or_dependency(self):
         for sql in (READ, OBSERVE):
@@ -596,6 +664,58 @@ class SessionsAndEndpoints(unittest.TestCase):
         self.assertEqual(judged("moved-address", received), {"other-case"})
         self.assertEqual(judged("tls-skipped", received), {"other-case"})
         self.assertEqual(judged("other-name", received, authorized), {"other-case"})
+
+
+class ExpiredWrites(unittest.TestCase):
+    """Writes whose deadline passed together: each says so, and none of their backends is left."""
+
+    # The server adds the place in the statement where it stood.
+    LOST = ("FATAL", "connection to client lost at character 13")
+    CANCELLED = ("ERROR", "canceling statement due to user request")
+    ENDED = [LOST, *[CANCELLED] * 9, *[LOST] * (plan.EXPIRED - 10)]
+
+    def row(self, name="expired-writes", **changes):
+        opened = name == "expired-writes"
+        requests = [f"{name}-{number}" for number in range(plan.EXPIRED)]
+        results = [dict(request=request, outcome="TIMEOUT", state=plan.EXPIRED_WRITES[name], reason="57014",
+                        core="WRITE_FAILED" if opened else None, in_time=False, incarnation=HOME if opened else None,
+                        token=None) for request in requests]
+        return {**dict(case=name, caller="receipt", requests=requests, results=results, waiting=plan.EXPIRED, left=0.4,
+                       effects=[]), **changes}
+
+    def judged(self, row, *messages):
+        found = case(row, writer="".join(logged(LEASED + n, message) for n, message in enumerate(messages)))
+        audit.audit_expired(found)
+        return codes(found)
+
+    def test_every_write_ended_and_no_backend_is_left(self):
+        for name in plan.EXPIRED_WRITES:
+            with self.subTest(name):
+                self.assertEqual(self.judged(self.row(name), *self.ENDED), set())
+                late = self.row(name, left=audit.GONE_SECONDS + 0.1)
+                self.assertEqual(self.judged(late, *self.ENDED), {"backends-left"})
+
+    def test_a_case_that_shows_nothing(self):
+        # A write that did not wait, cancels that had a place for every statement, or a backend whose end
+        # nobody saw.
+        self.assertEqual(self.judged(self.row(waiting=plan.EXPIRED - 1), *self.ENDED), {"other-case"})
+        self.assertEqual(self.judged(self.row(), *[self.CANCELLED] * plan.EXPIRED), {"other-case"})
+        self.assertEqual(self.judged(self.row(), *self.ENDED[1:]), {"other-case"})
+        self.assertEqual(self.judged(self.row(), *self.ENDED[1:], ("ERROR", "duplicate key value")), {"other-case"})
+
+    def test_another_answer_of_one_write(self):
+        def changed(**fields):
+            row = self.row()
+            row["results"][7].update(fields)
+            return self.judged(row, *self.ENDED)
+
+        self.assertEqual(changed(outcome="WRITE_FAILED", in_time=True), {"expired"})
+        self.assertEqual(changed(state="NOT_STARTED"), {"state-differs"})
+        self.assertEqual(changed(request="another"), {"expired"})
+        self.assertEqual(self.judged(self.row(effects=[EFFECT]), *self.ENDED), {"state-untrue"})
+        row = self.row()
+        row["results"].pop()
+        self.assertEqual(self.judged(row, *self.ENDED), {"expired"})
 
 
 class Topology(unittest.TestCase):
@@ -720,6 +840,8 @@ class WholeRun(unittest.TestCase):
                 self.add("sessions", "core-unproved", dict(case="other-name", caller=caller, target=target, core=None,
                                                            outcome="AUTHORITY_UNKNOWN", incarnation=None),
                          **{target: logged(LEASED, ("LOG", "connection received: host=127.0.0.1 port=1"))})
+            self.add("sessions", "core-expired", ExpiredWrites().row(caller=caller),
+                     writer="".join(logged(STRANGER + n, message) for n, message in enumerate(ExpiredWrites.ENDED)))
             self.add("topology", "core-topology", Topology().row("cascade", caller=caller), cascade=reads)
             witness = Topology().row(plan.EQUAL_HISTORY, caller=caller)
             witness["held"].update(effects=[], record=lost)
@@ -743,7 +865,7 @@ class WholeRun(unittest.TestCase):
                 (root / name / f"{node}.log").write_text(text)
         small = dict(write_cases=lambda caller: {"with-transaction-id", "lost-commit"}, read_cases=lambda: {"kept-1"},
                      witness_cases=lambda caller: {"witness-other-commits"}, UNPROVED={"other-name": "CONNECTION"},
-                     TOPOLOGY={"cascade": ("SATISFIED", None)})
+                     TOPOLOGY={"cascade": ("SATISFIED", None)}, EXPIRED_WRITES={"expired-writes": "NOT_COMMITTED"})
         output = io.StringIO()
         with contextlib.ExitStack() as stack:
             for name, value in small.items():
@@ -767,7 +889,7 @@ class WholeRun(unittest.TestCase):
 
     def test_a_missing_case_is_no_proof(self):
         for part, kind in (("sessions", "core-writes"), ("sessions", "core-reads"), ("sessions", "core-sessions"),
-                           ("sessions", "core-unproved"), ("topology", "core-topology")):
+                           ("sessions", "core-unproved"), ("sessions", "core-expired"), ("topology", "core-topology")):
             with self.subTest(kind):
                 stored = self.parts[part]["rows"][kind]
                 removed = stored.pop()

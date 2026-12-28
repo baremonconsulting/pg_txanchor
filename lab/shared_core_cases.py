@@ -9,7 +9,8 @@ backend of the case is left."""
 import ctypes
 import os
 import time
-from contextlib import ExitStack, closing, contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import asdict
 from threading import Timer
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ import application_profile
 import contract_sql
 import receipt_workload
 import shared_core_plan as plan
+import token_report
 from application_fixture import APP_READER, APP_WRITER, ApplicationFixture
 from callers import CALLERS, ReceiptCaller, write
 from capture_boundaries import configure
@@ -306,12 +308,12 @@ class Sessions:
                                  status=value(observer, "SELECT pg_xact_status(%s::xid8)", str(anchor.xid)))
 
     def read(self, caller, case, expected, dependency, during=None, *, node=None, transport="direct", session=None,
-             group, **options):
+             group, keep=None, **options):
         """One read of a dependency, and what the writer holds for the request that issued it."""
         node, (request, captured) = node or self.reader, dependency
         with self.fixture.recorded("core-reads", group=group, case=case, caller=caller.name, request=request,
                                    key=caller.key(request), token=caller.token(captured), transport=transport,
-                                   reader=node.name, others=[], replaced=False) as row:
+                                   reader=node.name, others=[], replaced=False, **keep or {}) as row:
             def cycle(session):
                 row["leased"] = session._identity[2]
                 if during is not None:
@@ -376,25 +378,32 @@ class Sessions:
         query(connection, contract_sql.BEGIN_SQL)
         if state == "busy":
             query(connection, "SELECT pg_catalog.pg_current_xact_id()")
-        if state in ("armed", "twin", "armed-result", "twin-result"):
+        if state == "aborted":
+            with suppress(psycopg2.Error):
+                query(connection, "SELECT 1/0")
+        if state.startswith(("armed", "twin")):
             armed = request if state.startswith("twin") else f"{request}-other"
-            require(query(connection, contract_sql.ARM_SQL, armed) == [("ARMED",)], "the other client did not arm")
+            answer = value(connection, token_report.ARM_SQL if state == "armed-report" else contract_sql.ARM_SQL, armed)
+            require(answer.partition(":")[0] == "ARMED", "the other client did not arm")
             caller.write_as_other(connection, f"{request}-other")
         if state.endswith("result"):
             query(connection, contract_sql.COMMIT_SQL)
 
-    def exchange(self, session, other, statement, *, back=False, lost=False, skip=0):
-        """Exchange the backends of two relayed connections before a statement is delivered."""
+    def exchange(self, session, other, statement, *, back=False, lost=None, skip=0):
+        """Exchange the backends of two relayed connections before a statement is delivered.  The answer
+        to the statement `lost`, the same or a later one, does not arrive."""
         own, foreign = self.relay.link(session._connection), self.relay.link(other)
 
         def exchange(_):
             self.relay.exchange(own, foreign)
-            if lost:
+            if lost == statement:
                 self.relay.lose_answer(own)
 
         self.relay.before(own, statement, exchange, skip=skip)
         if back:
             self.relay.before(own, "", lambda _: self.relay.exchange(own, foreign))
+        if lost not in (None, statement):
+            self.relay.before(own, lost, lambda _: self.relay.lose_answer(own))
 
 
 def result_of(row):
@@ -427,14 +436,16 @@ def replaced(run):
 
                 run.capture(caller, f"{way}-{boundary}", expected, during, group="replaced")
         dependency = run.dependency(caller, f"replaced-reads-{caller.name}")
-        for boundary, phase in plan.REPLACED_READS.items():
-            def during(session, row, after):
-                def replace():
-                    run.replace(session, row, after, "another")
-                replace() if phase is None else at(session, caller.snapshot if phase == "snapshot" else phase, replace)
+        for way in plan.WAYS:
+            for boundary, phase in plan.REPLACED_READS.items():
+                def during(session, row, after):
+                    def replace():
+                        run.replace(session, row, after, way)
+                    phase_of = caller.snapshot if phase == "snapshot" else phase
+                    replace() if phase is None else at(session, phase_of, replace)
 
-            run.read(caller, f"replaced-{boundary}", ("TOPOLOGY_CHANGED", "CONNECTION"), dependency, during,
-                     group="replaced")
+                run.read(caller, f"{way}-{boundary}", ("TOPOLOGY_CHANGED", "CONNECTION"), dependency, during,
+                         group="replaced")
 
 
 def exchanged(run):
@@ -454,7 +465,13 @@ def exchanged(run):
                 if swap.commits:
                     # Run before the connection is closed, once the session has ended.
                     after.callback(query, other, "COMMIT")
-                run.exchange(session, other, statements[swap.statement], back=swap.back, lost=swap.lost)
+                if swap.redeclared:
+                    def redeclare():
+                        run.declare()
+                        row["redeclared"] = True
+                    at(session, "committed", redeclare)
+                run.exchange(session, other, statements[swap.statement], back=swap.back,
+                             lost=swap.lost and statements[swap.lost])
                 row["exchanged"] = True
 
             run.capture(caller, case, expected, during, transport="relay", **swap.options,
@@ -484,7 +501,7 @@ def exchanged_reads(run, caller, statements):
         def during(session, row, after):
             other = run.other(session, row, after, label=run.second.name if name in plan.ELSEWHERE else None)
             run.exchange(session, other, statements[statement], back=True, skip=skip)
-            if name == "wait":
+            if waits and name not in plan.ELSEWHERE:
                 at(session, "wait_started", lambda: resume_soon(run, after))
 
         run.read(caller, f"moved-{name}", expected, dependency, during, transport="relay", group="exchanged", **options)
@@ -614,19 +631,27 @@ def kept(run):
 
 
 def changed_users(run):
-    """A session that runs as another user has to negotiate again; the server refuses what that user
-    may not do."""
+    """A session that runs as another user: a read refuses it, and for a write the server refuses what
+    that user may not do."""
     observer = run.observers[run.writer.name]
     query(observer, f"CREATE ROLE {OTHER_USER} NOLOGIN")
     query(observer, f"GRANT {OTHER_USER} TO {PROBE_USER}, {READER_USER}, {APP_WRITER}, {APP_READER}")
     query(observer, f"GRANT USAGE ON SCHEMA txanchor TO {OTHER_USER}")
     query(observer, f"GRANT EXECUTE ON FUNCTION txanchor.negotiate() TO {OTHER_USER}")
+    # This one may do everything that either workload writes with.
+    query(observer, f"CREATE ROLE {plan.ABLE_USER} NOLOGIN IN ROLE txanchor_client")
+    query(observer, f"GRANT USAGE ON SCHEMA txa23 TO {plan.ABLE_USER}")
+    query(observer, f"GRANT SELECT, INSERT ON txa23.orders TO {plan.ABLE_USER}")
+    query(observer, f"GRANT {plan.ABLE_USER} TO {PROBE_USER}, {APP_WRITER} WITH INHERIT FALSE")
     settle_catalogs(observer)
     for caller in run.callers:
-        with caller.client.open(writer=True) as session:
-            run.capture(caller, "writer-user-before", plan.EXACT, session=session, group="roles")
-            query(session._connection, f"SET ROLE {OTHER_USER}")
-            run.capture(caller, "writer-user", plan.USERS["writer-user"], session=session, group="roles")
+        for case, user in (("writer-user-able", plan.ABLE_USER), ("writer-user", OTHER_USER)):
+            with caller.client.open(writer=True) as session:
+                # From this write the session keeps what the backend said about the login itself.
+                run.capture(caller, f"{case}-before", plan.EXACT, session=session, group="roles")
+                query(session._connection, f"SET ROLE {user}")
+                run.capture(caller, case, plan.USERS[case], session=session, group="roles",
+                            keep=dict(user=value(session._connection, "SELECT current_user")))
         dependency = run.dependency(caller, f"reader-user-{caller.name}")
         with caller.client.open(run.reader.name) as session:
             run.read(caller, "reader-user-before", ("SATISFIED", None), dependency, session=session, group="roles")
@@ -646,24 +671,108 @@ def changed_privileges(run):
         receipt = isinstance(caller, ReceiptCaller)
         role, column = ("txanchor_reader", "payload") if receipt else (APP_READER, "value")
         needed = "SELECT (op_id)" if receipt else "SELECT"
-        extra = {"truncate": f"TRUNCATE ON {caller.table}", "insert-column": f"INSERT ({column}) ON {caller.table}",
-                 "update-column": f"UPDATE ({column}) ON {caller.table}",
-                 "arm": "EXECUTE ON FUNCTION txanchor.arm(text)",
-                 "take": "EXECUTE ON FUNCTION txanchor.take_commit_token(text)"}
+        grants = {"truncate": f"TRUNCATE ON {caller.table}", "insert-column": f"INSERT ({column}) ON {caller.table}",
+                  "update-column": f"UPDATE ({column}) ON {caller.table}",
+                  "arm": "EXECUTE ON FUNCTION txanchor.arm(text)",
+                  "take": "EXECUTE ON FUNCTION txanchor.take_commit_token(text)"}
+        changes = {case: (f"GRANT {grant} TO {role}", f"REVOKE {grant} FROM {role}") for case, grant in grants.items()}
+        changes["no-select"] = (f"REVOKE {needed} ON {caller.table} FROM {role}",
+                                f"GRANT {needed} ON {caller.table} TO {role}")
+        changes[plan.SWITCH] = (f"GRANT {plan.ABLE_USER} TO {caller.reader_user} WITH INHERIT FALSE",
+                                f"REVOKE {plan.ABLE_USER} FROM {caller.reader_user}")
         dependency = run.dependency(caller, f"roles-{caller.name}")
         with caller.client.open(run.reader.name) as session:
             for case, expected in plan.ROLES.items():
                 run.read(caller, f"before-{case}", ("SATISFIED", None), dependency, session=session, group="roles")
-                granted, revoked = f"GRANT %s TO {role}", f"REVOKE %s FROM {role}"
-                if case == "no-select":
-                    granted, revoked, privilege = revoked, granted, f"{needed} ON {caller.table}"
-                else:
-                    privilege = extra[case]
-                change(granted % privilege)
-                run.read(caller, f"role-{case}", (expected, expected.partition(":")[2]), dependency, session=session,
-                         group="roles")
-                change(revoked % privilege)
+                granted, revoked = changes[case]
+                change(granted)
+                switch, inherit = query(run.observers[run.reader.name], MEMBERSHIP_SQL, caller.reader_user,
+                                        plan.ABLE_USER, caller.reader_user, plan.ABLE_USER)[0]
+                run.read(caller, f"role-{case}", (expected, expected.partition(":")[2] or None), dependency,
+                         session=session, group="roles", keep=dict(membership=dict(switch=switch, inherit=inherit)))
+                change(revoked)
     settle_catalogs(observer)
+
+
+MEMBERSHIP_SQL = "SELECT pg_has_role(%s, %s, 'SET'), pg_has_role(%s, %s, 'USAGE')"
+
+
+@contextmanager
+def environment(variables):
+    """The environment of the client's process, in which libpq finds defaults of its own."""
+    before = {name: os.environ.get(name) for name in variables}
+    os.environ.update(variables)
+    try:
+        yield
+    finally:
+        for name, setting in before.items():
+            os.environ.pop(name) if setting is None else os.environ.update({name: setting})
+
+
+def login_settings(observer, user):
+    return value(observer, "SELECT rolconfig FROM pg_roles WHERE rolname = %s", user)
+
+
+def other_settings(run):
+    """What a login or the environment sets for a session changes neither a cycle nor its statements."""
+    observer = run.observers[run.writer.name]
+    for caller in run.callers:
+        settings = {caller.user: plan.LOGIN_SETTINGS,
+                    caller.reader_user: {**plan.LOGIN_SETTINGS, **plan.READER_SETTINGS}}
+        for user, changes in settings.items():
+            for name, setting in changes.items():
+                query(observer, f"ALTER ROLE {user} SET {name} = '{setting}'")
+        for case, variables in plan.ENVIRONMENTS.items():
+            with environment(variables):
+                run.capture(caller, case, plan.EXACT, group="settings", keep=dict(
+                    login=login_settings(observer, caller.user), environment=variables))
+                run.read(caller, case, ("SATISFIED", None), run.dependency(caller, f"read-{case}-{caller.name}"),
+                         group="settings", keep=dict(login=login_settings(observer, caller.reader_user),
+                                                     environment=variables))
+        for user in settings:
+            query(observer, f"ALTER ROLE {user} RESET ALL")
+
+
+BACKENDS_SQL = """
+    SELECT count(*), count(*) FILTER (WHERE wait_event_type = 'Lock') FROM pg_stat_activity WHERE usename = %s
+"""
+
+
+def expired(run):
+    """Many writes wait for one lock when their deadline passes.  The lock stays until the server has
+    ended all of their backends: with a cancel, or because it no longer finds the client."""
+    fixture = run.fixture
+    for caller in run.callers:
+        for case, relation in {"expired-writes": caller.table, "expired-openings": "pg_catalog.pg_proc"}.items():
+            requests = [f"{case}-{number}-{caller.name}" for number in range(plan.EXPIRED)]
+            with fixture.recorded("core-expired", case=case, caller=caller.name, requests=requests) as row, \
+                    fixture.observer(run.writer) as blocker, ThreadPoolExecutor(plan.EXPIRED) as pool:
+                query(blocker, "BEGIN")
+                query(blocker, f"LOCK TABLE {relation} IN ACCESS EXCLUSIVE MODE")
+
+                def backends():
+                    # Only the holder of the lock can look: the view needs functions.
+                    query(blocker, "SELECT pg_stat_clear_snapshot()")
+                    return query(blocker, BACKENDS_SQL, caller.user)[0]
+
+                pending = [pool.submit(caller.capture_once, request, Deadline(plan.EXPIRED_BUDGET))
+                           for request in requests]
+                row["waiting"] = 0
+                while not all(item.done() for item in pending):
+                    row["waiting"] = max(row["waiting"], backends()[1])
+                    time.sleep(0.02)
+                row["results"] = [dict(recorded(item.result()), request=request, token=caller.token(item.result()))
+                                  for request, item in zip(requests, pending)]
+                returned = time.monotonic()
+                while backends()[0]:
+                    require(time.monotonic() < returned + 30, f"{case}: backends of the client are still there")
+                    time.sleep(0.02)
+                row["left"] = time.monotonic() - returned
+                query(blocker, "COMMIT")
+                row["effects"] = [effect for request in requests
+                                  for effect in caller.effects(run.observers[run.writer.name], request)]
+            outcomes = {(result["outcome"], result["state"]) for result in row["results"]}
+            compare(run.differences, row, {("TIMEOUT", plan.EXPIRED_WRITES[case])}, outcomes)
 
 
 HOSTILE_PATH = """
@@ -698,9 +807,8 @@ def hostile_path(run):
             query(blocker, "BEGIN")
             query(blocker, f"LOCK TABLE {caller.table} IN SHARE MODE")
 
-        path, = value(observer, "SELECT rolconfig FROM pg_roles WHERE rolname = %s", caller.user)
         run.capture(caller, "hostile-path", plan.HOSTILE, during, deadline=Deadline(plan.HOSTILE_BUDGET),
-                    group="hostile", keep=dict(login=path))
+                    group="hostile", keep=dict(login=login_settings(observer, caller.user)))
         query(observer, f"ALTER ROLE {caller.user} RESET search_path")
 
 
@@ -715,7 +823,9 @@ def sessions(fixture):
         unproved(run)
         changed_users(run)
         changed_privileges(run)
+        other_settings(run)
         hostile_path(run)
+        expired(run)
     fixture.stop(run.writer)
     configure(run.writer.data, shared_preload_libraries=LIBRARY)
     fixture.start(run.writer)

@@ -215,6 +215,8 @@ class DirectTransport:
             self._phase("transaction_open", isolation=isolation)
             document, *columns = self.one(statement, *parameters)
             held = accept(document, columns)
+            # A connection that is gone or another one has no transaction either.
+            self.check()
             if not self.transaction_open():
                 # The statement ran on its own, and nothing kept it from writing.
                 raise Refusal("TOPOLOGY_CHANGED", "OUTSIDE_TRANSACTION")

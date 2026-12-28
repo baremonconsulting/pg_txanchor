@@ -521,6 +521,21 @@ class ReadAnswerTests(unittest.TestCase):
         self.assertEqual(READ[:4], backend.statements())
         self.assertTrue(backend.closed)
 
+    def test_a_connection_that_was_closed_once_the_row_was_there(self):
+        """The refusal names what happened: nothing says any more in which state the backend was."""
+        backend = Backend()
+        session, _ = opened(self, backend)
+        backend.statements()
+
+        def close(_, phase, details):
+            if phase == "snapshot":
+                backend.close()
+
+        session.handler = close
+        result = session.protected_read("dependency", DEPENDENCY)
+        self.assertEqual(("TOPOLOGY_CHANGED", "CONNECTION", None), (result.outcome, result.reason, result.receipt))
+        self.assertEqual(READ[:4], backend.statements())
+
     def test_a_backend_that_has_a_transaction_open_already(self):
         """The read would run on a snapshot that somebody else took, perhaps before the write."""
         backend = Backend()

@@ -50,6 +50,9 @@ class ReceiptCaller(_Caller):
     def capture(self, session, request, **options):
         return session.capture(request, f"op-{request}", **options)
 
+    def capture_once(self, request, deadline):
+        return self.client.capture_once(request, f"op-{request}", deadline=deadline)
+
     def write_as_other(self, connection, request):
         """What another client with the same login writes on a plain connection."""
         require(query(connection, WRITE_SQL, request, f"op-{request}", "other") == [("CAPTURED",)],
@@ -112,6 +115,10 @@ class ApplicationCaller(_Caller):
     def capture(self, session, request, **options):
         key = self.key(request)
         return self._facade(session).capture(request, "insert", key, 1000 + key, **options)
+
+    def capture_once(self, request, deadline):
+        key = self.key(request)
+        return self._application.capture_once(request, "insert", key, 1000 + key, deadline=deadline)
 
     def write_as_other(self, connection, request):
         key = self.key(request)

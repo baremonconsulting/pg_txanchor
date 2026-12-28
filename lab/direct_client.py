@@ -24,18 +24,14 @@ from psycopg2.extensions import libpq_version
 
 from admission_gate import AdmissionGate
 from backend_lease import VerifiedBackend
-from contract_sql import CANCEL_SQL, MAX_WAIT_MS, WAIT_SQL  # noqa: F401
+from contract_sql import CANCEL_SQL, MAX_WAIT_MS
 from cycle_counters import CycleCounters
-from direct_transport import DRIVER_ERRORS, DirectTransport, _send, finish  # noqa: F401
-from lineage import COVERED, TOKEN_LIMIT, TokenError, parse_exact_token  # noqa: F401
-from outcomes import (
-    COMMITTED, NOT_COMMITTED, NOT_STARTED, UNKNOWN, Envelope, Refusal, Validity,
-)
+from direct_transport import DRIVER_ERRORS, DirectTransport, finish
+from lineage import TOKEN_LIMIT, TokenError, parse_exact_token
+from outcomes import NOT_COMMITTED, NOT_STARTED, Envelope, Refusal, Validity
 from protected_cycle import UNBOUND, StatementFailed, WriteDecision, read_cycle, write_cycle
 from receipt_workload import ReceiptRead, ReceiptWrite
-from request_bounds import (
-    HARD_GRACE_S, MAX_BUDGET_S, Cancels, ConnectionBound, Deadline, NotWatched, Watchdog,  # noqa: F401
-)
+from request_bounds import HARD_GRACE_S, Cancels, ConnectionBound, Deadline, NotWatched, Watchdog
 from timeout_record import fingerprint
 
 REQUEST = re.compile(r"[A-Za-z0-9_.-]{1,64}")

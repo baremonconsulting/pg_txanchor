@@ -412,7 +412,8 @@ class WriteAnswerTests(unittest.TestCase):
 
     def test_a_token_that_belongs_to_another_transaction(self):
         # Another transaction or cluster proves nothing about this COMMIT; another history does.
-        others = dict(request=(exact_token("another"), "UNKNOWN"), xid=(exact_token("request", xid=sb.XID + 1), "UNKNOWN"),
+        others = dict(request=(exact_token("another"), "UNKNOWN"),
+                      xid=(exact_token("request", xid=sb.XID + 1), "UNKNOWN"),
                       system=(exact_token("request", system=sb.SYSTEM + 1), "UNKNOWN"),
                       timeline=(exact_token("request", timeline=3), "COMMITTED"),
                       history=(exact_token("request", forks=((1, 0x1000028),)), "COMMITTED"))
@@ -553,7 +554,8 @@ class InvalidationTests(unittest.TestCase):
 
         session.handler = replace
         result = session.capture("request", "op")
-        self.assertEqual(("COMMITTED_NO_TOKEN", "GENERATION", "COMMITTED"), (result.outcome, result.reason, result.state))
+        self.assertEqual(("COMMITTED_NO_TOKEN", "GENERATION", "COMMITTED"),
+                         (result.outcome, result.reason, result.state))
         self.assertTrue(backend.closed)
 
     def test_a_label_that_moved_to_another_node(self):

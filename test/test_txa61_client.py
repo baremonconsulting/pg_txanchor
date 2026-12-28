@@ -208,9 +208,10 @@ class WorkloadCheckTests(unittest.TestCase):
     @both
     def test_an_answer_of_another_shape_is_refused(self, caller):
         for columns in ((None, sb.STARTED, 0, "[]"), ("", sb.STARTED, 0, "[]"), ("1:1:", sb.STARTED, None, "[]"),
-                        ("1:1:", sb.STARTED, -1, "[]"), ("1:1:", sb.STARTED, True, "[[1,2]]"), ("1:1:", sb.STARTED, 1, "[]"),
-                        ("1:1:", sb.STARTED, 1, "{"), ("1:1:", sb.STARTED, 1, "[7]"), ("1:1:", sb.STARTED, 1, "[[]]"),
-                        ("1:1:", sb.STARTED, 0), ("x" * 8193, sb.STARTED, 0, "[]")):
+                        ("1:1:", sb.STARTED, -1, "[]"), ("1:1:", sb.STARTED, True, "[[1,2]]"),
+                        ("1:1:", sb.STARTED, 1, "[]"), ("1:1:", sb.STARTED, 1, "{"), ("1:1:", sb.STARTED, 1, "[7]"),
+                        ("1:1:", sb.STARTED, 1, "[[]]"), ("1:1:", sb.STARTED, 0),
+                        ("x" * 8193, sb.STARTED, 0, "[]")):
             with self.subTest(columns=columns[2:]):
                 backend = Backend()
                 backend.answers[caller.read_sql] = lambda params: (backend.document(), *columns)
@@ -257,7 +258,8 @@ class LineageTests(unittest.TestCase):
         session, _ = opened(self, backend, kind=sb.StrictClient, deadline=Deadline(5))
         backend.statements()
         result = session.protected_read("dependency", DEPENDENCY)
-        self.assertEqual(("INVALID_TOKEN", "BINDING", "INVALID_TOKEN"), (result.outcome, result.reason, result.envelope.core))
+        self.assertEqual(("INVALID_TOKEN", "BINDING", "INVALID_TOKEN"),
+                         (result.outcome, result.reason, result.envelope.core))
         self.assertEqual([], backend.statements())
         self.assertEqual("SATISFIED", session.protected_read("dependency", DEPENDENCY, lineage=sb.LINEAGE[2],
                                                              deadline=Deadline(5)).outcome)
@@ -278,7 +280,8 @@ class DeadlineTests(unittest.TestCase):
                 backend = Backend()
                 session, _ = opened(self, backend, kind=sb.StrictClient, deadline=Deadline(5))
                 options = dict(lineage=sb.LINEAGE[2])
-                self.assertEqual("SATISFIED", session.protected_read("dependency", DEPENDENCY, deadline=own, **options).outcome)
+                self.assertEqual("SATISFIED", session.protected_read(
+                    "dependency", DEPENDENCY, deadline=own, **options).outcome)
                 backend.statements()
                 self.assertEqual("UNSUPPORTED:DEADLINE_REQUIRED",
                                  session.protected_read("dependency", DEPENDENCY, **options).outcome)
@@ -566,7 +569,8 @@ class DiagnosticsTests(unittest.TestCase):
 
     @both
     def test_no_other_outcome_is_recorded(self, caller):
-        for backend in (Backend(), Backend(validations=[sb.BEHIND], answers={statements.WAIT_SQL: ("not in recovery",)})):
+        for backend in (Backend(), Backend(validations=[sb.BEHIND],
+                                           answers={statements.WAIT_SQL: ("not in recovery",)})):
             recorder = self.recorder()
             session, _ = opened(self, backend, diagnostics=recorder)
             caller.read(session, wait_ms=1000)

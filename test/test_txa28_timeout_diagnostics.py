@@ -2,8 +2,6 @@
 reference client.  These tests need no server.  Stand-in connections answer the sampling
 statements; the client tests drive the real read cycle with a wait that times out."""
 
-import importlib
-import importlib.util
 import json
 import os
 import pathlib
@@ -12,15 +10,13 @@ import threading
 import time
 import types
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "test"))
 import scripted_backend as sb  # noqa: E402
 from scripted_backend import BEHIND, COVERED, Backend, exact_token, load, opened, statements  # noqa: E402
-
-
 
 diagnostics, record = load("timeout_diagnostics", "timeout_record")
 Error = diagnostics.psycopg2.Error

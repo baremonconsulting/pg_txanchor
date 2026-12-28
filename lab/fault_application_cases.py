@@ -84,8 +84,9 @@ def application_boundaries(fixture, seed):
         finish = time.monotonic_ns()
         reader_session._session.handler = None
         sequential = reader_session.read(horizon, 1400)
-        fixture.evidence.save("app-ownership", dict(kind="read", start_ns=start, finished_ns=finish,
-                                overlaps=events, first=recorded(first, "rows"), sequential=recorded(sequential, "rows")))
+        fixture.evidence.save("app-ownership", dict(
+            kind="read", start_ns=start, finished_ns=finish, overlaps=events, first=recorded(first, "rows"),
+            sequential=recorded(sequential, "rows")))
 
     with fixture.app_client.open(writer=True) as writer_session:
         events = []

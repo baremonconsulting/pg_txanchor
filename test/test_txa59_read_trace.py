@@ -209,8 +209,9 @@ class RefusedReadTests(Reads):
             with self.subTest(server=server, stage=stage):
                 self.refused("HISTORY_UNKNOWN", "server-validation", stage, script(*answers), about=True,
                              facts=dict(server=server))
-        self.refused("HISTORY_UNKNOWN", "server-validation", "after_wait", script(BEHIND, ("HISTORY_UNKNOWN", REPLAYED)),
-                     wait_ms=1000, facts=dict(server="HISTORY_UNKNOWN"))
+        self.refused("HISTORY_UNKNOWN", "server-validation", "after_wait",
+                     script(BEHIND, ("HISTORY_UNKNOWN", REPLAYED)), wait_ms=1000,
+                     facts=dict(server="HISTORY_UNKNOWN"))
         # A wait is admitted only when the server finds the node behind the dependency as well.
         self.refused("HISTORY_UNKNOWN", "server-validation", "initial", script(("COVERED", END - 8)), wait_ms=1000,
                      about=False)

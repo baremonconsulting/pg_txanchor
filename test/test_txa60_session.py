@@ -1,7 +1,7 @@
 """TXA-60: the direct session of the laboratory client negotiates the contract.
 
-A session sets its state, then negotiates, before every call of validate or arm.  These tests run the client's own session, read
-cycle and write cycle against scripted server answers; they need no server.
+A session sets its state, then negotiates, before every call of validate or arm.  These tests run the
+client's own session, read cycle and write cycle against scripted server answers; they need no server.
 """
 
 import contextlib
@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "test"))
 import scripted_backend as sb  # noqa: E402
 from scripted_backend import (  # noqa: E402
-    Backend, Client, Clock, Deadline, Script, exact_token, negotiation, opened, refused, sql_error, statements, traced,
+    Backend, Clock, Deadline, Script, exact_token, opened, refused, sql_error, statements, traced,
 )
 
 application = sb.application_fixture
@@ -67,9 +67,10 @@ class OpeningTests(unittest.TestCase):
                         document["incarnation"] = json.loads(sb.negotiation_answer()[0])["incarnation"]
                         row[0] = json.dumps(document)
                     backend = Backend(writer=writer, negotiations=[tuple(row)])
+                    words = frozenset(vector.get("required", ()))
                     required = mock.patch.object(sb.client, "VerifiedBackend",
                                                  lambda *args, writer: sb.leases.VerifiedBackend(
-                                                     *args, writer=writer, required=frozenset(vector.get("required", ()))))
+                                                     *args, writer=writer, required=words))
                     with required:
                         if expected == "PROCEED":
                             opened(self, backend)

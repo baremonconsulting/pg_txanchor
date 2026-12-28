@@ -330,9 +330,9 @@ class ReadCycleTests(CycleTests):
     def test_a_divergence_is_confirmed_by_the_generation_in_force(self):
         other = lineage.History(ANCHOR.timeline + 1, ((ANCHOR.timeline, ANCHOR.start - 8),))
         self.lease.declared.authority.history = other
-        observed = lineage.Observation("reader", ANCHOR.system, ANCHOR.database, other,
-                                       lineage.Point(ANCHOR.end + 8, other.tli), lineage.Point(ANCHOR.end + 16, other.tli),
-                                       None, True, self.lease.incarnation.pid, incarnation=self.lease.incarnation)
+        completed, started = (lineage.Point(ANCHOR.end + ahead, other.tli) for ahead in (8, 16))
+        observed = lineage.Observation("reader", ANCHOR.system, ANCHOR.database, other, completed, started, None, True,
+                                       self.lease.incarnation.pid, incarnation=self.lease.incarnation)
         self.lease.observations["observe0"] = (observed, "DIVERGED")
         self.assertEqual("DIVERGED", self.run_cycle().outcome)
         self.lease.log.clear()
@@ -366,8 +366,9 @@ class ReadCycleTests(CycleTests):
         self.assertEqual(["ERROR"], self.lease.ended)
 
     def test_errors_have_one_table(self):
-        for sqlstate, outcome in ((None, "TOPOLOGY_CHANGED"), ("57P01", "TOPOLOGY_CHANGED"), ("08006", "TOPOLOGY_CHANGED"),
-                                  ("40001", "TOPOLOGY_CHANGED"), ("57014", "CANCELLED"), ("42501", "HISTORY_UNKNOWN")):
+        for sqlstate, outcome in ((None, "TOPOLOGY_CHANGED"), ("57P01", "TOPOLOGY_CHANGED"),
+                                  ("08006", "TOPOLOGY_CHANGED"), ("40001", "TOPOLOGY_CHANGED"),
+                                  ("57014", "CANCELLED"), ("42501", "HISTORY_UNKNOWN")):
             for step in ("observe0", "read", "observe1"):
                 with self.subTest(sqlstate=sqlstate, step=step):
                     self.setUp()

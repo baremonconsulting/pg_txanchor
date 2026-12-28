@@ -91,7 +91,8 @@ class StatementTests(unittest.TestCase):
     def test_a_question_about_a_table_asks_for_its_schema_first(self):
         """The server raises an error for a table in a schema that the role may not use."""
         for sql in (receipts.READER_ROLE_SQL, application.READER_ROLE_SQL, application.WRITER_ROLE_SQL):
-            bare = re.sub(r"CASE WHEN pg_catalog\.has_schema_privilege\('\w+', 'USAGE'\) THEN .*? ELSE false END", "", sql)
+            bare = re.sub(r"CASE WHEN pg_catalog\.has_schema_privilege\('\w+', 'USAGE'\) THEN .*? ELSE false END",
+                          "", sql)
             self.assertNotRegex(bare, r"has_(?:table|column|any_column)_privilege\('")
 
     def test_no_statement_leaves_a_type_to_the_driver(self):
@@ -125,7 +126,8 @@ class StatementTests(unittest.TestCase):
         for path in ("direct_client", "direct_transport", "backend_lease", "protected_cycle"):
             source = (ROOT / "lab" / f"{path}.py").read_text()
             with self.subTest(module=path):
-                self.assertIsNone(re.search(r"\"[^\"]*\b(?:SELECT|BEGIN|WAIT FOR|INSERT|UPDATE|DELETE)\b [^\"]*\"", source))
+                self.assertIsNone(re.search(
+                    r"\"[^\"]*\b(?:SELECT|BEGIN|WAIT FOR|INSERT|UPDATE|DELETE)\b [^\"]*\"", source))
 
 
 if __name__ == "__main__":

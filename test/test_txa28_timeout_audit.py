@@ -236,7 +236,8 @@ class AuditTests(unittest.TestCase):
         self.assertCheck(self.audit(Evidence("another")), "evidence")
 
     def test_a_result_that_does_not_follow_from_the_cycle_fails(self):
-        for change in (dict(core="SATISFIED"), dict(core=None, binding=None, outcome="SATISFIED"), dict(binding="none")):
+        for change in (dict(core="SATISFIED"), dict(core=None, binding=None, outcome="SATISFIED"),
+                       dict(binding="none")):
             with self.subTest(change=change):
                 evidence = Evidence()
                 evidence.run("o3-c3a-replay-paused-monitor-1").update(change)

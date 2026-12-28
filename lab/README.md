@@ -458,14 +458,20 @@ client ignores capability words and members that it does not know and never
 branches on the diagnostics.
 
 A result is valid only for the backend incarnation that returned it and for the
-session user and the current user that asked. Every later statement whose answer
-enters a decision returns the document as well, and the client compares the
-whole incarnation with the one of the session: another one gives
-`TOPOLOGY_CHANGED`. The statement that checks the role returns both users, and
-a session whose users have changed ends with `TOPOLOGY_CHANGED`. The client
-keeps a `ready` result for the life of one session. A reply of `arm` or an
-outcome of `validate` that refuses with a reason of the state list ends the
-kept result, and the next cycle on that backend negotiates again before its
+session user and the current user that asked. The statement that checks the
+role, every observation and the protected read return the document as well, and
+the client compares the whole incarnation with the one of the session: another
+one gives `TOPOLOGY_CHANGED`. The check of the role also returns both users,
+and a reader session whose users have changed ends with `TOPOLOGY_CHANGED`.
+`arm`, the query of the transaction ID and the delivery of the token do not
+return the document. Their evidence is the authenticated connection. A write
+does not compare the users again: nothing outside the client can use its
+session, and a registered write that changes a setting or the role gets no
+token and ends the session.
+
+The client keeps a `ready` result for the life of one session. A reply of `arm`
+or an outcome of `validate` that refuses with a reason of the state list ends
+the kept result, and the next cycle on that backend negotiates again before its
 first statement. The [shared-cycle suite](#validate-txa-61) runs five writes
 and five reads of each caller on one kept result.
 
@@ -630,6 +636,11 @@ server what the role of the reader holds, and it refuses with
 lacks a privilege that the read needs gives `UNSUPPORTED:PRIVILEGE_MISSING`. A
 superuser and the owner of the functions hold all of them and are refused as
 well.
+
+The check answers for the current role and what it inherits. It does not see a
+role that the login may only switch to or administer, an owner whose own
+privileges were revoked, or a view or a `SECURITY DEFINER` function that writes
+for the login. Give the login of the reader sessions none of these.
 
 `validate(token)` runs with the caller's privileges. It returns a local outcome,
 target identity, two paired replay positions and the normalized history used in
@@ -860,14 +871,13 @@ receives a new incarnation. The value must not be derived from the system
 identifier, the timeline, the fork point or the history, because branches
 of equal history share all of them.
 
-The capture of the application profile returns, with the dependency, the
-incarnation that the file supplies for the writer's timeline. Without one
-it answers `AUTHORITY_UNKNOWN` before the write starts. The receipt client
-returns the incarnation as `CaptureResult.lineage`, and its caller passes it
-to `protected_read` together with the token. Its capture also runs under a
-file that supplies none; the token can then not be read. A dependency without
-an incarnation is `INVALID_TOKEN`. After the request is admitted, a read of
-either workload loads the file for its cycle and decides in this order:
+A capture returns the incarnation that the file supplies for the writer's
+timeline. Without one it answers `AUTHORITY_UNKNOWN` before the write starts.
+The application profile returns the incarnation with the dependency. The
+receipt client returns it as `CaptureResult.lineage`, and its caller passes it
+to `protected_read` together with the token. A dependency without an
+incarnation is `INVALID_TOKEN`. After the request is admitted, a read of either
+workload loads the file for its cycle and decides in this order:
 
 1. The system identifier and the database of the token are those of the
    file. Otherwise the read answers `CLUSTER_MISMATCH`.
@@ -881,9 +891,10 @@ either workload loads the file for its cycle and decides in this order:
 
 The first two checks send no statement that carries the token and use no
 position of it. The extension and the token are unchanged. A client object of
-the conformance suites can accept tokens without an incarnation
-(`unbound_tokens=True`), for tokens that the laboratory takes with its own SQL
-driver. Such a suite has to check the content of every row that it reads.
+the conformance suites can issue and accept tokens without an incarnation
+(`unbound_tokens=True`), for authority files without one and for tokens that
+the laboratory takes with its own SQL driver. Such a suite has to check the
+content of every row that it reads.
 
 The binding changed these answers, first in the application profile and with
 the shared cycle in the receipt client as well:
@@ -1027,42 +1038,49 @@ the last observation. A write names its state: `NOT_STARTED`, `NOT_COMMITTED`,
 
 The rules of the cycle that this suite exercises:
 
-- Every answer that enters a decision returns the incarnation of the backend
-  that gave it: the role, each observation and the read. Another incarnation
-  than that of the lease gives `TOPOLOGY_CHANGED`, and no row is released. The
-  answer to `WAIT` is no evidence; the observation after it decides.
+- Every answer that a read decides from returns the incarnation of the backend
+  that gave it: the role, each observation and the read itself. Another
+  incarnation than that of the lease gives `TOPOLOGY_CHANGED`, and no row is
+  released. The answer to `WAIT` is no evidence; the observation after it
+  decides.
 - A session on a node that TLS with the declared certificate does not prove is
   refused with `AUTHORITY_UNKNOWN` before its first statement.
 - A write cycle sends no identity statement. Its evidence is the authenticated
   connection on which the incarnation was read, together with the request
   identifier and the transaction ID in the token. The connection is checked
   before every statement, and one that is not the original one ends the cycle.
-- The state of a write follows from what was sent and acknowledged. A `COMMIT`
-  that the server acknowledges with the warning `25P01` had no transaction, and
-  a backend that knows no result of this request after `COMMIT` is not the
-  armed one. Both give `COMMIT_UNKNOWN`, never a committed state. The adapter
+- The state of a write follows from what was sent and acknowledged. The adapter
   reads the transaction status that the server reports with every answer: a
   write that left no transaction open ran on its own, and its state is
-  `UNKNOWN`.
+  `UNKNOWN`. A `COMMIT` that the server acknowledges with the warning `25P01`
+  had no transaction, and a backend that knows no result of this request after
+  `COMMIT` is not the armed one. Both give `COMMIT_UNKNOWN`. Only the answer
+  that delivers the token shows the second case, so the cycle asks for the
+  token also when the operator has replaced the authority file meanwhile.
+- An error in answer to `COMMIT`, for example of a deferred constraint, gives
+  `COMMIT_UNKNOWN` as well. The client does not conclude from an error that
+  nothing was committed.
 - `EXACT` needs a token whose request identifier and transaction ID are those of
   the cycle.
 
-`lab/verify_shared_core.py` runs both workloads through each way in which a
-cycle can meet another backend, on disposable clusters whose servers log every
-statement. A relay of the laboratory, `lab/statement_relay.py`, stands between
+`lab/verify_shared_core.py` disturbs the cycles of both workloads in the ways
+of the table below, on disposable clusters whose servers log every statement. A
+relay of the laboratory, `lab/statement_relay.py`, stands between
 the client and the servers where the exchange must not show on the client's
 connection. Those connections have no TLS, which only a client of the suite
 accepts.
 
 | Group | What happens |
 | --- | --- |
-| Replaced session | Before `arm`, before the write, before `COMMIT` and before the delivery of the token, and at six places of a read, another live connection takes the place of the session, or the connection is lost and made again, or the socket below the same connection object is another one |
-| Exchanged backend | Before one chosen statement the relay exchanges the backend for another one, which is new, idle, in a transaction, in a transaction with a transaction ID, or has armed the same or another request, and for some cases exchanges it back |
+| Replaced session | Between two requests, before `arm`, before the write, before `COMMIT` and before the delivery of the token, and at six places of a read, another live connection takes the place of the session, or the connection is lost and made again, or the socket below the same connection object is another one |
+| Exchanged backend | Before one chosen statement the relay exchanges the backend for another one, which is new, idle, in a transaction, in a transaction with a transaction ID or in a failed one, or has armed the same or another request. In some cases it is exchanged back, the token comes as a report with the answer to `COMMIT`, or the operator replaces the authority file after the `COMMIT` |
 | Lost answer | A statement of a write runs and its answer is lost with the connection |
 | Node evidence | The target presents another certificate, the declared certificate has another name, the declared address leads to another node, the server offers no TLS, or the connection was made without it |
 | Library load | The library is loaded by the negotiation, by a statement of the extended protocol before it, by a negotiation in the extended protocol, through `session_preload_libraries` or through `shared_preload_libraries`; the first write then has to succeed |
 | Shared session | Five requests on one session with one negotiation, a second request while one runs, and the first writes after a checkpoint |
-| Roles and users | A privilege that the reader must not hold is granted, or one that it needs is revoked, between two reads of a session, and the current user of a session changes |
+| Roles and users | A privilege that the reader must not hold is granted, or one that it needs is revoked, between two reads of a session. The login of the reader joins a role that it may only switch to. The current user of a session changes, for a write also to a user with every privilege that the write needs |
+| Settings | The login or the environment of the client sets a date style, a client encoding, a time zone, a statement timeout or, for a reader, a default isolation level of its own |
+| Expired requests | Thirty writes wait behind one lock when their deadline passes, on the table that they write or on the catalog that their first statement needs. The server has to end all their backends |
 | Cancelled write | A write waits for a lock until its deadline, for a login whose `search_path` names other functions, types and operators first |
 | Cascading standby | A standby behind another standby is read. Its upstream is promoted before the read, once the read has proved its coverage, or while the read holds its row, and the operator designates the promoted node or does not |
 
@@ -1071,10 +1089,11 @@ The independent audit takes only the names of the cases from that plan. It
 reads from the server logs which backend ran which statement, and from the
 rows, `pg_xact_status` and the decoded COMMIT records what is committed. It
 requires that every `EXACT` ran as one transaction on one backend with the
-delivery of its token, that every state is true, that a released row was read
-on the leased backend and is the row that the write left, that no refused case
-was refused by the workload's check alone, and that each case is what its name
-says.
+delivery of its token, that the state of every write is true and is the one
+that follows from the statements in the log, that a released row was read on
+the leased backend and is the row that the write left, that every result names
+its backend and what the cycle decided, that no refused case was refused by the
+workload's check alone, and that each case is what its name says.
 
 Some disturbances do not show in the answers of the servers. The suite keeps
 them as limitation witnesses, and the audit reports them apart:
@@ -1082,16 +1101,21 @@ them as limitation witnesses, and the audit reports them apart:
 - The write reaches a backend without a transaction, commits there on its own,
   and its answer is lost: the client reports `NOT_COMMITTED`.
 - The client's armed transaction is left on its backend, and another client
-  that receives this backend commits it.
+  that receives this backend commits it: the client reports `NOT_COMMITTED`.
+  A `ROLLBACK` that another backend acknowledges for a transaction of its own
+  says as little about the armed one.
 - From the transaction ID on, or without the query of the transaction ID from
   `COMMIT` on, every statement runs in another transaction that armed the same
-  request.
+  request: the client reports `EXACT` with the token of that transaction.
+- `COMMIT` reaches a backend with a transaction of its own, which acknowledges
+  it, and the answer that delivers the token is lost: the client reports
+  `COMMITTED_NO_TOKEN`, and the armed transaction has not committed.
 - A standby that the operator did not designate is promoted with the same
   history as the designated one, and the reader follows it. The receipt client
   refuses the read only by its own check, and the application profile releases
   the row.
 
-The first three need an intermediary that exchanges backends below one
+All but the last one need an intermediary that exchanges backends below one
 connection. The direct adapter excludes it: its connection authenticates the
 server and ends in one backend process. An adapter for a route through a pooler
 would need other evidence for a write, and the cycle refuses a write of an
@@ -1181,8 +1205,10 @@ The sampler is off unless the client is given one. It starts after the
 outcome is decided and uses its own connections and login, so it cannot
 change the outcome and never runs between `COMMIT` and the first
 `take_commit_token()`. One worker with a bounded queue keeps it off the read
-path; a full queue skips the record and counts it. Connect, statement and TCP
-user timeouts and keepalives bound each sample, also on a lost peer.
+path; a full queue skips the record and counts it. The worker holds at most one
+connection to the writer and one to the reader at a time, and the client's
+`connection_limit` does not count them. Connect, statement and TCP user
+timeouts and keepalives bound each sample, also on a lost peer.
 
 The sampler reads the writer first, then the standby: the writer's flush
 position and the walsender of the standby, then the standby's received and
@@ -1294,10 +1320,18 @@ the network holds it, only the socket shutdown bounds the request.
 
 One thread of each client object watches the deadlines of all its sessions. It
 starts with the first operation, ends by itself after a second without one, and
-`close()` waits for it and for every cancel that still runs. The server learns
-within half a second that the client of a running statement has gone, from
-`client_connection_check_interval`, and ends the statement. A `COMMIT` that
-waits for a synchronous standby is not ended this way.
+`close()` waits for it and for every cancel that still runs. The server checks
+every half second whether the client of a running statement has gone
+(`client_connection_check_interval`) and then ends the statement. When the
+network does not deliver the end of the connection, `statement_timeout` ends
+the statement: after 65 seconds, or after one second on the connection of a
+cancel. Both settings are startup options, so they bound the first statement of
+a connection as well. Neither ends a `COMMIT` that waits for a synchronous
+standby.
+
+A request is refused with `UNSUPPORTED:ENVIRONMENT` when the variable
+`PGDATESTYLE` names another style than ISO. psycopg2 would then send a
+statement while it connects, and no deadline could end it.
 
 A capture reports the state of its write, also after the deadline, and
 never guesses it. `TIMEOUT` means that `COMMIT` was never sent and nothing
@@ -1324,8 +1358,9 @@ its reserve is left. `connection_limit`, 32 by default, bounds the connections
 to one target, writer sessions and cancels included; a session beyond it gets
 `REJECTED:CONNECTION_LIMIT`. Every bound is finite and counts the work of one
 client object. Other client objects, processes and applications are not
-counted. A client object belongs to the process that made it, and after a fork
-the child gets `REJECTED`.
+counted, and neither are the connections of the diagnostics sampler. A client
+object belongs to the process that made it, and after a fork the child gets
+`REJECTED`.
 
 Cases O1-D and O3-D run on a writer with one synchronous standby and one
 asynchronous standby for the reads. The client reaches the writer through
@@ -1350,7 +1385,8 @@ checks the case's condition: the wait that the server showed for `COMMIT`
 or the write, the relay's changes, the paused replay and the replayed lock.
 It requires the cancel warning in the writer's log for case `a`, no
 `COMMIT` for case `b`, and a committed write for cases `a`, `c` and `d`. It
-checks the `WAIT` time taken from the deadline and the number of records.
+checks the `WAIT` time taken from the deadline and the number of records, and
+whether each result says truly that it was decided before its deadline.
 Every `SATISFIED` read must end before its deadline, with the receipt of
 its own write in its snapshot, the released receipt and the `COMMIT`
 record of its transaction. The summary counts false `SATISFIED` results.

@@ -4,9 +4,11 @@ A reader acts on the names, options, limits and case names of these texts, so ea
 from the text and looks for them in the code, or the other way round."""
 
 import ast
+import os
 import re
 import sys
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -101,17 +103,50 @@ class Guide(unittest.TestCase):
         self.assertIn(f"a free block of {parts * constants('lineage_lab')['PORTS_PER_SEED']} loopback ports", self.text)
 
     def test_every_limitation_witness_is_described(self):
-        """Seven witnesses of three kinds on the write path, and one of a promotion."""
+        """Seven witnesses of four kinds on the write path, and one of a promotion."""
         self.assertEqual(set(plan.WITNESSES), {"witness-write-lost", "witness-other-commits", "witness-twin",
-                                               "witness-twin-without-id"})
+                                               "witness-twin-without-id", "witness-take-lost"})
+        self.assertEqual(7, sum(len(plan.witness_cases(caller)) for caller in plan.CALLERS))
         for words in ("commits there on its own, and its answer is lost",
                       "another client that receives this backend commits it",
                       "runs in another transaction that armed the same request",
                       "without the query of the transaction ID",
+                      "`COMMIT` reaches a backend with a transaction of its own, which acknowledges it, and the answer "
+                      "that delivers the token is lost",
                       "A standby that the operator did not designate is promoted with the same history"):
             self.assertIn(words, self.text)
         for name in ("lab/README.md", "docs/validation.md", "docs/architecture.md"):
             self.assertIn("imitation witness", read(name), name)
+
+    def test_the_groups_of_the_suite_are_described(self):
+        self.assertEqual(plan.EXPIRED, 30)
+        self.assertIn("Thirty writes wait behind one lock when their deadline passes", self.text)
+        self.assertEqual({*plan.LOGIN_SETTINGS, *plan.READER_SETTINGS},
+                         {"DateStyle", "client_encoding", "statement_timeout", "default_transaction_isolation"})
+        self.assertIn("a date style, a client encoding, a time zone, a statement timeout or, for a reader, a default "
+                      "isolation level", self.text)
+        self.assertEqual(plan.USERS["writer-user-able"], plan.EXACT)
+        self.assertIn("for a write also to a user with every privilege that the write needs", self.text)
+
+    def test_what_the_check_of_the_role_does_not_see(self):
+        self.assertEqual(plan.ROLES[plan.SWITCH], "SATISFIED")
+        roles = part(read("lab/README.md"), "The two logins cannot be one.", "## ")
+        for words in ("a role that the login may only switch to or administer", "an owner whose own privileges were "
+                      "revoked", "a view or a `SECURITY DEFINER` function that writes for the login"):
+            self.assertIn(words, roles)
+
+    def test_which_answers_carry_the_incarnation(self):
+        """Every other statement of a cycle is one that the guide names as without it."""
+        sql, = sb.load("contract_sql")
+        text = squeeze(read("lab/README.md"))
+        self.assertIn("The statement that checks the role, every observation and the protected read return the "
+                      "document as well", text)
+        self.assertIn("`arm`, the query of the transaction ID and the delivery of the token do not return the document",
+                      text)
+        for statement in (sql.ARM_SQL, sql.REPORT_ARM_SQL, sql.TRANSACTION_ID_SQL, sql.TAKE_SQL):
+            self.assertNotIn("txanchor.negotiate()", statement)
+        for statement in (sql.OBSERVE_SQL, sb.receipts.READER_ROLE_SQL, sb.receipts.ReceiptRead.statement):
+            self.assertIn("txanchor.negotiate()", statement)
 
     def test_both_moments_of_a_promotion_are_described(self):
         self.assertEqual(set(plan.MOMENTS), {"during", "at-release"})
@@ -130,6 +165,33 @@ class Bounds(unittest.TestCase):
                       f"`connection_limit`, {limits['CONNECTION_LIMIT']} by default"):
             self.assertIn(words, self.section)
         self.assertIn(f"at most {constants('request_bounds')['MAX_BUDGET_S']} seconds", self.section)
+
+    def test_the_limits_that_the_server_applies(self):
+        """They travel as startup options, so no statement of a connection runs without them."""
+        sql, client = sb.load("contract_sql", "direct_client")
+        for seconds, words in ((sql.STATEMENT_TIMEOUT_S, "after 65 seconds"),
+                               (client.CANCEL_LIMIT_S, "after one second on the connection of a cancel")):
+            self.assertIn(words, self.section)
+            options = sql.startup_options(seconds, isolation=False)
+            self.assertIn({"after 65 seconds": "statement_timeout=65s"}.get(words, "statement_timeout=1s"), options)
+            self.assertIn("client_connection_check_interval=500ms", options)
+        self.assertIn("checks every half second whether the client of a running statement has gone", self.section)
+
+    def test_a_date_style_that_the_client_refuses(self):
+        self.assertIn("`UNSUPPORTED:ENVIRONMENT` when the variable `PGDATESTYLE` names another style than ISO",
+                      self.section)
+        module, = sb.load("direct_client")
+        client = module.DirectClient("unused", user="writer", passfile="unused")
+        self.addCleanup(client.close)
+        with (unittest.mock.patch.dict(os.environ, PGDATESTYLE="German"),
+              self.assertRaises(module.Refusal) as refused, client.open("reader", deadline=module.Deadline(1))):
+            pass
+        self.assertEqual(("UNSUPPORTED", "ENVIRONMENT"), (refused.exception.outcome, refused.exception.reason))
+
+    def test_connections_that_no_bound_counts(self):
+        self.assertIn("neither are the connections of the diagnostics sampler", self.section)
+        self.assertIn("at most one connection to the writer and one to the reader at a time",
+                      part(read("lab/README.md"), "## Timeout cause record (O3)", "\n## "))
 
     def test_the_answers_that_a_caller_gets(self):
         module, = sb.load("direct_client")
@@ -222,7 +284,8 @@ class Plan(unittest.TestCase):
         table = squeeze(" ".join(self.rows))
         for words in ("Direct primary and physical standby", "Planned switchover", "Unplanned promotion",
                       "Selection among several standbys", "diverged and has reached a higher position",
-                      "An address that leads to another node", "at any step of a write or a read",
+                      "An address that leads to another node", "at each statement of a write, from `BEGIN` to the "
+                      "delivery of the token, and at each statement of a read",
                       "after the read and before its release", "A cascading standby"):
             self.assertIn(words, table)
 

@@ -52,8 +52,8 @@ For a read that needs to wait, use autocommit for the preliminary checks and the
 
 One module of the reference client holds the write sequence, the read sequence and every decision. Each caller registers its statements and reaches a backend only through that cycle. The parts around it have narrow interfaces, taken from the implementations that exist:
 
-- **Backend lease.** One verified backend for one cycle. It supplies evidence and carries statements. The cycle decides whether an answer comes from the leased backend, whether the generation of the declaration is still the same and whether the adapter may serve the operation.
-- **Transport adapter.** It knows how a statement travels and where it runs. It proves the node of the target before the first statement, and it knows whether the backend can have changed. The cycle does not know a driver, an address, a certificate, the text of a statement or the placement of a transaction. Only the direct adapter exists.
+- **Backend lease.** One verified backend for one cycle. It supplies evidence and carries statements. The cycle decides whether the backend is ready, whether its node is proved, whether an answer comes from the leased backend, whether the generation of the declaration is still the same and whether the adapter may serve the operation.
+- **Transport adapter.** It knows how a statement travels and where it runs. It names how the node of the target was proved before the first statement, and it knows whether the backend can have changed. The cycle accepts only the kinds of proof that it knows. The cycle does not know a driver, an address, a certificate, the text of a statement or the placement of a transaction. Only the direct adapter exists.
 - **Topology provider.** It names the writer, the readers, the history, the lineage incarnations and the generation that all of this belongs to. Only the operator's declaration exists.
 - **Bounds.** The deadline, the queue, the connection bound, the counters and the timeout record are outside the cycle. They can end a request and never decide `SATISFIED` or `EXACT`.
 
@@ -75,5 +75,6 @@ one verified synthetic receipt into the extension-owned table. It qualifies the
 target relation and pins `search_path` to `pg_catalog, pg_temp`. The reader role
 gets SELECT on the three receipt columns needed for the protected read, and it
 holds no function of the write protocol: the reference client asks for this in
-every read cycle and refuses a reader that does.
-Grant application DML privileges separately. [Role setup](../lab/README.md#direct-read-candidate)
+every read cycle and refuses a reader that does. The check answers for the
+current role and what it inherits, not for every way in which a login can write.
+Grant application DML privileges separately. [Role setup and the limits of the check](../lab/README.md#direct-read-candidate)

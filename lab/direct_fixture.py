@@ -96,6 +96,10 @@ class ProtocolFixture(Fixture):
         self.client = TracedClient(AuthorityFile(self.document, operator_uid=os.getuid()),
                                    user=PROBE_USER, reader_user=READER_USER, passfile=self.passfile)
 
+    def secrets(self):
+        """The passwords of this run, which no evidence may contain."""
+        return list(self.passwords.values())
+
     def init_writer(self, name):
         node = super().init_writer(name)
         with node.connection() as conn:

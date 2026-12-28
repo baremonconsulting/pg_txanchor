@@ -150,9 +150,12 @@ class ApplicationClient:
 
     @contextmanager
     def open(self, label=None, *, writer=False, deadline=None):
-        client = self._writer if writer else self._reader
-        with client.open(label, writer=writer, deadline=deadline) as session:
-            yield _ApplicationSession(client, session, self._issuer)
+        with (self._writer if writer else self._reader).open(label, writer=writer, deadline=deadline) as session:
+            yield self.on(session)
+
+    def on(self, session):
+        """The fixed operations of this profile on a session that one of its clients has opened."""
+        return _ApplicationSession(session, self._issuer)
 
     def capture_once(self, request, operation, key, value=None, *, deadline):
         """One write from its arrival to its result.  A refusal before the session exists is a result
@@ -189,8 +192,8 @@ def _rows(done):
 class _ApplicationSession:
     # Composition exposes only the fixed application operations. The receipt
     # methods of the underlying laboratory session do not belong to this lease.
-    def __init__(self, client, session, issuer):
-        self._client, self._session, self._issuer = client, session, issuer
+    def __init__(self, session, issuer):
+        self._client, self._session, self._issuer = session._client, session, issuer
 
     def capture(self, request, operation, key, value=None, *, deadline=None):
         try:

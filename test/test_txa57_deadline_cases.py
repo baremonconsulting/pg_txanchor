@@ -3,8 +3,6 @@ procedure, a hook runs before its phase is traced (so the relay is held before C
 sent and its time is earlier than the phase's), and the sampler of the capture's backend
 keeps each change of its wait once and acts once on the awaited wait."""
 
-import importlib
-import importlib.util
 import pathlib
 import sys
 import threading
@@ -16,9 +14,11 @@ sys.path.insert(0, str(ROOT / "test"))
 from test_txa27_overload import load_driver  # noqa: E402  (the psycopg2 stand-in loader)
 
 driver = load_driver("direct_deadline_cases")
-audit_spec = importlib.util.spec_from_file_location("audit_deadline", ROOT / "lab" / "audit_deadline.py")
-audit_module = importlib.util.module_from_spec(audit_spec)
-audit_spec.loader.exec_module(audit_module)
+sys.path.insert(0, str(ROOT / "lab"))
+try:
+    import audit_deadline as audit_module
+finally:
+    sys.path.remove(str(ROOT / "lab"))
 
 
 class PlanTests(unittest.TestCase):

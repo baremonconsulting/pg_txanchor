@@ -5,7 +5,10 @@ observer's own samples (superuser connections, writer first), not from the recor
 and checks that the record agrees, that its positions lie between the observer's
 samples, that the outcome is the same with and without diagnostics, and, from the
 server logs, that diagnostics ran only their own read-only statements on their own
-connections and never between a COMMIT and its take.
+connections and never between a COMMIT and its take.  One run goes through one caller of
+the client, the receipt workload or the application profile; the result of every read has
+to follow from the outcome of the cycle, and the state of every write has to agree with
+what the writer holds (audit_core.py).
 
 Incomplete evidence or a condition the lab did not hold is BLOCKED; evidence that
 contradicts the contract is FAIL.  An unexpected outcome or record class counts against
@@ -19,9 +22,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import timeout_record
+from audit_core import own_write_findings, read_findings, write_findings
 
 APPLICATION = "txa28-diagnostics"
 CLIENT_APPLICATION = "txa4-direct"
+# The write of each caller as the server logs it.
+WRITES = {"receipt": "SELECT txanchor.capture_write(", "application": "INSERT INTO txa23.orders("}
 
 # The plan: the class the lab induces, the class each diagnostics arm must record and
 # the arms that run.  "broken" diagnostics cannot log in; "off" has no diagnostics.
@@ -44,7 +50,7 @@ PLAN = {
 PRIVILEGES = dict(monitor="monitor", basic="basic", broken=None)
 CHECKS = ("evidence", "settings", "outcomes", "same_outcome", "records", "record_valid", "condition",
           "record_class", "privileges", "bounds", "exact_target_flushed", "content", "statements",
-          "separate_sessions", "commit_take", "off_silent", "writes")
+          "separate_sessions", "commit_take", "off_silent", "writes", "core")
 
 LINE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}) UTC \[(\d+)\] \[([^\]]*)\] ([A-Z]+):  (.*)$")
 
@@ -129,6 +135,10 @@ class Audit:
         if plan is None or runs is None or settings is None or sql is None or None in logs.values():
             self.problem("evidence", "BLOCKED", "missing plan, runs, settings, diagnostic statements or logs")
             return self.result(plan, runs or [], records)
+        self.write = WRITES.get(plan.get("caller"))
+        if self.write is None:
+            self.problem("evidence", "FAIL", f"unknown caller {plan.get('caller')}")
+            return self.result(plan, runs, records)
         self.check_plan(plan, runs)
         self.check_settings(settings)
         by_request = {}
@@ -191,8 +201,10 @@ class Audit:
             self.problem("outcomes", "FAIL", f"{label}: SATISFIED, but the standby replayed the target only later")
         if case != "p-no-stall" and run.get("wait_status") != "timeout":
             self.problem("outcomes", status, f"{label}: the wait ended with {run.get('wait_status')!r}")
-        if plan.get("target") != "lsn" and held:
-            outcomes.setdefault((case, run["rep"]), {})[arm] = run["outcome"]
+        if plan.get("target") != "lsn":
+            self.check_core(label, run)
+            if held:
+                outcomes.setdefault((case, run["rep"]), {})[arm] = run["outcome"]
         # A record is due for a read that timed out with diagnostics on, and for nothing else.
         due = arm != "off" and case != "p-no-stall" and run["outcome"] == "TIMEOUT"
         stats = run.get("stats")
@@ -225,6 +237,14 @@ class Audit:
         if privileges != {PRIVILEGES[arm]}:
             self.problem("privileges", "FAIL", f"{label}: sample privileges {sorted(map(str, privileges))}")
         self.check_bounds(label, run, rec, pre, post)
+
+    def check_core(self, label, run):
+        """The result follows from the cycle, and the row that went out is the request's own."""
+        found = read_findings(run) + write_findings(run["write"], run["effects"])
+        if run["outcome"] == "SATISFIED":
+            found += own_write_findings(run, run["effects"], run["xid"])
+        for code, detail in found:
+            self.problem("core", "FAIL", f"{label}: {code}: {detail}")
 
     def check_condition(self, label, plan, target, before, timeout, pre, post):
         """Whether the observer saw the condition the lab induced; reported when not.
@@ -310,7 +330,7 @@ class Audit:
                     self.problem("statements", "BLOCKED", f"{run['request']}: no logged diagnostic statement on {node}")
         self.check_commit_take(logs["writer"])
         captures = sum(1 for entry in logs["writer"] if entry["app"] == CLIENT_APPLICATION
-                       and entry["text"].startswith("SELECT txanchor.capture_write("))
+                       and entry["text"].startswith(self.write))
         planned = sum(run.get("captures", 0) for run in runs)
         if captures != planned:
             self.problem("writes", "FAIL", f"{captures} logged capture writes, {planned} planned")
@@ -322,7 +342,7 @@ class Audit:
                 by_pid.setdefault(entry["pid"], []).append(entry)
         # Capture sessions only: a read session also ends its snapshot with COMMIT.
         by_pid = {pid: sequence for pid, sequence in by_pid.items()
-                  if any(entry["text"].startswith("SELECT txanchor.capture_write(") for entry in sequence)}
+                  if any(entry["text"].startswith(self.write) for entry in sequence)}
         windows = []
         for pid, sequence in by_pid.items():
             for index, entry in enumerate(sequence):

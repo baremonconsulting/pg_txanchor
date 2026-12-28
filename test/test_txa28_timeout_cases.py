@@ -81,31 +81,39 @@ class ReadTests(unittest.TestCase):
         lab, labels = cases.O3.__new__(cases.O3), []
         lab.observe = lambda label: labels.append(label) or dict(label=label)
         lab.arms, lab.reader, lab.forbidden = dict(off=None), types.SimpleNamespace(name="reader"), list
-        session = types.SimpleNamespace(handler=None, _identity=(1, 5, 4242, None, True))
+        lab.watch = "writer"
+        session = types.SimpleNamespace(handler=None, _identity=(1, 5, 4242, None, True), trace=[dict(phase="replay")])
 
-        def protected_read(request, token, wait_ms):
+        def read(leased, request, captured, wait_ms):
+            self.assertEqual((session, "r1", "captured"), (leased, request, captured))
             if waits:
                 session.handler(session, "wait_finished", dict(status="timeout"))
-                return types.SimpleNamespace(outcome="TIMEOUT")
-            return types.SimpleNamespace(outcome="SATISFIED")
+            outcome = "TIMEOUT" if waits else "SATISFIED"
+            return types.SimpleNamespace(outcome=outcome, envelope=types.SimpleNamespace(
+                core=outcome, reason=None, in_time=True, binding="issuing-lineage", state=None, warnings=()))
 
-        session.protected_read = protected_read
-        lab.fixture = types.SimpleNamespace(client=types.SimpleNamespace(
-            diagnostics=None, open=lambda name: contextlib.nullcontext(session)))
+        lab.caller = types.SimpleNamespace(
+            read=read, returned=lambda result: None if waits else ["r1", "op-r1", 7],
+            effects=lambda connection, request: [dict(value=["r1", "op-r1", 7], xid="7")],
+            client=types.SimpleNamespace(diagnostics=None, open=lambda name: contextlib.nullcontext(session)))
         return lab, labels
 
     def test_a_read_without_a_wait_is_observed_before_and_after(self):
         # Without these samples a read that skipped its wait would leave the audit nothing
         # to judge it by.
         lab, labels = self.lab(waits=False)
-        entry = lab.read("r1", "token", "off")
+        entry = lab.read("r1", "captured", "off")
         self.assertEqual(["before_read", "post_sample"], labels)
         self.assertEqual(["before_read", "post_sample"], [item["label"] for item in entry["observations"]])
         self.assertIsNone(entry["wait_status"])
+        # What the audit compares: the decision of the cycle, the value and the writer's own row.
+        self.assertEqual(("SATISFIED", ["r1", "op-r1", 7], [dict(value=["r1", "op-r1", 7], xid="7")]),
+                         (entry["core"], entry["value"], entry["effects"]))
+        self.assertEqual([dict(phase="replay")], entry["trace"])
 
     def test_a_read_that_timed_out_is_observed_at_the_timeout(self):
         lab, labels = self.lab(waits=True)
-        entry = lab.read("r1", "token", "off")
+        entry = lab.read("r1", "captured", "off")
         self.assertEqual(["before_read", "at_timeout", "post_sample"], labels)
         self.assertEqual("timeout", entry["wait_status"])
 
@@ -118,7 +126,7 @@ class LoginTests(unittest.TestCase):
         node = types.SimpleNamespace(connection=lambda: contextlib.nullcontext(Connection("writer", log, [])))
         fixture = cases.TimeoutFixture.__new__(cases.TimeoutFixture)
         fixture.diag_password = fixture.basic_password = "x"
-        with mock.patch.object(cases.ProtocolFixture, "init_writer", lambda self, name: node):
+        with mock.patch.object(cases.ApplicationFixture, "init_writer", lambda self, name: node):
             cases.TimeoutFixture.init_writer(fixture, "writer")
         return [" ".join(sql.split()) for _, sql in log]
 
@@ -139,7 +147,7 @@ class LoginTests(unittest.TestCase):
             data = pathlib.Path(root)
             (data / "pg_hba.conf").write_text("host all all 127.0.0.1/32 reject\n")
             fixture = cases.TimeoutFixture.__new__(cases.TimeoutFixture)
-            with mock.patch.object(cases.ProtocolFixture, "start", lambda self, node: None):
+            with mock.patch.object(cases.ApplicationFixture, "start", lambda self, node: None):
                 cases.TimeoutFixture.start(fixture, types.SimpleNamespace(data=data))
             rules = (data / "pg_hba.conf").read_text().splitlines()
         for user in ("txa28_diag", "txa28_basic"):
@@ -151,6 +159,7 @@ class LoginTests(unittest.TestCase):
             fixture = types.SimpleNamespace(
                 evidence=types.SimpleNamespace(path=pathlib.Path(root)),
                 client=types.SimpleNamespace(authority_file=None), passfile=pathlib.Path("/run/client.pass"),
+                app_passfile=pathlib.Path("/run/application.pass"),
                 diag_passfile=pathlib.Path("/run/diag.pass"), basic_passfile=pathlib.Path("/run/basic.pass"),
                 broken_passfile=pathlib.Path("/run/broken.pass"))
             lab = cases.O3(fixture, None, types.SimpleNamespace(name="reader"), None)

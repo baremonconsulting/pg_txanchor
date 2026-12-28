@@ -133,7 +133,7 @@ class OneRequestTests(unittest.TestCase):
         backend = Backend(writer=writer)
         session, _ = opened(self, backend)
         backend.statements()
-        facade = sb.application._ApplicationSession(session._client, session, "issuer")
+        facade = sb.application._ApplicationSession(session, "issuer")
         entered, release, results = threading.Event(), threading.Event(), []
 
         def block(params):

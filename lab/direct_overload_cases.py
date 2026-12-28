@@ -1,8 +1,9 @@
 """TXA-27, scenario O2: protected reads under open-loop arrivals while replay on the
 standby is paused or slowed.
 
-The laboratory plays an application in front of the unchanged reference client.  Each
-arrival of a seeded Poisson schedule captures one write on the writer with a connection
+The laboratory plays an application in front of the reference client.  One run sends every
+request through one caller of the client, the receipt workload or the application profile
+(callers.py).  Each arrival of a seeded Poisson schedule captures one write on the writer with a connection
 of its own, closes it as soon as it has the token, and then asks for a protected read of
 that write on the standby.  The read passes an admission gate first (lab/admission_gate.py):
 at most `limit` reads hold a standby connection at a time, at most `queue_limit` wait in
@@ -22,6 +23,9 @@ without the limits on active waits and the queue.  "no-gate" also reads without 
 with a longer budget, until the standby runs out of connections.  "writer-held" keeps the
 writer connection until its read ends.
 
+The client has limits of its own.  In these arms they are set so high (MAX_INFLIGHT) that no
+request can reach them, and only the application's gate counts.
+
 TXA-57 (O2-D) repeats "paused", "slow-over" and "unbounded" with the arrivals, stall and
 budget of TXA-27 (plan_deadline()), but the limits are the reference client's own
 (DirectClient read_limit and read_queue) and one Deadline per request starts when the
@@ -37,6 +41,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from dataclasses import asdict
 from datetime import datetime
 
 import psycopg2
@@ -44,17 +49,21 @@ import psycopg2.extensions
 
 from admission_gate import AdmissionGate
 from audit_overload import audit
+from callers import CALLERS, decided
 from capture_boundaries import configure
 from capture_oracle import lsn_text, query, require, value
+from contract_sql import MAX_WAIT_MS
 from direct_authority import Refusal
-from direct_client import MAX_WAIT_MS, Deadline, DirectClient
-from direct_fixture import PROBE_USER, TracedSession
+from direct_fixture import TracedClient, TracedSession
 from lineage import Observation, parse_lsn
+from request_bounds import Deadline
 
 BYSTANDER = "txa27_bystander"
 MONITOR_S = 0.1
 BYSTANDER_S = 0.5
 MAX_INFLIGHT = 512
+# Limits of the reference client that MAX_INFLIGHT requests cannot reach.
+UNREACHED = dict(read_limit=MAX_INFLIGHT, read_queue=0, connection_limit=2 * MAX_INFLIGHT)
 SETTLE_LIMIT_S = 60
 STANDBY_SETTINGS = dict(max_standby_streaming_delay="120s", max_standby_archive_delay="30s",
                         wal_receiver_status_interval="1s", recovery_min_apply_delay="0")
@@ -79,7 +88,7 @@ WRITER_SAMPLE_SQL = """
            count(*) FILTER (WHERE a.backend_type = 'client backend')
     FROM pg_catalog.pg_stat_activity a
 """
-PROBE_BACKENDS_SQL = "SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE usename = %s"
+CLIENT_BACKENDS_SQL = "SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE usename = ANY(%s)"
 COMMITS_SQL = """
     SELECT xid::text, start_lsn::text, end_lsn::text
     FROM public.pg_get_wal_records_info(%s, pg_catalog.pg_current_wal_flush_lsn())
@@ -149,11 +158,14 @@ def _compact(details):
         if isinstance(item, Observation):
             out[key] = dict(completed=lsn_text(item.completed.end), completed_tli=item.completed.tli,
                             started=lsn_text(item.started.end), started_tli=item.started.tli,
-                            backend=item.backend, recovery=item.recovery, endpoint=item.endpoint)
+                            backend=item.backend, incarnation=asdict(item.incarnation), recovery=item.recovery,
+                            endpoint=item.endpoint)
         elif isinstance(item, datetime):
             out[key] = item.isoformat()
         elif key == "receipts" and isinstance(item, dict):
             out[key] = {name: list(row) for name, row in item.items()}
+        elif key == "rows":
+            out[key] = [list(row) for row in item]
         elif item is None or isinstance(item, (str, int, float, bool)):
             out[key] = item
         else:
@@ -164,32 +176,28 @@ def _compact(details):
 class TimedSession(TracedSession):
     """The traced session with the monotonic time of every phase, relative to the arm's start."""
 
-    def __init__(self, t0, *args, **kwargs):
-        self._t0 = t0
-        super().__init__(*args, **kwargs)
+    def __init__(self, client, *args):
+        self._t0 = client.t0
+        super().__init__(client, *args)
 
     def _phase(self, name, **details):
         self.trace.append(dict(phase=name, t=round(time.monotonic() - self._t0, 6), **_compact(details)))
 
-    def _wait(self, end, timeout):
-        self._phase("wait_started", target=lsn_text(end), timeout_ms=timeout)
-        super()._wait(end, timeout)
 
+class TimedClient(TracedClient):
+    session_class = TimedSession
 
-class TimedClient(DirectClient):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.t0 = time.monotonic()
-
-    def _new_session(self, connection, endpoint, declaration, writer):
-        return TimedSession(self.t0, self.authority_file, connection, endpoint, declaration, writer)
 
 
 class Runner:
     """One request of the application: capture, release the writer, pass the gate, read."""
 
-    def __init__(self, client, gate, *, reader, budget_s, reserve_s, hold_writer, t0, clock=time.monotonic):
-        self.client = client
+    def __init__(self, caller, gate, *, reader, budget_s, reserve_s, hold_writer, t0, clock=time.monotonic):
+        self.caller = caller
+        self.client = caller.client
         self.gate = gate
         self.reader = reader
         self.budget_s = budget_s
@@ -211,32 +219,45 @@ class Runner:
                 record["outcome"] = "HARNESS_ERROR"
         return record
 
+    def _capture(self, record, writer):
+        """The write of the request.  Its result carries the dependency of the read, or there is no read."""
+        record["writer_pid"] = writer._identity[2]
+        captured = self.caller.capture(writer, record["request"])
+        record["captured"] = self._now()
+        record.update(capture=captured.outcome, write=decided(captured), token=self.caller.token(captured),
+                      write_trace=list(writer.trace))
+        record["xid"] = next((phase.get("xid") for phase in writer.trace
+                              if phase.get("phase") == "before_commit"), None)
+        if captured.outcome != "EXACT":
+            record["outcome"] = "NO_TOKEN"
+        return captured
+
+    def _answer(self, record, session, captured, wait_ms):
+        """The read in its open session, and what came back."""
+        record["opened"] = self._now()
+        record["reader_pid"] = session._identity[2]
+        result = self.caller.read(session, record["request"], captured, wait_ms=wait_ms)
+        record["released"] = record["finished"] = self._now()
+        record.update(decided(result), outcome=result.outcome, value=self.caller.returned(result),
+                      read_trace=list(session.trace))
+
     def _run(self, record):
-        request = record["request"]
+        captured = None
         record["writer_opened"] = self._now()
         try:
             with self.client.open(writer=True) as writer:
-                record["writer_pid"] = writer._identity[2]
-                result = writer.capture(request, f"op-{request}")
-                record["captured"] = self._now()
-                record["capture"] = result.outcome
-                record["token"] = result.token
-                record["write_trace"] = list(writer.trace)
-                record["xid"] = next((phase.get("xid") for phase in writer.trace
-                                      if phase.get("phase") == "before_take"), None)
-                if result.outcome != "EXACT":
-                    record["outcome"] = "NO_TOKEN"
-                elif self.hold_writer:
-                    self._read(record, result.token)
+                captured = self._capture(record, writer)
+                if self.hold_writer and record["outcome"] is None:
+                    self._read(record, captured)
         except Refusal as error:
             record["capture"] = error.outcome
             record["outcome"] = "NO_TOKEN"
         finally:
             record["writer_closed"] = self._now()
         if record["outcome"] is None:
-            self._read(record, record["token"])
+            self._read(record, captured)
 
-    def _read(self, record, token):
+    def _read(self, record, captured):
         request = record["request"]
         submitted = self._clock()
         record["submitted"] = round(submitted - self.t0, 6)
@@ -259,13 +280,7 @@ class Runner:
             record["wait_ms"] = wait_ms
             try:
                 with self.client.open(self.reader) as session:
-                    record["opened"] = self._now()
-                    record["reader_pid"] = session._identity[2]
-                    result = session.protected_read(request, token, wait_ms=wait_ms)
-                    record["released"] = record["finished"] = self._now()
-                    record["outcome"] = result.outcome
-                    record["receipt"] = list(result.receipt) if result.receipt else None
-                    record["read_trace"] = list(session.trace)
+                    self._answer(record, session, captured, wait_ms)
                 record["closed"] = self._now()
             except Refusal as error:
                 record["finished"] = self._now()
@@ -317,29 +332,22 @@ class DeadlineRunner(Runner):
 
     def _run(self, record):
         request = record["request"]
-        deadline = Deadline(self.budget_s, clock=self._clock)
+        captured, deadline = None, Deadline(self.budget_s, clock=self._clock)
         record["deadline_at"] = round(deadline.at - self.t0, 6)
         record["writer_opened"] = self._now()
         try:
             with self.client.open(writer=True, deadline=deadline) as writer:
-                record["writer_pid"] = writer._identity[2]
-                result = writer.capture(request, f"op-{request}")
-                record["captured"] = self._now()
-                record.update(capture=result.outcome, capture_expired=result.expired, token=result.token,
-                              write_trace=list(writer.trace))
-                record["xid"] = next((phase.get("xid") for phase in writer.trace
-                                      if phase.get("phase") == "before_take"), None)
-                if result.outcome != "EXACT":
-                    record["outcome"] = "NO_TOKEN"
+                captured = self._capture(record, writer)
+                record["capture_expired"] = captured.expired
         except Refusal as error:
             record["capture"] = error.outcome
             record["outcome"] = "NO_TOKEN"
         finally:
             record["writer_closed"] = self._now()
         if record["outcome"] is None:
-            self._read_by_deadline(record, record["token"], deadline)
+            self._read_by_deadline(record, captured, deadline)
 
-    def _read_by_deadline(self, record, token, deadline):
+    def _read_by_deadline(self, record, captured, deadline):
         request = record["request"]
         record["submitted"] = self._now()
         record["wait_ms"] = MAX_WAIT_MS
@@ -347,13 +355,7 @@ class DeadlineRunner(Runner):
             self.gate.current.request = request
         try:
             with self.client.open(self.reader, deadline=deadline) as session:
-                record["opened"] = self._now()
-                record["reader_pid"] = session._identity[2]
-                result = session.protected_read(request, token, wait_ms=MAX_WAIT_MS)
-                record["released"] = record["finished"] = self._now()
-                record["outcome"] = result.outcome
-                record["receipt"] = list(result.receipt) if result.receipt else None
-                record["read_trace"] = list(session.trace)
+                self._answer(record, session, captured, MAX_WAIT_MS)
             record["closed"] = self._now()
         except Refusal as error:
             record["finished"] = self._now()
@@ -398,11 +400,11 @@ class Sampler(threading.Thread):
 
     def sample(self):
         stamp, replay, receive, pause, pids, waiting, clients = query(
-            self.lab.monitor_reader, READER_SAMPLE_SQL, PROBE_USER, PROBE_USER)[0]
+            self.lab.monitor_reader, READER_SAMPLE_SQL, self.lab.caller.reader_user, self.lab.caller.reader_user)[0]
         self.samples.append(dict(node="reader", t=round(time.monotonic() - self.t0, 6), server=stamp.isoformat(),
                                  replay=replay, receive=receive, pause=pause, pids=list(pids),
                                  waiting=list(waiting), clients=clients))
-        stamp, flush, pids, clients = query(self.lab.monitor_writer, WRITER_SAMPLE_SQL, PROBE_USER)[0]
+        stamp, flush, pids, clients = query(self.lab.monitor_writer, WRITER_SAMPLE_SQL, self.lab.caller.user)[0]
         self.samples.append(dict(node="writer", t=round(time.monotonic() - self.t0, 6), server=stamp.isoformat(),
                                  flush=flush, pids=list(pids), clients=clients))
 
@@ -439,12 +441,12 @@ def topology(fixture):
 
 
 class O2:
-    def __init__(self, fixture, writer, reader):
+    def __init__(self, fixture, writer, reader, caller="receipt"):
         self.fixture = fixture
         self.evidence = fixture.evidence
         self.writer = writer
         self.reader = reader
-        self.client = TimedClient(fixture.client.authority_file, user=PROBE_USER, passfile=fixture.passfile)
+        self.caller = CALLERS[caller](fixture, TimedClient)
 
     def __enter__(self):
         self.stack = ExitStack()
@@ -486,14 +488,15 @@ class O2:
                          f"recovery_min_apply_delay {delay_ms} ms")
 
     def settle(self):
-        """Replay running without delay, caught up with the writer, and no probe connection left."""
+        """Replay running without delay, caught up with the writer, and no client connection left."""
         if self.pause_state() != "not paused":
             self.resume()
         target = parse_lsn(value(self.watch, "SELECT pg_catalog.pg_current_wal_flush_lsn()::text"))
         self.await_state(lambda: parse_lsn(value(self.control, "SELECT pg_catalog.pg_last_wal_replay_lsn()::text"))
                          >= target, "the writer's flushed WAL")
+        logins = [self.caller.user, self.caller.reader_user]
         for conn in (self.watch, self.control):
-            self.await_state(lambda: value(conn, PROBE_BACKENDS_SQL, PROBE_USER) == 0, "no probe connections")
+            self.await_state(lambda: value(conn, CLIENT_BACKENDS_SQL, logins) == 0, "no client connections")
 
     def control_stall(self, arm, t0, marks, failures):
         """Pause replay at stall_from_s and resume it at stall_to_s, relative to t0."""
@@ -522,19 +525,22 @@ class O2:
         settings = dict(reader=self.reader.name, budget_s=arm["budget_s"], reserve_s=arm["reserve_s"],
                         hold_writer=arm["hold_writer"])
         if arm.get("admission") == "client":
-            # TXA-57: the client's own limits, a client of the arm's own.
-            client = TimedClient(self.fixture.client.authority_file, user=PROBE_USER, passfile=self.fixture.passfile,
-                                 read_limit=arm["limit"], read_queue=arm["queue_limit"],
-                                 read_reserve_s=arm["reserve_s"], admission_log=True)
-            gate = NamedGate(client.admission) if client.admission is not None else None
-            client.admission = gate
+            # TXA-57: the client's own limits.  The control has limits that no request can reach, and
+            # no gate that the driver would log.
+            limits = (UNREACHED if arm["limit"] is None else
+                      dict(read_limit=arm["limit"], read_queue=arm["queue_limit"], admission_log=True))
+            self.caller.renew(read_reserve_s=arm["reserve_s"], **limits)
+            gate = None if arm["limit"] is None else NamedGate(self.caller.client.admission)
+            if gate is not None:
+                self.caller.client.admission = gate
             make_runner = DeadlineRunner
         else:
-            client, gate, make_runner = self.client, AdmissionGate(limit=arm["limit"], queue_limit=arm["queue_limit"]), Runner
+            self.caller.renew(**UNREACHED)
+            gate, make_runner = AdmissionGate(limit=arm["limit"], queue_limit=arm["queue_limit"]), Runner
         t0 = time.monotonic()
         wall0 = time.time()
-        client.t0 = t0
-        runner = make_runner(client, gate, t0=t0, **settings)
+        self.caller.client.t0 = t0
+        runner = make_runner(self.caller, gate, t0=t0, **settings)
         sampler = Sampler(self, t0)
         sampler.start()
         marks, failures = [], []
@@ -567,7 +573,9 @@ class O2:
                                                                 for event in (gate.events if gate else [])]))
             self.evidence.save("o2-samples", dict(tag=tag, samples=sampler.samples, bystander=sampler.bystander))
             for record in records:
-                self.evidence.save("o2-requests", dict(record, tag=tag))
+                # What the writer holds for each request, read apart from the client.
+                self.evidence.save("o2-requests", dict(
+                    record, tag=tag, effects=self.caller.effects(self.watch, record["request"])))
         after = self.settings()
         commits = [list(row) for row in query(self.watch, COMMITS_SQL, start_lsn)]
         self.evidence.save("o2-arms", dict(
@@ -582,17 +590,17 @@ class O2:
             name: sum(str(r["outcome"]) == name for r in records) for name in sorted({str(r["outcome"]) for r in records})}))
 
 
-def o2(fixture, *, repeat, arms=None, deadline=False):
+def o2(fixture, *, repeat, arms=None, deadline=False, caller="receipt"):
     """Run the chosen arms of the plan repeat times and return the audit of the evidence.
     With deadline, the plan is TXA-57's O2-D (plan_deadline())."""
     writer, reader = topology(fixture)
     chosen = [arm for arm in (plan_deadline() if deadline else plan()) if arms is None or arm["name"] in arms]
     require(chosen, "no arm chosen")
-    settings = dict(repeat=repeat, plan=chosen, monitor_s=MONITOR_S, bystander_s=BYSTANDER_S,
+    settings = dict(repeat=repeat, plan=chosen, caller=caller, monitor_s=MONITOR_S, bystander_s=BYSTANDER_S,
                     max_inflight=MAX_INFLIGHT, standby_settings=STANDBY_SETTINGS,
                     libpq=psycopg2.extensions.libpq_version(), psycopg2=psycopg2.__version__)
     (fixture.evidence.path / "o2-plan.json").write_text(json.dumps(settings, indent=2, sort_keys=True) + "\n")
-    with O2(fixture, writer, reader) as lab:
+    with O2(fixture, writer, reader, caller) as lab:
         for repetition in range(1, repeat + 1):
             for arm in chosen:
                 lab.run_arm(arm, repetition)

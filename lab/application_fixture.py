@@ -31,13 +31,16 @@ class ApplicationFixture(ProtocolFixture):
             for role, password in self.app_passwords.items():
                 stream.write(f"*:*:*:{role}:{password}\n")
         authority = AuthorityFile(self.document, operator_uid=os.getuid())
-        clients = [TracedClient(authority, user=role, passfile=self.app_passfile)
+        clients = [TracedClient(authority, user=role, passfile=self.app_passfile, unbound_tokens=False)
                    for role in (APP_WRITER, APP_READER)]
         self.app_client = ApplicationClient(*clients)
         self.writes = []
         self.writes_lock = Lock()
         # The operator's lineage incarnations, by writer and timeline.
         self.incarnations = {}
+
+    def secrets(self):
+        return [*super().secrets(), *self.app_passwords.values()]
 
     def declare(self, authority, writer, readers, *, other=()):
         """Declare a writer with one lineage incarnation for every timeline of its history.

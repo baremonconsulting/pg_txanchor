@@ -34,7 +34,7 @@ class Caller:
         self.write_sql = sb.receipts.WRITE_SQL if name == "receipt" else sb.application.WRITE_SQL["insert"]
 
     def facade(self, session):
-        return sb.application._ApplicationSession(session._client, session, "issuer")
+        return sb.application._ApplicationSession(session, "issuer")
 
     def dependency(self, issued=sb.LINEAGE[2], token=DEPENDENCY):
         return sb.application._Dependency(token, "issuer", issued)

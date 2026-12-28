@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Independent audit of the evidence of TXA-27, scenario O2.
 
-The audit reads only the evidence files of a run; it imports nothing from the driver.  It
+The audit reads only the evidence files of a run; it imports nothing from the driver.  One run
+goes through one caller of the client, the receipt workload or the application profile.  The audit
 regenerates every arrival schedule from its seed, replays the admission gate's event log,
 and compares the client's records with the servers' own samples, with the COMMIT records
-found by pg_walinspect on the writer and with the server logs.
+found by pg_walinspect on the writer, with the rows that the writer holds for each request and
+with the server logs.  The result of every read has to follow from the outcome of the cycle, and
+the state of every write has to agree with the writer (audit_core.py).
 
 Every arm is checked by every check.  A bounded arm passes only without findings.  A
 control arm must produce findings of exactly the codes listed in CONTROL_FAILURES, at
@@ -30,6 +33,9 @@ import re
 from datetime import datetime
 from pathlib import Path
 
+from audit_core import own_write_findings, read_findings, write_findings
+
+CALLERS = ("receipt", "application")
 LINGER_S = 0.5          # a backend may outlive its client's close by this much
 LAG_MAX_S = 0.25        # the latest start of a request after its scheduled arrival
 LAG_P99_S = 0.05
@@ -48,7 +54,8 @@ CONTROL_FAILURES = {
                 "refused-connections", "bystander", "server-log"},
     "writer-held": {"writer-held", "writer-backend-beyond-capture"},
     "unbounded": {"gate-over-limit", "server-waits-over-limit", "server-backends-over-limit"},
-    # Without the client's limits there is no gate to log: only the servers see the excess.
+    # The client's limits are out of reach here, and its gate is not logged: only the servers see
+    # the excess.
     "deadline-unbounded": {"server-waits-over-limit", "server-backends-over-limit"},
 }
 # Every arm of the driver's plan.  Only a run of all of them, the controls included, can PASS;
@@ -375,13 +382,13 @@ class Arm:
             if record["outcome"] != "SATISFIED":
                 continue
             name = record["request"]
-            snapshot = phase(record, "snapshot")
-            receipt = (snapshot or {}).get("receipts", {}).get(name)
-            if receipt is None or int(receipt[2]) != record.get("xid") or receipt[0] != name:
-                self.find("false-satisfied", f"{name}: receipt {receipt} for XID {record.get('xid')}")
+            snapshot = phase(record, "snapshot") or phase(record, "application_snapshot")
+            unlike = own_write_findings(dict(record, trace=record.get("read_trace")), record.get("effects") or [],
+                                        record.get("xid"))
+            for code, detail in unlike:
+                self.find(code, f"{name}: {detail}")
+            if snapshot is None:
                 continue
-            if record.get("receipt") != receipt:
-                self.find("false-satisfied", f"{name}: released {record.get('receipt')}, snapshot had {receipt}")
             end = self.commit_end(record)
             if end is None:
                 self.find("false-satisfied", f"{name}: no COMMIT record for XID {record.get('xid')}")
@@ -397,6 +404,20 @@ class Arm:
             if observation.get("completed_tli") != self.timeline or observation.get("endpoint") != self.meta.get("reader", "reader"):
                 self.find("false-satisfied", f"{name}: released from {observation.get('endpoint')} "
                                              f"on timeline {observation.get('completed_tli')}")
+
+    def check_core(self):
+        """The result follows from the cycle, and the state of the write from the writer."""
+        for record in self.requests:
+            effects = record.get("effects") or []
+            if "write" in record:
+                for code, detail in write_findings(dict(record["write"], outcome=record["capture"],
+                                                        token=record["token"]), effects):
+                    self.find(code, f"{record['request']}: {detail}")
+            elif effects:
+                self.find("state-untrue", f"{record['request']}: a write without a result left {len(effects)} rows")
+            if "submitted" in record and record["outcome"] is not None:
+                for code, detail in read_findings(record):
+                    self.find(code, f"{record['request']}: {detail}")
 
     # --- C8: outcomes ----------------------------------------------------------------------
     def check_outcomes(self):
@@ -511,6 +532,7 @@ class Arm:
     def run(self):
         for check in (self.check_harness, self.check_schedule, self.check_gate, self.check_server_bound,
                       self.check_budget, self.check_writer, self.check_exclusive, self.check_satisfied,
+                      self.check_core,
                       self.check_outcomes, self.check_bystander, self.check_stall, self.check_wakeups,
                       self.check_logs, self.check_settings):
             check()
@@ -634,10 +656,10 @@ def audit(path):
             for node in ("writer", "reader")}
     expected = [f"r{repetition}-{arm['name']}" for repetition in range(1, plan["repeat"] + 1)
                 for arm in plan["plan"]]
-    problems = []
+    problems = [] if plan.get("caller") in CALLERS else [f"unknown caller {plan.get('caller')}"]
     if [meta["tag"] for meta in metas] != expected:
         problems.append(f"arms run {[meta['tag'] for meta in metas]}, planned {expected}")
-    summary = dict(arms={})
+    summary = dict(arms={}, caller=plan.get("caller"))
     for meta in metas:
         tag = meta["tag"]
         arm_logs = {node: logs[node][meta["logs_before"][node]:meta["logs_after"][node]].decode(errors="replace")

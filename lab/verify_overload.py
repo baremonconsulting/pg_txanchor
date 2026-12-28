@@ -13,8 +13,9 @@ from pathlib import Path
 import psycopg2
 import psycopg2.extensions
 
+from application_fixture import ApplicationFixture
+from callers import CALLERS
 from capture_oracle import Evidence, require
-from direct_fixture import ProtocolFixture
 from direct_overload_cases import o2, plan, plan_deadline
 from verify_lineage import check_loopback_ports
 
@@ -28,6 +29,8 @@ def main():
                         help="run TXA-57's O2-D arms (client limits, end-to-end deadline)")
     parser.add_argument("--arms", nargs="+", choices=[arm["name"] for arm in plan() + plan_deadline()],
                         help="run only these arms of the chosen plan (default: all, in plan order)")
+    parser.add_argument("--caller", choices=sorted(CALLERS), default="receipt",
+                        help="the caller of the client that the requests go through")
     parser.add_argument("--source-manifest", type=Path)
     args = parser.parse_args()
     require(args.root.is_absolute(), "run root must be a fresh absolute path")
@@ -38,7 +41,7 @@ def main():
     check_loopback_ports(args.port, 1)
     args.root.mkdir()
     evidence = Evidence(args.root)
-    fixture = ProtocolFixture(args.root, evidence, args.port)
+    fixture = ApplicationFixture(args.root, evidence, args.port)
     try:
         version = subprocess.check_output([fixture.programs.bin / "postgres", "--version"], text=True).strip()
         require(version == "postgres (PostgreSQL) 19.0", f"unexpected PostgreSQL build: {version}")
@@ -51,8 +54,8 @@ def main():
             configure=subprocess.check_output([pg_config, "--configure"], text=True).strip(),
             source_manifest_sha256=source_hash, python=platform.python_version(),
             psycopg2=psycopg2.__version__, libpq=psycopg2.extensions.libpq_version(),
-            repeat=args.repeat, arms=args.arms, deadline=args.deadline))
-        summary, problems = o2(fixture, repeat=args.repeat, arms=args.arms, deadline=args.deadline)
+            repeat=args.repeat, arms=args.arms, deadline=args.deadline, caller=args.caller))
+        summary, problems = o2(fixture, repeat=args.repeat, arms=args.arms, deadline=args.deadline, caller=args.caller)
     finally:
         fixture.close()
     result = dict(summary, problem_list=problems, source_manifest_sha256=source_hash)

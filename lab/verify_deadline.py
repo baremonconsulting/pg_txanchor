@@ -13,6 +13,7 @@ import psycopg2
 import psycopg2.extensions
 
 from audit_deadline import PLAN, audit
+from callers import CALLERS
 from capture_oracle import Evidence, require
 from direct_deadline_cases import deadline_cases
 from direct_timeout_cases import TimeoutFixture
@@ -33,6 +34,8 @@ def main():
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--cases", nargs="+", choices=list(PLAN),
                         help="run only these cases (default: all, in plan order)")
+    parser.add_argument("--caller", choices=sorted(CALLERS), default="receipt",
+                        help="the caller of the client that the requests go through")
     parser.add_argument("--source-manifest", type=Path)
     args = parser.parse_args()
     require(args.root.is_absolute(), "run root must be a fresh absolute path")
@@ -54,8 +57,8 @@ def main():
             configure=subprocess.check_output([pg_config, "--configure"], text=True).strip(),
             source_manifest_sha256=source_hash, python=platform.python_version(),
             psycopg2=psycopg2.__version__, libpq=psycopg2.extensions.libpq_version(),
-            repeat=args.repeat, cases=args.cases))
-        secrets = deadline_cases(fixture, repeat=args.repeat, cases=args.cases)
+            repeat=args.repeat, cases=args.cases, caller=args.caller))
+        secrets = deadline_cases(fixture, repeat=args.repeat, cases=args.cases, caller=args.caller)
     finally:
         fixture.close()
     summary, problems = audit(args.root)

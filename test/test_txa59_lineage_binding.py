@@ -78,7 +78,7 @@ class CaptureCycleTests(unittest.TestCase):
         backend, declarations = sb.Backend(writer=True), sb.Declarations(issued=issued)
         session, direct = sb.opened(self, backend, declarations=declarations)
         backend.statements()
-        return sb.application._ApplicationSession(direct, session, ISSUER), backend, declarations
+        return sb.application._ApplicationSession(session, ISSUER), backend, declarations
 
     def capture(self, facade):
         return facade.capture("request", "insert", sb.KEY, 7)
@@ -137,7 +137,7 @@ class ApplicationSessionTests(unittest.TestCase):
         backend = sb.Backend()
         session, direct = sb.opened(self, backend)
         backend.statements()
-        facade = sb.application._ApplicationSession(direct, session, ISSUER)
+        facade = sb.application._ApplicationSession(session, ISSUER)
         for lineage in (None, 7, b"a1" * 16):
             with self.subTest(lineage=lineage):
                 result = facade.read(sb.application._Dependency(sb.exact_token("dependency"), ISSUER, lineage), 1)

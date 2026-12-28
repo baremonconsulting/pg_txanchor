@@ -95,7 +95,8 @@ def write_plan(root, evidences):
     def lines(rows):
         return "".join(json.dumps(row) + "\n" for row in rows)
 
-    (root / "o2-plan.json").write_text(json.dumps(dict(repeat=1, plan=[meta["arm"] for meta in metas])))
+    (root / "o2-plan.json").write_text(json.dumps(dict(repeat=1, plan=[meta["arm"] for meta in metas],
+                                                       caller="receipt")))
     (root / "authority.jsonl").write_text(json.dumps(dict(timeline=1)) + "\n")
     (root / "o2-arms.jsonl").write_text(lines(metas))
     (root / "o2-gate.jsonl").write_text(lines(dict(tag=m["tag"], events=e["events"]) for m, e in zip(metas, evidences)))
@@ -152,12 +153,14 @@ class FakeSession:
         self.trace = []
 
     def capture(self, request, operation):
-        self.trace.append(dict(phase="before_take", request=request, xid=700))
-        return types.SimpleNamespace(outcome="EXACT", token=f"TXA2:{request}", expired=False)
+        self.trace.append(dict(phase="before_commit", request=request, xid=700))
+        return types.SimpleNamespace(outcome="EXACT", token=f"TXA2:{request}", lineage="b2", expired=False,
+                                     envelope=o2.envelope("EXACT", "COMMITTED"))
 
-    def protected_read(self, request, token, *, wait_ms=None):
+    def protected_read(self, request, token, *, lineage, wait_ms=None):
         self.client.reads.append((request, wait_ms))
-        return types.SimpleNamespace(outcome="SATISFIED", receipt=(request, "op", 700))
+        return types.SimpleNamespace(outcome="SATISFIED", receipt=(request, "op", 700),
+                                     envelope=o2.envelope("SATISFIED"))
 
 
 class FakeClient:
@@ -191,7 +194,7 @@ class FakeClient:
 def deadline_runner(client, gate, **options):
     settings = dict(reader="reader", budget_s=2.0, reserve_s=0.5, hold_writer=False, t0=time.monotonic())
     settings.update(options)
-    return driver.DeadlineRunner(client, gate, **settings)
+    return driver.DeadlineRunner(o2.receipt_caller(client), gate, **settings)
 
 
 class DeadlineRunnerTests(unittest.TestCase):

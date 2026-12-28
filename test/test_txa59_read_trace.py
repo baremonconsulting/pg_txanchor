@@ -58,7 +58,7 @@ class Application:
     @staticmethod
     def run(session, direct, token, lineage, wait_ms):
         owner = object()
-        result = application._ApplicationSession(direct, session, owner).read(
+        result = application._ApplicationSession(session, owner).read(
             application._Dependency(token, owner, lineage), KEY, wait_ms=wait_ms)
         return result, result.rows
 

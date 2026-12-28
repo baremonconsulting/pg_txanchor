@@ -65,7 +65,7 @@ class ApplicationProfileTests(unittest.TestCase):
     def facade(self, backend, issuer="issuer"):
         session, direct = sb.opened(self, backend)
         backend.statements()
-        return sb.application._ApplicationSession(direct, session, issuer)
+        return sb.application._ApplicationSession(session, issuer)
 
     def dependency(self, issuer="issuer"):
         return sb.application._Dependency(sb.exact_token("dependency"), issuer, sb.LINEAGE[2])

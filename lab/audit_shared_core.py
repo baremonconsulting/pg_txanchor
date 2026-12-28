@@ -41,7 +41,9 @@ from typing import NamedTuple
 
 import shared_core_plan as plan
 from audit_application_profile import need
-from audit_core import UNTRACED, own_write_findings, read_findings, write_findings
+from audit_core import (
+    UNTRACED, own_write_findings, read_findings, record_findings, token_parts, write_findings,
+)
 from audit_lineage import audit_command, check, read_json, required_bytes, rows
 from record_verification import VERIFIED
 from statement_log import entries, statement
@@ -282,6 +284,11 @@ def token_record(case):
     row, commit = case.row, case.row.get("commit")
     if commit is None:
         return case.report("no-record", "the COMMIT record of the token was not decoded")
+    decoded = commit["observed"] or dict(start=None, end=None, commit_time_us=None)
+    for code, detail in record_findings(row["token"], decoded["start"], decoded["end"]):
+        case.report(code, detail)
+    case.require(decoded["commit_time_us"] is None or token_parts(row["token"])[9] == str(decoded["commit_time_us"]),
+                 "other-record", f"{row['token']} is of another moment than {decoded}")
     case.require(commit["outcome"] == VERIFIED and commit["status"] == "committed" and
                  commit["request"] == row["request"] and row["token"].endswith(f":{row['request']}"),
                  "untrue-token", f"{commit}")
@@ -347,12 +354,28 @@ def other_settings(case, settings):
                  f"without {sorted(missing)}, environment {row['environment']}")
 
 
+def not_served(case, replacements):
+    """How the client refuses this case before its cycle: only a session that lost its connection between
+    two requests is refused so."""
+    between = replacements.get(case.row["case"]) == "between-requests"
+    return {"TOPOLOGY_CHANGED:CONNECTION"} if between else set()
+
+
+def same_process(case):
+    """The process of the result began when another connection saw the leased one begin."""
+    row, incarnation = case.row, case.row["incarnation"]
+    case.require(not incarnation or incarnation.get("started_us") == row["leased_since"], "other-backend",
+                 f"a result of {incarnation}, the leased process began at {row['leased_since']}")
+
+
 def audit_write(case, lineages):
     """Judge one write; the answer says whether its claims are true."""
     row = case.row
     case.recognised("writer")
+    same_process(case)
     for code, detail in write_findings(row, row["trace"], row["effects"], state=logged_state(case),
-                                       backend=row["leased"], timed=row["case"] == "hostile-path"):
+                                       backend=row["leased"], timed=row["case"] == "hostile-path",
+                                       early=not_served(case, REPLACEMENTS)):
         case.report(code, detail)
     committed = committed_writes(case.statements, row["request"], row["key"])
     case.require(committed == len(row["effects"]), "log-and-rows",
@@ -397,7 +420,8 @@ def audit_read(case, home, effects):
     """Judge one read against the row that the write of its dependency left."""
     row = case.row
     case.recognised(home)
-    for code, detail in read_findings(row, row["trace"], backend=row["leased"]):
+    same_process(case)
+    for code, detail in read_findings(row, row["trace"], backend=row["leased"], early=not_served(case, REPLACED_READS)):
         case.report(code, detail)
     case.require("DIVERGED" not in (row["outcome"], row["core"]), "false-diverged",
                  "the designated writer holds the write of the dependency")
@@ -436,7 +460,7 @@ def disturbed_read(case):
                    for answer in row["second"]]
         case.require(answers and all(answer == busy for answer in answers), "second-request", f"{answers}")
         for answer in row["second"]:
-            for code, detail in read_findings(answer, []):
+            for code, detail in read_findings(answer, [], early={"UNSUPPORTED:LEASE_BUSY"}):
                 case.report(code, f"the second request: {detail}")
         case.require(own == list(READ_CHAIN), "second-request", f"the leased backend ran {own}")
     elif name == f"role-{plan.SWITCH}":
@@ -469,7 +493,7 @@ def audit_unproved(case):
     case.require((row["outcome"], row["reason"], row["core"], row["incarnation"]) ==
                  ("AUTHORITY_UNKNOWN", plan.UNPROVED[row["case"]], None, None), "unproved",
                  f"{row['outcome']} {row['reason']}")
-    for code, detail in read_findings(row, []):
+    for code, detail in read_findings(row, [], early={f"AUTHORITY_UNKNOWN:{plan.UNPROVED[row['case']]}"}):
         case.report(code, detail)
     case.require(not case.statements and not case.extended, "unproved",
                  f"the server ran {[item.text for item in case.statements] or case.extended}")
@@ -482,24 +506,42 @@ def audit_unproved(case):
 
 
 def audit_expired(case):
-    """Many writes behind one lock: each ended at its deadline, and the server ended every backend."""
+    """Many writes behind one lock: each ended at its deadline, and the server ended every backend.
+
+    A result that says that its statement was cancelled is of a backend that the server cancelled.  Of
+    the others the client gave up the connection.  A cancel that fails shows in no result, so the client
+    has to have counted none; it sends none while a session is being opened, which has no backend yet."""
     row, (state, reasons) = case.row, plan.EXPIRED_WRITES[case.row["case"]]
-    results = row["results"]
+    results, opened = row["results"], state != "NOT_STARTED"
     case.require([result["request"] for result in results] == row["requests"] and
                  len(set(row["requests"])) == plan.EXPIRED and
                  {result["outcome"] for result in results} == {"TIMEOUT"}, "expired",
                  f"{len(results)} results: {dict(Counter(result['outcome'] for result in results))}")
     # The driver opens and ends each session inside one call.  A write that never got one took no step.
-    trace = [] if state == "NOT_STARTED" else UNTRACED
+    trace, early = (UNTRACED, ()) if opened else ([], {"TIMEOUT:DEADLINE"})
     for result in results:
-        for code, detail in write_findings(result, trace, row["effects"], state=state, timed=True):
+        for code, detail in write_findings(result, trace, row["effects"], state=state, timed=True, early=early):
             case.report(code, f"{result['request']}: {detail}")
         case.require(result["in_time"] is False, "in-time-untrue", f"{result['request']} says {result['in_time']}")
+        case.require(0 <= result["late"] <= RETURN_SECONDS, "late",
+                     f"{result['request']} came {result['late']:.3f} s after its deadline")
     case.require(row["waiting"] == plan.EXPIRED, "other-case", f"{row['waiting']} backends waited for the lock")
-    ended = Counter({backend: message.partition(" at character ")[0] for backend, message in case.errors}.values())
-    named = Counter(result["reason"] for result in results)
-    case.require(set(named) <= reasons and named["57014"] <= ended[CANCELLED], "expired",
+    backends = {backend: message.partition(" at character ")[0] for backend, message in case.errors}
+    leased = [(result["incarnation"] or {}).get("pid") for result in results]
+    case.require(not opened or len(set(leased)) == len(leased) and set(leased) == set(backends), "other-backend",
+                 f"results of {leased}, the server ended {sorted(backends)}")
+    ended, named = Counter(backends.values()), Counter(result["reason"] for result in results)
+    case.require(set(named) <= reasons and all(
+        backends.get(backend) == CANCELLED for backend, result in zip(leased, results)
+        if result["reason"] == "57014"), "expired",
                  f"the results name {dict(named)}, the server ended the backends with {dict(ended)}")
+    counted = Counter(row["actions"])
+    skipped = counted.pop("cancel_skipped", 0)
+    given_up = plan.EXPIRED - named["57014"]
+    case.require(counted == Counter(expired=plan.EXPIRED, abandoned=given_up) and
+                 (ended[CANCELLED] <= plan.EXPIRED - skipped and skipped <= given_up if opened else skipped == 0),
+                 "actions", f"the client counted {row['actions']}, {given_up} connections were given up, "
+                            f"the server ended the backends with {dict(ended)}")
     case.require(ended[LOST] and ended[LOST] + ended[CANCELLED] == ended.total() == plan.EXPIRED, "other-case",
                  f"the server ended the backends with {dict(ended)}")
     case.require(row["left"] <= GONE_SECONDS, "backends-left", f"backends stayed for {row['left']} s")

@@ -40,8 +40,8 @@ def simulate_deadline(arm, repetition=1):
         record["deadline_at"] = round(record["started"] + arm["budget_s"], 6)
         if "reader_pid" not in record:
             # The client itself refused the read before it opened a session.
-            outcome, reason = ("REJECTED", "READ_QUEUE") if record["outcome"] == "REJECTED" else ("TIMEOUT", None)
-            record.update(whole.unopened(outcome, reason=reason))
+            record.update(whole.unopened("REJECTED" if record["outcome"] == "REJECTED" else "TIMEOUT",
+                                         reason="READ_QUEUE"))
         if "wait_ms" in record:
             record["wait_ms"] = driver.MAX_WAIT_MS
             for phase in record["read_trace"]:
@@ -282,6 +282,19 @@ class DeadlineAuditTests(unittest.TestCase):
             evidence = simulate_deadline(D_PAUSED)
             change(next(r for r in evidence["records"] if r["outcome"] == "TIMEOUT" and "reader_pid" in r))
             self.assert_finds(evidence, "in-time-untrue", "check_core")
+
+    def test_only_the_queue_and_the_deadline_turn_a_read_away_before_its_cycle(self):
+        for outcome, reason, found in (("REJECTED", "CONNECTION_LIMIT", True), ("REJECTED", None, True),
+                                       ("TIMEOUT", "WAIT", True), ("TIMEOUT", "READ_QUEUE", False),
+                                       ("TIMEOUT", "CONNECTION", False), ("TIMEOUT", "DEADLINE", False)):
+            evidence = simulate_deadline(D_PAUSED)
+            record = next(r for r in evidence["records"] if r["outcome"] == "REJECTED")
+            record.update(outcome=outcome, reason=reason, finished=record["deadline_at"])
+            with self.subTest(outcome=outcome, reason=reason):
+                if found:
+                    self.assert_finds(evidence, "no-cycle", "check_core")
+                else:
+                    self.assertNotIn("no-cycle", self.findings(evidence))
 
     def test_a_wait_that_ignored_the_deadline(self):
         evidence = simulate_deadline(D_PAUSED)

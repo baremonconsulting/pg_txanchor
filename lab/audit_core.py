@@ -7,10 +7,11 @@ check would have received those rows.  A write keeps its state, and the state ha
 steps that the cycle took and with what the writer holds.
 
 `trace` holds the observed steps of this one request.  It is empty for a request that was refused
-before its cycle began.  A suite that keeps no steps says so with UNTRACED, and then it has to say
-which state it expects of a refused write; steps that are missing from the evidence are a finding.
-Each function returns its findings as pairs of a code and a detail.  Nothing here comes from the
-client or from a driver."""
+before its cycle began.  Nothing in such a row shows that there was no cycle, so a suite names, as
+`early`, the answers with which this request may be refused before it.  A suite that keeps no steps
+says so with UNTRACED, and then it has to say which state it expects of a refused write; steps that
+the evidence should hold and does not are a finding.  Each function returns its findings as pairs of
+a code and a detail.  Nothing here comes from the client or from a driver."""
 
 COMMITTED = {"EXACT", "COMMITTED_NO_TOKEN"}
 UNCOMMITTED = {"NOT_STARTED", "NOT_COMMITTED"}
@@ -21,10 +22,8 @@ READ_OUTCOMES = {"SATISFIED", "BEHIND", "DIVERGED", "NOT_COVERED", "HISTORY_UNKN
 WRITE_OUTCOMES = COMMITTED | {"COMMIT_UNKNOWN", "WRITE_FAILED"} | READ_OUTCOMES - {"SATISFIED", "BEHIND", "DIVERGED"}
 # The two answers of a read that say something about the write: a workload that only refuses gives neither.
 POSITIVE = {"SATISFIED", "DIVERGED"}
-# These two can end a write before anything in particular has failed.
-WITHOUT_REASON = {"EXACT", "TIMEOUT", "AUTHORITY_UNKNOWN"}
-# No server answers a read with these: the client itself gives them, and says why.
-OWN_REFUSALS = {"CANCELLED", "REJECTED"}
+# No comparison finds these: a deadline, a cancel or a limit of the client ends the request, and it says which.
+ENDED = {"TIMEOUT", "CANCELLED", "REJECTED"}
 # What every result carries, whatever became of its request.
 ENVELOPE = ("outcome", "core", "reason", "state", "in_time", "incarnation", "binding", "warnings")
 # What a node answers about a dependency that it can still reach.  It does not know a timeline before it
@@ -55,12 +54,20 @@ def code_of(outcome):
     return outcome.partition(":")[0] if isinstance(outcome, str) else outcome
 
 
-def cycle_findings(row, trace, backend, outcomes, timed):
-    """A cycle that ran left its decision, and all its observations are of the one backend that the
-    record names.  `backend` is the process ID of the suite's own evidence.  Only a suite with `timed`
-    requests has results that came late.
+def answer_of(row):
+    """The code of a result and its reason, as `early` names them."""
+    return f"{code_of(row['outcome'])}:{row['reason']}"
 
-    Evidence that does not say what the cycle decided proves nothing about it."""
+
+def cycle_findings(row, trace, backend, outcomes, timed, early):
+    """A cycle that ran left its decision, and all its observations are of the one backend that the
+    record names.  `backend` is the process ID of the suite's own evidence.  The shared-core suite also
+    compares when that process began; for the random part of an incarnation there is no second source.
+    Only a suite with `timed` requests has results that came late.
+
+    Evidence that does not say what the cycle decided proves nothing about it.  No request learns
+    anything about its write without a cycle, and none is refused before one but where its suite names
+    that answer."""
     if absent := [name for name in ENVELOPE if name not in row or name == "warnings" and type(row[name]) is not list]:
         return [("no-envelope", f"{row.get('outcome')} without {', '.join(absent)}")]
     outcome, decided, incarnation, in_time = (row[name] for name in ("outcome", "core", "incarnation", "in_time"))
@@ -72,9 +79,11 @@ def cycle_findings(row, trace, backend, outcomes, timed):
     if in_time is False and not timed:
         found.append(("in-time-untrue", f"{outcome} came late, and no deadline of this suite was near"))
     if decided is None:
-        if trace != [] or incarnation is not None or outcome in {"SATISFIED", "EXACT"}:
+        if trace != [] or incarnation is not None or outcome in POSITIVE | {"EXACT"}:
             found.append(("no-decision", f"{outcome} without the decision of the cycle, "
                                          f"{len(trace) if traced else 'unknown'} steps"))
+        elif answer_of(row) not in early:
+            found.append(("no-cycle", f"{answer_of(row)} before the cycle, where only {sorted(early)} can be"))
         return found
     if type(in_time) is not bool:
         found.append(("no-deadline", f"{outcome} does not say whether it was in time: {in_time}"))
@@ -105,8 +114,9 @@ def decision_findings(decided, trace, timed):
 
     A row was covered before it was read and once more after it.  A divergence was found in the history
     of the last observation, and that comparison was the last step.  A node that is behind has said so.
-    A step that failed ended the cycle and decided it, and only a wait or a near deadline times out.  A
-    cycle that never observed its backend can only have refused a dependency that names no lineage."""
+    A step that failed ended the cycle and decided it, and only a wait or a near deadline times out.  No
+    suite reads under a declaration that its cycle cannot use, so a cycle that took no step has refused a
+    dependency that names no lineage."""
     if not trace:
         return [] if decided == "INVALID_TOKEN" else [("no-trace", f"{decided} of a cycle that took no step")]
     seen = [(event.get("stage"), event.get("local_outcome")) for event in trace if event.get("phase") == "replay"]
@@ -121,9 +131,17 @@ def decision_findings(decided, trace, timed):
     return []
 
 
-def read_findings(row, trace, *, bound=True, backend=NOT_GIVEN, timed=False):
+def explained(row, trace):
+    """A read that is not answered says why.  What the comparison of its dependency with an observation of
+    the node found needs no other reason."""
+    outcome = row.get("outcome")
+    return (outcome in POSITIVE or bool(row.get("reason")) or outcome not in ENDED and
+            isinstance(trace, list) and any(event.get("phase") == "replay" for event in trace))
+
+
+def read_findings(row, trace, *, bound=True, backend=NOT_GIVEN, timed=False, early=()):
     """The result of a read follows from its cycle and from its deadline, and from nothing else."""
-    found = cycle_findings(row, trace, backend, READ_OUTCOMES, timed)
+    found = cycle_findings(row, trace, backend, READ_OUTCOMES, timed, early)
     outcome, decided, in_time = row.get("outcome"), row.get("core"), row.get("in_time")
     if decided is not None and isinstance(trace, list):
         found += decision_findings(decided, trace, timed)
@@ -135,7 +153,7 @@ def read_findings(row, trace, *, bound=True, backend=NOT_GIVEN, timed=False):
             found.append(("core-differs", f"{outcome} after {decided} of the cycle, in time: {in_time}"))
     if outcome != "SATISFIED" and row.get("value") is not None:
         found.append(("value-with-refusal", f"{outcome} came with {row['value']}"))
-    if outcome in OWN_REFUSALS and not row.get("reason"):
+    if not explained(row, trace):
         found.append(("no-reason", f"{outcome} does not say why"))
     # A cycle that refuses a dependency because it names no lineage has nothing to bind it to.
     if bound and decided not in (None, "INVALID_TOKEN") and row.get("binding") != "issuing-lineage":
@@ -186,10 +204,25 @@ def own_write_findings(row, trace, effects, xid):
     return found
 
 
+def token_parts(token):
+    fields = token.split(":", 11) if isinstance(token, str) else []
+    return fields if len(fields) == 12 else [None] * 12
+
+
 def token_fields(token):
     """The cluster, the database, the transaction and the request that an exact token names."""
-    fields = token.split(":", 11) if isinstance(token, str) else []
-    return (fields[3], fields[4], fields[6], fields[11]) if len(fields) == 12 else (None,) * 4
+    fields = token_parts(token)
+    return fields[3], fields[4], fields[6], fields[11]
+
+
+def record_findings(token, start, end):
+    """An exact token names the place of its COMMIT record in the WAL.  `start` and `end` are the positions
+    of the record that the server wrote for the transaction, both None where it wrote none."""
+    if start is None or end is None:
+        return [("no-record", f"{token} names a COMMIT record that the server did not write")]
+    named = token_parts(token)[7:9]
+    found = [f"{position >> 32:X}/{position & 0xFFFFFFFF:X}" for position in (start, end)]
+    return [] if named == found else [("other-record", f"{token} is about {named}, the record is at {found}")]
 
 
 def token_findings(row, trace):
@@ -234,12 +267,12 @@ def traced_states(trace, reason):
     return {*UNCOMMITTED, None}
 
 
-def write_findings(row, trace, effects, *, state=NOT_GIVEN, backend=NOT_GIVEN, timed=False):
+def write_findings(row, trace, effects, *, state=NOT_GIVEN, backend=NOT_GIVEN, timed=False, early=()):
     """The outcome and the state of a write agree with each other, with the steps of its cycle and with
     what the writer holds.  `state` is the one that the suite's own evidence shows.
 
     The recorded state is None for a write that never got a session."""
-    found = cycle_findings(row, trace, backend, WRITE_OUTCOMES, timed)
+    found = cycle_findings(row, trace, backend, WRITE_OUTCOMES, timed, early)
     outcome, decided, recorded, reason = (row.get(name) for name in ("outcome", "core", "state", "reason"))
     late = row.get("in_time") is False and recorded in UNCOMMITTED
     if decided is not None and outcome != ("TIMEOUT" if late else decided):
@@ -255,7 +288,7 @@ def write_findings(row, trace, effects, *, state=NOT_GIVEN, backend=NOT_GIVEN, t
         found.append(("state-differs", f"{outcome} with the state {recorded}, not one of {sorted(map(str, allowed))}"))
     if recorded == "COMMITTED" and len(effects) != 1 or recorded in UNCOMMITTED | {None} and effects:
         found.append(("state-untrue", f"{outcome} with the state {recorded}, and the writer holds {len(effects)} rows"))
-    if outcome not in WITHOUT_REASON and not reason:
+    if outcome != "EXACT" and not reason:
         found.append(("no-reason", f"{outcome} does not say why"))
     if (outcome == "EXACT") != (row.get("token") is not None):
         found.append(("token-differs", f"{outcome} {'with' if row.get('token') is not None else 'without'} a token"))

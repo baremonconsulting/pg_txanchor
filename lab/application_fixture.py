@@ -191,7 +191,7 @@ class _ReceiptSession:
         done = self._session.protected_read(key, dependency.token, lineage=dependency.lineage, isolation=isolation,
                                             wait_ms=wait_ms)
         return ApplicationRead(done.outcome, None if done.receipt is None else (tuple(done.receipt),),
-                               done.envelope.authority, None, done.reason, done.envelope)
+                               done.envelope.authority, done.envelope.validity, done.reason, done.envelope)
 
 
 class ReceiptFixture(ApplicationFixture):

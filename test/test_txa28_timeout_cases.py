@@ -9,6 +9,7 @@ import types
 import unittest
 from unittest import mock
 
+import whole_results as whole
 from test_txa28_timeout_diagnostics import load
 
 cases, lineage = load("direct_timeout_cases", "lineage")
@@ -118,6 +119,40 @@ class ReadTests(unittest.TestCase):
         entry = lab.read("r1", "captured", "off")
         self.assertEqual(["before_read", "at_timeout", "post_sample"], labels)
         self.assertEqual("timeout", entry["wait_status"])
+
+
+class RunTests(unittest.TestCase):
+    def test_a_run_keeps_the_commit_record_that_the_writer_has_for_the_write(self):
+        """The audit compares the token with it, so it comes from the writer's log and not from the token."""
+        steps, token = [], whole.token("o3-c2a-detached-off-1", 2**32 + 700)
+        lab = cases.O3.__new__(cases.O3)
+        lab.settle = lab.detach = lambda: {}
+        lab.release = lambda case: None
+        lab.read = lambda request, captured, arm, on_timeout: dict(forbidden=[])
+        lab.caller = types.SimpleNamespace(token=lambda captured: captured.token)
+
+        def answer(sql, params):
+            steps.append((" ".join(sql.split()).partition(" WHERE ")[0], params))
+            return [("0/B00000",)] if "pg_get_wal_records_info" not in sql else [("0/00B00100", "0/00B00128")]
+
+        def execute(cursor, sql, params=None):
+            cursor.description, cursor.rows = [("value",)], answer(sql, params)
+
+        def written(caller, request):
+            steps.append("write")
+            return types.SimpleNamespace(outcome="EXACT", token=token, envelope=types.SimpleNamespace(
+                **whole.envelope("EXACT", 4242, state="COMMITTED")))
+
+        lab.watch = Connection("watch", [], [])
+        with mock.patch.object(Cursor, "execute", execute), mock.patch.object(cases, "write", written):
+            entry = lab.run("c2a-detached", "off", 1)
+        self.assertEqual(dict(start_lsn="0/00B00100", end_lsn="0/00B00128"), entry["commit"])
+        self.assertEqual("write", steps[1])
+        (flush, _), _, (record, (since, xid)) = steps
+        self.assertIn("pg_current_wal_flush_lsn", flush)
+        self.assertIn("pg_get_wal_records_info", record)
+        # The log names a transaction by its last 32 bits.
+        self.assertEqual(("0/B00000", "700"), (since, xid))
 
 
 class LoginTests(unittest.TestCase):

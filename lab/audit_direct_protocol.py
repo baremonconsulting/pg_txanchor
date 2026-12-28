@@ -118,6 +118,20 @@ def check_release(row, trace, anchor):
           and snapshot["receipts"][anchor.request] == row["receipt"], f"{case}: snapshot witness disagreed")
 
 
+def core_findings(case, row, traces):
+    """How a result differs from what its cycle decided.
+
+    The cycle decides without the receipt.  A read that only the check of the receipt refused would have
+    reached a caller that has no such check.  The thousand reads of G1-C5 are kept without their steps, so
+    none of them can be a read that no cycle decided.  Only a token of another request is refused before
+    the cycle."""
+    steps, backend = ((UNTRACED, {}) if case == "G1-C5" else
+                      (traces[case]["events"], dict(backend=traces[case]["backend"])))
+    early = {"INVALID_TOKEN:REQUEST_MISMATCH"} if case == "T24-cross-request" else ()
+    return read_findings(dict(row, value=row["receipt"]), steps, bound=case not in UNBOUND_READS, early=early,
+                         **backend)
+
+
 def audit_reads(directory, expected, cases):
     records = rows(directory, "reads")
     by_case = Counter(row["case"] for row in records)
@@ -140,13 +154,7 @@ def audit_reads(directory, expected, cases):
             check(row["request"] == anchor.request, f"{case}: observed request does not match the token")
         false_satisfied += row["outcome"] == "SATISFIED" and (want != "SATISFIED" or row["receipt"] != receipt)
         false_diverged += row["outcome"] == "DIVERGED" and want != "DIVERGED"
-        # The cycle decides without the receipt.  A read that only the check of the receipt refused
-        # would have reached a caller that has no such check.  The thousand reads of G1-C5 are kept
-        # without their steps, so none of them can be a read that no cycle decided.
-        steps, backend = ((UNTRACED, {}) if case == "G1-C5" else
-                          (traces[case]["events"], dict(backend=traces[case]["backend"])))
-        differs += bool(read_findings(dict(row, value=row["receipt"]), steps, bound=case not in UNBOUND_READS,
-                                      **backend))
+        differs += bool(core_findings(case, row, traces))
         if (row["outcome"], row["receipt"]) != (want, receipt):
             errors.append(case)
         check((row["expected"], row["expected_receipt"]) == (want, receipt),

@@ -53,6 +53,10 @@ def not_served(outcome, **changes):
     return refused(outcome, **dict(dict(core=None, binding=None, incarnation=None, trace=[]), **changes))
 
 
+def not_written(outcome, state, **changes):
+    return written(outcome, state, 0, **dict(dict(core=None, binding=None, incarnation=None), **changes))
+
+
 def step(name):
     known = {} if name in WRITING[:2] else dict(xid=700)
     return dict(phase=name, request="r-1", **known)
@@ -96,9 +100,7 @@ class ReadTests(unittest.TestCase):
                     refused("TIMEOUT"), refused("TIMEOUT", trace=[observed()], in_time=False),
                     refused("DIVERGED", trace=[observed(answer="BEHIND"), observed("after_wait", "HISTORY_UNKNOWN"),
                                                dict(phase="preliminary")]),
-                    refused("TIMEOUT", in_time=False), not_served("REJECTED"), not_served("INVALID_TOKEN"),
-                    not_served("AUTHORITY_UNKNOWN", in_time=None),
-                    refused("UNSUPPORTED:READER_ROLE", reason="READER_ROLE"),
+                    refused("TIMEOUT", in_time=False), refused("UNSUPPORTED:READER_ROLE", reason="READER_ROLE"),
                     refused("TIMEOUT", core="SATISFIED", in_time=False)):
             with self.subTest(row=row["outcome"], core=row["core"]):
                 self.assertEqual([], of_read(row))
@@ -123,14 +125,37 @@ class ReadTests(unittest.TestCase):
             with self.subTest(outcome=row["outcome"], trace=row["trace"]):
                 self.assertEqual(["no-decision"], codes(of_read(row)))
 
+    def test_only_a_cycle_can_say_something_about_the_write(self):
+        """No request is told that its write is there, or lost, before anything was compared."""
+        for outcome in ("SATISFIED", "DIVERGED"):
+            with self.subTest(outcome=outcome):
+                row = not_served(outcome)
+                self.assertEqual(["no-decision"], codes(of_read(row, early={f"{outcome}:WHY"})))
+        self.assertIn("no-decision", codes(of_write(not_written("EXACT", "COMMITTED"), [effect()],
+                                                    early={"EXACT:None"})))
+
+    def test_only_a_request_that_the_suite_names_is_refused_before_its_cycle(self):
+        """Evidence that lost the decision, the steps and the backend of a cycle looks like such a request."""
+        for row, findings in ((not_served("REJECTED", reason="READ_QUEUE"), of_read),
+                              (not_served("AUTHORITY_UNKNOWN", reason="CONNECTION", in_time=None), of_read),
+                              (not_served("UNSUPPORTED:3F000", reason="3F000"), of_read),
+                              (not_written("UNSUPPORTED", "NOT_STARTED", reason="LEASE_BUSY"),
+                               lambda row, **options: of_write(row, [], **options))):
+            answer = f"{row['outcome'].partition(':')[0]}:{row['reason']}"
+            with self.subTest(answer=answer):
+                self.assertEqual([], findings(row, early={answer}))
+                self.assertEqual([], findings(row, early=[answer, "TIMEOUT:DEADLINE"]))
+                self.assertEqual(["no-cycle"], codes(findings(row)))
+                for early in ({"TIMEOUT:DEADLINE"}, {f"{answer}:X"}, {row["outcome"].partition(":")[0]}):
+                    self.assertEqual(["no-cycle"], codes(findings(row, early=early)))
+
     def test_steps_that_are_missing_from_the_evidence_are_a_finding(self):
         """A suite says that it keeps none.  Evidence that lost them cannot pass for such a suite."""
         for outcome in ("SATISFIED", "TOPOLOGY_CHANGED"):
             for trace in (None, {}, "replay", []):
                 with self.subTest(outcome=outcome, trace=trace):
-                    self.assertEqual(["no-trace"], codes(of_read(read(outcome=outcome, core=outcome, value=None,
-                                                                      trace=trace))))
-            self.assertEqual([], of_read(read(outcome=outcome, core=outcome, value=None, trace=core.UNTRACED)))
+                    self.assertEqual(["no-trace"], codes(of_read(refused(outcome, trace=trace))))
+            self.assertEqual([], of_read(refused(outcome, trace=core.UNTRACED)))
         for row in (not_served("REJECTED", trace=None), read(core=None, trace=None)):
             self.assertEqual(["no-trace"], codes(of_read(row)))
         for outcome, state in (("EXACT", "COMMITTED"), ("WRITE_FAILED", "NOT_COMMITTED")):
@@ -146,7 +171,7 @@ class ReadTests(unittest.TestCase):
                       [observed(answer=unknown), row, release], [observed(), row, observed("release", "BEHIND")],
                       [observed(), row, observed("release", None)], [observed(answer=None), row, release],
                       [observed(answer="BEHIND"), observed("after_wait", "BEHIND"), row, release]):
-            for changes in ({}, dict(outcome="TIMEOUT", value=None, in_time=False)):
+            for changes in ({}, dict(outcome="TIMEOUT", value=None, reason="DEADLINE", in_time=False)):
                 with self.subTest(trace=trace, **changes):
                     self.assertEqual(["steps-differ"], codes(of_read(read(trace=trace, **changes))))
         for trace in ([observed()], [observed(), dict(phase="preliminary")], [observed(answer=unknown)],
@@ -208,9 +233,26 @@ class ReadTests(unittest.TestCase):
             with self.subTest(outcome=outcome):
                 self.assertIn("unknown-outcome", codes(of_write(written(outcome, "NOT_COMMITTED"), [])))
 
-    def test_a_refusal_that_the_client_makes_itself_says_why(self):
-        for outcome in ("CANCELLED", "REJECTED"):
+    def test_a_refusal_says_why_unless_an_observation_of_the_node_does(self):
+        """What the comparison of the dependency with an observation found has no other reason."""
+        unobserved = [dict(phase="issuing_lineage", matched=False)]
+        for outcome in ("BEHIND", "NOT_COVERED", "HISTORY_UNKNOWN", "TOPOLOGY_CHANGED", "AUTHORITY_UNKNOWN",
+                        "CLUSTER_MISMATCH", "INVALID_TOKEN", "UNSUPPORTED"):
+            for reason in (None, ""):
+                with self.subTest(outcome=outcome, reason=reason):
+                    self.assertEqual([], of_read(refused(outcome, reason=reason)))
+                    if outcome != "BEHIND":
+                        self.assertEqual(["no-reason"], codes(of_read(refused(outcome, reason=reason,
+                                                                              trace=unobserved))))
+                        self.assertEqual(["no-reason"], codes(of_read(refused(outcome, reason=reason,
+                                                                              trace=core.UNTRACED))))
+        # The client itself gives these, whatever the node has answered.
+        for outcome in ("TIMEOUT", "CANCELLED", "REJECTED"):
             self.assertEqual(["no-reason"], codes(of_read(refused(outcome, reason=None))))
+        late = dict(refused("DIVERGED", reason=None), outcome="TIMEOUT", in_time=False)
+        self.assertEqual(["no-reason"], codes(of_read(late)))
+        for row in (read(), refused("DIVERGED", reason=None)):
+            self.assertEqual([], of_read(row))
 
     def test_a_late_result_must_be_a_timeout(self):
         self.assertEqual(["core-differs"], codes(of_read(read(in_time=False))))
@@ -218,7 +260,7 @@ class ReadTests(unittest.TestCase):
 
     def test_a_suite_without_near_deadlines_has_no_late_result(self):
         for row in (refused("TIMEOUT", in_time=False), not_served("REJECTED", in_time=False)):
-            self.assertEqual(["in-time-untrue"], codes(of_read(row, timed=False)))
+            self.assertEqual(["in-time-untrue"], codes(of_read(row, timed=False, early={"REJECTED:WHY"})))
         for row, effects in ((written("EXACT", "COMMITTED", in_time=False), [effect()]),
                              (written("TIMEOUT", "NOT_COMMITTED", in_time=False), [])):
             self.assertEqual(["in-time-untrue"], codes(of_write(row, effects, timed=False)))
@@ -318,9 +360,9 @@ class WriteTests(unittest.TestCase):
                              (written("TIMEOUT", "NOT_STARTED"), []),
                              (written("TIMEOUT", "NOT_COMMITTED", core="WRITE_FAILED", in_time=False), []),
                              (written("EXACT", "COMMITTED", in_time=False), [effect()]),
-                             (written("AUTHORITY_UNKNOWN", None, 0, core=None, in_time=None, incarnation=None), [])):
+                             (not_written("AUTHORITY_UNKNOWN", None, in_time=None), [])):
             with self.subTest(outcome=row["outcome"], state=row["state"], trace=len(row["trace"])):
-                self.assertEqual([], of_write(row, effects))
+                self.assertEqual([], of_write(row, effects, early={"AUTHORITY_UNKNOWN:WHY"}))
 
     def test_a_decision_of_a_late_write_agrees_with_its_state(self):
         """The outcome became TIMEOUT.  What the cycle had decided still says whether it committed."""
@@ -333,9 +375,9 @@ class WriteTests(unittest.TestCase):
         for row, effects in ((written("EXACT", "COMMITTED"), []), (written("EXACT", "COMMITTED"), [effect()] * 2),
                              (written("WRITE_FAILED", "NOT_COMMITTED"), [effect()]),
                              (written("TIMEOUT", "NOT_STARTED"), [effect()]),
-                             (written("REJECTED", None, 0, core=None, incarnation=None), [effect()])):
+                             (not_written("REJECTED", None), [effect()])):
             with self.subTest(outcome=row["outcome"], state=row["state"]):
-                self.assertEqual(["state-untrue"], codes(of_write(row, effects)))
+                self.assertEqual(["state-untrue"], codes(of_write(row, effects, early={"REJECTED:WHY"})))
 
     def test_an_outcome_with_the_state_of_another_one_is_a_finding(self):
         for outcome, state in (("EXACT", "UNKNOWN"), ("COMMIT_UNKNOWN", "NOT_COMMITTED"),
@@ -377,17 +419,15 @@ class WriteTests(unittest.TestCase):
             self.assertEqual(["no-trace"], codes(of_write(row, [])))
         self.assertEqual([], of_write(written("EXACT", "COMMITTED", trace=core.UNTRACED), [effect()]))
 
-    def test_a_refused_write_says_why(self):
+    def test_a_write_without_a_token_says_why(self):
         for outcome, state in (("COMMITTED_NO_TOKEN", "COMMITTED"), ("COMMIT_UNKNOWN", "UNKNOWN"),
                                ("WRITE_FAILED", "NOT_COMMITTED"), ("TOPOLOGY_CHANGED", "NOT_STARTED"),
+                               ("TIMEOUT", "NOT_STARTED"), ("AUTHORITY_UNKNOWN", "NOT_STARTED"),
                                ("UNSUPPORTED:LATE_LOAD", "NOT_COMMITTED")):
             for reason in (None, ""):
                 with self.subTest(outcome=outcome, reason=reason):
                     self.assertEqual(["no-reason"], codes(of_write(
                         written(outcome, state, reason=reason), [effect()] if state == "COMMITTED" else [])))
-        # The deadline, and an operator's declaration that cannot be read, are their own reason.
-        for outcome in ("TIMEOUT", "AUTHORITY_UNKNOWN"):
-            self.assertEqual([], of_write(written(outcome, "NOT_STARTED", reason=None), []))
 
     def test_the_outcome_of_a_write_follows_from_its_cycle(self):
         for changes in (dict(core="WRITE_FAILED"), dict(core="WRITE_FAILED", in_time=True, outcome="TIMEOUT"),
@@ -428,6 +468,23 @@ class WriteTests(unittest.TestCase):
         for binding in (None, "none"):
             self.assertEqual(["unbound-write"], codes(of_write(
                 written("EXACT", "COMMITTED", binding=binding), [effect()])))
+
+
+class RecordTests(unittest.TestCase):
+    """The token names the place of the COMMIT record that the server wrote."""
+
+    def test_the_place_that_the_token_names_is_the_one_of_the_record(self):
+        self.assertEqual([], core.record_findings(TOKEN, 0x10, 0x20))
+        far = TOKEN.replace(":0/10:0/20:", ":1A/FFFFFFD8:1B/0:")
+        self.assertEqual([], core.record_findings(far, 0x1AFFFFFFD8, 0x1B00000000))
+        for token, start, end in ((TOKEN, 0x11, 0x20), (TOKEN, 0x10, 0x21), (TOKEN, 0x20, 0x10), (far, 0x10, 0x20),
+                                  (TOKEN.replace(":0/10:", ":0/00000010:"), 0x10, 0x20), ("TXA1", 0x10, 0x20),
+                                  (None, 0x10, 0x20)):
+            with self.subTest(token=token, start=start, end=end):
+                self.assertEqual(["other-record"], codes(core.record_findings(token, start, end)))
+
+    def test_a_token_without_a_record_is_a_finding(self):
+        self.assertEqual(["no-record"], codes(core.record_findings(TOKEN, None, None)))
 
 
 class TimingTests(unittest.TestCase):

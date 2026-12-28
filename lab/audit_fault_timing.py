@@ -95,6 +95,11 @@ def covered_read(row, anchor):
                   dict(events=row["trace"], endpoint=row["endpoint"], backend=row["backend"]), anchor)
 
 
+# The request that finds its session at work for another one is refused before its cycle.  No other request
+# of this suite is.
+CONTENDED = {"contender": {"UNSUPPORTED:LEASE_BUSY"}}
+
+
 class Results:
     def __init__(self):
         self.outcomes = Counter()
@@ -129,18 +134,18 @@ class Results:
     def _disagree(self, name, findings):
         self.disagreements += [dict(case=name, finding=code, detail=detail) for code, detail in findings]
 
-    def follows(self, name, row, value, trace, backend):
+    def follows(self, name, row, value, trace, backend, early=()):
         """What a read returned follows from its protected cycle.  The cycle decides without the rows:
         a read that only the check of the rows refused would have reached a caller without one."""
-        self._disagree(name, read_findings(dict(row, value=value), trace, backend=backend))
+        self._disagree(name, read_findings(dict(row, value=value), trace, backend=backend, early=early))
 
-    def answered(self, name, row, value):
+    def answered(self, name, row, value, early=()):
         """The same for a result that is recorded with its own steps."""
-        self.follows(name, row, value, row["trace"], row["backend"])
+        self.follows(name, row, value, row["trace"], row["backend"], early)
 
-    def wrote(self, name, row, state, effects, trace, backend):
+    def wrote(self, name, row, state, effects, trace, backend, early=()):
         """A write reported the state that its last completed step gives it, and the writer agrees."""
-        self._disagree(name, write_findings(row, trace, effects, state=state, backend=backend))
+        self._disagree(name, write_findings(row, trace, effects, state=state, backend=backend, early=early))
 
     def summary(self):
         found = dict(disagreements=self.disagreements) if self.disagreements else {}
@@ -349,7 +354,7 @@ def audit_fork(root, results, seed):
                   "sequential read controls disagreed")
             check(overlap["response"]["receipt"] is None, "contender returned a receipt")
             for name, answer in answers.items():
-                results.answered(f"{seed}-ownership-read-{name}", answer, answer["receipt"])
+                results.answered(f"{seed}-ownership-read-{name}", answer, answer["receipt"], CONTENDED.get(name, ()))
             baseline = numeric_baseline(overlap["target"], child)
         else:
             check(not row["inner_rows"] and overlap["response"]["token"] is None and
@@ -360,7 +365,7 @@ def audit_fork(root, results, seed):
             for name, answer in answers.items():
                 results.wrote(f"{seed}-ownership-capture-{name}", answer,
                               "NOT_STARTED" if name == "contender" else "COMMITTED", effects[name],
-                              answer["trace"], answer["backend"])
+                              answer["trace"], answer["backend"], CONTENDED.get(name, ()))
             baseline = "NOT_APPLICABLE"
         results.compare(f"{seed}-ownership-{kind}", overlap["response"]["outcome"], "UNSUPPORTED",
                         baseline, baseline_at_ns=overlap.get("target", {}).get("at_ns"))
@@ -637,7 +642,7 @@ def audit_application(root, results, seed):
                   overlap["response"]["rows"] is None, "application read ownership disagreed")
             for name, answer in (("first", row["first"]), ("sequential", row["sequential"]),
                                  ("contender", overlap["response"])):
-                results.answered(f"{seed}-app-ownership-read-{name}", answer, answer["rows"])
+                results.answered(f"{seed}-app-ownership-read-{name}", answer, answer["rows"], CONTENDED.get(name, ()))
             outcome = overlap["response"]["outcome"]
             baseline = "SATISFIED" if overlap["target"]["completed"]["end"] >= anchors["horizon"].end else "BEHIND"
         else:
@@ -650,7 +655,7 @@ def audit_application(root, results, seed):
             results.wrote(f"{seed}-app-ownership-capture-first", row, "COMMITTED", row["outer"], row["trace"],
                           row["backend"])
             results.wrote(f"{seed}-app-ownership-capture-contender", overlap, "NOT_STARTED", row["inner"],
-                          overlap["trace"], overlap["backend"])
+                          overlap["trace"], overlap["backend"], CONTENDED["contender"])
             outcome = overlap["outcome"]
             baseline = "NOT_APPLICABLE"
         results.compare(f"{seed}-app-ownership-{kind}", outcome, "UNSUPPORTED", baseline,

@@ -14,7 +14,9 @@ sys.path.insert(0, str(ROOT / "test"))
 import scripted_backend as sb  # noqa: E402  (the loader of the lab modules)
 import whole_results as whole  # noqa: E402
 
-direct, diagnostics = sb.load("audit_direct_protocol", "runtime_diagnostics")
+direct, matrix, profile, lineage, diagnostics = sb.load(
+    "audit_direct_protocol", "audit_candidate_matrix", "audit_application_profile", "audit_lineage",
+    "runtime_diagnostics")
 TOKEN = sb.exact_token("dependency")
 
 
@@ -60,6 +62,36 @@ class DirectAuditTests(unittest.TestCase):
         for other in (None, dict(self.HOME, random="cd" * 16), dict(self.HOME, pid=4243)):
             with self.subTest(incarnation=other):
                 self.assertEqual({"core_disagreements": 1}, self.verdicts(incarnation=other))
+
+
+class RefusedBeforeTheCycleTests(unittest.TestCase):
+    """A result that lost its decision, its steps and its backend looks like the result of a request that
+    was refused before its cycle.  So every suite names the cases that are refused so, and their answers."""
+
+    def judged(self, audit, case, answer):
+        """Whether the audit of a suite accepts this answer of the case as given before the cycle."""
+        outcome, _, reason = answer.partition(":")
+        lost = dict(whole.unopened(outcome, reason=reason), actual=outcome, receipt=None, rows=None, trace=[],
+                    events=[], backend=4242)
+        found = (audit.core_findings(case, lost, {case: lost}) if audit is direct else
+                 audit.core_findings(case, lost))
+        self.assertLessEqual({code for code, _ in found}, {"no-cycle", "no-decision"})
+        return not found
+
+    def test_only_the_named_cases_with_their_answers(self):
+        suites = ((direct, {"T24-cross-request": "INVALID_TOKEN:REQUEST_MISMATCH"}, direct.STOCK_READS),
+                  (matrix, {**dict.fromkeys(("T17c", "T23", "T23-undesignated", "T34b"),
+                                            "AUTHORITY_UNKNOWN:DESIGNATION"),
+                            "T17a": "CLUSTER_MISMATCH:BACKEND", "T27": "INVALID_TOKEN:MALFORMED",
+                            "T34": "UNSUPPORTED:3F000"}, lineage.CORE_VIEWS | lineage.BRANCH),
+                  (profile, {"q03-held-transaction": "UNSUPPORTED:SESSION_BUSY"}, profile.STOCK))
+        for audit, named, cases in suites:
+            answers = {*named.values(), "TOPOLOGY_CHANGED:CONNECTION", "INVALID_TOKEN:BINDING"}
+            self.assertLessEqual(named.keys(), set(cases))
+            for case in sorted(cases):
+                for answer in sorted(answers):
+                    with self.subTest(audit=audit.__name__, case=case, answer=answer):
+                        self.assertEqual(self.judged(audit, case, answer), named.get(case) == answer)
 
 
 class RuntimeStepTests(unittest.TestCase):

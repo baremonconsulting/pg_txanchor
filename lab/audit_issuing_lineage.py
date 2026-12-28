@@ -42,7 +42,7 @@ from collections import Counter
 from pathlib import Path
 
 from audit_application_profile import need, verify_state, verify_write
-from audit_core import read_findings
+from audit_core import POSITIVE, read_findings
 from audit_direct_protocol import branch_interval
 from audit_lineage import MissingEvidence, audit_command, check, keyed, read_json, rows
 from issuing_lineage_schedule import (
@@ -338,7 +338,33 @@ class Contradicted(RuntimeError):
         self.row = row
 
 
-def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys, qualified=False, judged=False):
+def not_served(caller, family):
+    """How a read of this family can be refused before its cycle.  The declaration does not designate an
+    excluded node.  The application needs the lineage of a token before it can present it; the cycle of the
+    receipt client asks for it."""
+    if family == "excluded-target":
+        return {"AUTHORITY_UNKNOWN:DESIGNATION"}
+    return {"INVALID_TOKEN:BINDING"} if (caller, family) == (APPLICATION, "binding-missing") else set()
+
+
+def basis(read, events):
+    """What a result names as what it rests on, and what the evidence says it has to name.
+
+    A row and a divergence rest on the last observation of the cycle and on the generation that the suite
+    read from the declaration before the read.  Every other result names neither."""
+    def parts(observation, target):
+        return observation and [observation.get(name) for name in (target, "incarnation", "completed", "started")]
+
+    validity = read["validity"]
+    named = [read["revision"], parts(validity, "target" if "target" in (validity or ()) else "endpoint")]
+    if read["outcome"] not in POSITIVE:
+        return named, [None, None]
+    seen = [event["observation"] for event in events if event["phase"] == "replay"]
+    return named, [read["policy_before"], parts(seen[-1], "endpoint") if seen else "an observation"]
+
+
+def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys, qualified=False, judged=False,
+               early=()):
     """The verdict of one read, and what its input lacks to show what was scheduled."""
     case = f"{label}/{entry['case']}"
     request, family = entry["request"], entry["family"]
@@ -494,11 +520,13 @@ def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys
                   f"{case}: the traced comparison differs from the declared and the presented incarnation")
             if judged:
                 differs = [code for code, _ in read_findings(dict(read, value=returned), events,
-                                                             backend=read["backend"])]
+                                                             backend=read["backend"], early=early)]
                 # The cycle releases a limitation witness, and the receipt client misses its receipt.
                 missed = entry["kind"] == "witness" and (answered, read["reason"]) == RECEIPT_MISSED
                 expected = ["workload-refusal"] if missed else []
                 check(differs == expected, f"{case}: {answered} does not follow from {outcome} of the cycle: {differs}")
+                named, required = basis(read, events)
+                check(named == required, f"{case}: {answered} rests on {named}, not on {required}")
         except RuntimeError as error:
             contradiction = error
         if entry["kind"] == "negative":
@@ -564,7 +592,7 @@ def audit_group(path, label, step, group, seed, caller, source_hash, gaps, incon
     for entry in scheduled["reads"]:
         try:
             row, unmet = audit_read(label, entry, reads[entry["case"]], seen[entry["case"]], writes, anchors,
-                                    declarations, standbys, qualified, judged)
+                                    declarations, standbys, qualified, judged, not_served(caller, entry["family"]))
         except MissingEvidence as error:
             gaps.append(str(error))
         except KeyError as error:

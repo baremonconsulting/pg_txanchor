@@ -743,6 +743,7 @@ class UnopenedReadTests(unittest.TestCase):
                 observations=dict(initial=dict(completed=dict(end=END), node="sibling-reader"),
                                   final=dict(completed=dict(end=END + 8), node="sibling-reader")),
                 record_checks={}, events=[], dials=[1, 1], outcome="AUTHORITY_UNKNOWN", rows=None, reason=None,
+                revision=None, validity=None,
                 # No cycle ran for this read, so it has no decision of one.
                 core=None, in_time=None, binding=None, state=None, warnings=[], incarnation=None))
 

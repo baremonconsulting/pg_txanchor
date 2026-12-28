@@ -114,7 +114,8 @@ class Evidence:
             request = f"o3-{case}-{arm}-1"
             target = 0x3000148 + 0x10000 * index
             exact = plan.get("target") != "lsn"
-            token = whole.token(request, 700 + index) if exact else None
+            written = target - 0x28, target
+            token = whole.token(request, 700 + index, written) if exact else None
             fingerprint = record.fingerprint(token) if token else None
             wait_end = start + timedelta(seconds=1)
             design = plan["design"] or "REPLAYED"
@@ -137,7 +138,8 @@ class Evidence:
                        captures=1 if exact else 0, forbidden=["reader.txa4.invalid", "127.0.0.1"])
             self.runs.append(run)
             if exact:
-                run.update(self.result(request, outcome, index, token, pid))
+                run.update(self.result(request, outcome, index, token, pid),
+                           commit=dict(zip(("start_lsn", "end_lsn"), map(record.lsn_text, written))))
                 capture = start - timedelta(milliseconds=500)
                 write = (f"INSERT INTO txa23.orders(id, value) VALUES ({index}, 1)" if caller == "application" else
                          f"SELECT txanchor.capture_write('{request}', 'op', 'x')")
@@ -266,6 +268,16 @@ class AuditTests(unittest.TestCase):
         run = Evidence().run(name)
         for change in (dict(token=None), dict(token=whole.token(name, run["xid"] + 1)), dict(xid=run["xid"] + 1),
                        dict(token=whole.token("another", run["xid"])), dict(token_sha256="0" * 16)):
+            with self.subTest(change=change):
+                evidence = Evidence()
+                evidence.run(name).update(change)
+                self.assertCheck(self.audit(evidence), "core")
+
+    def test_a_token_or_a_target_of_another_commit_record_fails(self):
+        name = "o3-c3a-replay-paused-monitor-1"
+        commit = Evidence().run(name)["commit"]
+        for change in (dict(commit=dict(commit, start_lsn="0/1")), dict(commit=dict(commit, end_lsn="0/1")),
+                       dict(commit=None), dict(target=dict(kind="exact", lsn="0/1", timeline=1))):
             with self.subTest(change=change):
                 evidence = Evidence()
                 evidence.run(name).update(change)

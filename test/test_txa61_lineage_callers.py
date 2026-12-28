@@ -131,6 +131,50 @@ class CycleTests(recorded.Qualified):
                 with self.subTest(caller=caller, change=change.__name__):
                     self.inconsistent(change, expected, caller=caller)
 
+    def test_only_two_families_are_refused_before_their_cycle(self):
+        """Any other result without a decision, a step and a backend has lost them."""
+        def lost(family, reason=None):
+            def change(group):
+                read = group.read(group.cases(family)[0])
+                read.update(core=None, binding=None, incarnation=None, events=[], reason=reason or read["reason"])
+            return change
+
+        # The cycle of the receipt client sees itself that the token names no lineage.
+        self.inconsistent(lost("binding-missing"), "no-cycle", caller=RECEIPT)
+        for caller in CALLERS:
+            with self.subTest(caller=caller):
+                self.inconsistent(lost("sibling-branch"), "no-cycle", caller=caller)
+                self.inconsistent(lost("excluded-target", "LINEAGE"), "no-cycle", caller=caller)
+        self.inconsistent(lost("binding-missing", "MALFORMED"), "no-cycle", caller=APPLICATION)
+
+    def test_a_row_and_a_divergence_name_the_generation_and_the_observation_that_they_rest_on(self):
+        def changed(family, **fields):
+            def change(group):
+                read = group.read(group.cases(family)[0])
+                for name, value in fields.items():
+                    read[name] = value(read[name]) if callable(value) else value
+            return change
+
+        def later(revision):
+            return [*revision[:-1], "another digest"]
+
+        def moved(validity):
+            return dict(validity, completed=dict(validity["completed"], end=validity["completed"]["end"] + 8))
+
+        def other_target(validity):
+            return dict(validity, **{next(name for name in ("target", "endpoint") if name in validity): "another"})
+
+        for caller in CALLERS:
+            for family in ("new-branch", "stable-fork"):
+                for fields in (dict(revision=later), dict(revision=None), dict(validity=moved), dict(validity=None),
+                               dict(validity=other_target)):
+                    with self.subTest(caller=caller, family=family, fields=sorted(fields)):
+                        self.inconsistent(changed(family, **fields), "rests on", caller=caller)
+            # A refusal rests on neither.
+            for fields in (dict(revision=["a generation"]), dict(validity=dict(target="reader"))):
+                with self.subTest(caller=caller, refused=sorted(fields)):
+                    self.inconsistent(changed("sibling-branch", **fields), "rests on", caller=caller)
+
     def test_a_read_that_does_not_say_what_the_cycle_decided_is_missing_evidence(self):
         def unstated(evidence):
             if evidence.group == "siblings":

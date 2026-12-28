@@ -19,6 +19,11 @@ WIRE_REFUSALS = {
 }
 # The client adds a reason to some refusals; the audit knows only those that a case expects.
 WIRE_OUTCOMES = READ_OUTCOMES | set(WIRE_REFUSALS.values())
+# What the client answers before its cycle: the operator does not designate the node, the node belongs to
+# another cluster or has no extension, or the token is not exact.
+UNDESIGNATED = {"T17c", "T23", "T23-undesignated", "T34b"}
+NOT_SERVED = {**dict.fromkeys(UNDESIGNATED, "AUTHORITY_UNKNOWN:DESIGNATION"), "T17a": "CLUSTER_MISMATCH:BACKEND",
+              "T27": "INVALID_TOKEN:MALFORMED", "T34": "UNSUPPORTED:3F000"}
 
 
 def check_release(path, name, response, proof, receipt, oracle, marker, authority, target):
@@ -76,7 +81,7 @@ def check_release(path, name, response, proof, receipt, oracle, marker, authorit
 
 def check_refusal(path, name, response, observed_reader, target, refused_route):
     events = response["trace"]
-    if refused_route or name in {"T17a", "T27", "T34"}:
+    if refused_route or name in NOT_SERVED:
         check(not events, f"{path.name}/{name}: early refusal reached lineage evaluation")
         return
     check(tuple(event["phase"] for event in events) == ("before_history", "replay", "preliminary"),
@@ -89,6 +94,13 @@ def check_refusal(path, name, response, observed_reader, target, refused_route):
           (reader["system"], reader["database"], reader["recovery"]) ==
           (observed_reader["system"], observed_reader["database"], observed_reader["recovery"]),
           f"{path.name}/{name}: inconsistent independent refusal witness")
+
+
+def core_findings(name, observed):
+    """How a result differs from what its cycle decided.  The SQL driver of the scenarios captured these
+    tokens, and it binds them to no lineage."""
+    return read_findings(dict(observed, outcome=observed["actual"], value=observed["receipt"]), observed["trace"],
+                         bound=False, early=[NOT_SERVED[name]] if name in NOT_SERVED else ())
 
 
 def candidate_seed(path, summary):
@@ -130,7 +142,6 @@ def candidate_seed(path, summary):
     baselines = Counter()
     case_counts = Counter()
     isolations = Counter()
-    declined_routes = {"T17c", "T23", "T23-undesignated", "T34b"}
     for name, old_view in views.items():
         new_view = candidate[name]
         old = keyed(old_view["observations"], "request")
@@ -144,7 +155,7 @@ def candidate_seed(path, summary):
         check(isinstance(readers, list) and all(isinstance(reader, str) for reader in readers) and
               len(readers) == len(set(readers)), f"{path.name}/{name}: malformed reader declaration")
         refused_route = new_view["target"] not in readers
-        check(refused_route == (name in declined_routes) and new_view["dialed"] == (0 if refused_route else 1),
+        check(refused_route == (name in UNDESIGNATED) and new_view["dialed"] == (0 if refused_route else 1),
               f"{path.name}/{name}: unexpected routing outcome")
         case_counts[name] = len(new)
         marker = wal[old_view["marker"]] if old_view["marker"] else None
@@ -171,9 +182,7 @@ def candidate_seed(path, summary):
             verdicts["eligible_refusals"] += wanted == "SATISFIED" and actual != wanted
             mismatch = (actual, receipt) != (wanted, expected_receipt)
             verdicts["outcome_mismatches"] += mismatch
-            # The SQL driver of the scenarios captured these tokens, and it binds them to no lineage.
-            verdicts["core_disagreements"] += bool(
-                read_findings(dict(observed, outcome=actual, value=receipt), observed["trace"], bound=False))
+            verdicts["core_disagreements"] += bool(core_findings(name, observed))
             if refused_route:
                 route_refusals[name] += actual == "AUTHORITY_UNKNOWN" and receipt is None
             if mismatch:

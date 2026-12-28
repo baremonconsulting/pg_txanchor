@@ -9,6 +9,7 @@ backend of the case is left."""
 import ctypes
 import os
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import asdict
@@ -39,6 +40,11 @@ from statement_relay import SOURCE, Relay
 
 RELAY_RULE = f"hostnossl all all {SOURCE}/32 scram-sha-256\n"
 WAIT_MS = 10000
+# When a process began, from the epoch and in the unit of txanchor.negotiate().
+BACKEND_START_SQL = """
+    SELECT (extract(epoch FROM backend_start - '2000-01-01 00:00:00+00'::timestamptz) * 1000000)::bigint
+    FROM pg_stat_activity WHERE pid = %s
+"""
 LIBRARY = "pg_txanchor"
 OTHER_USER = "txa61_other"
 
@@ -46,6 +52,12 @@ OTHER_USER = "txa61_other"
 def opening(sql):
     """The text of a statement up to its first parameter, with single spaces."""
     return " ".join(sql.split()).partition("%s")[0]
+
+
+def leased(session, observer):
+    """The process that a session has leased, and when it began, as another connection sees it."""
+    pid = session._identity[2]
+    return dict(leased=pid, leased_since=value(observer, BACKEND_START_SQL, pid))
 
 
 ROLE_SQL = {"receipt": receipt_workload.READER_ROLE_SQL, "application": application_profile.READER_ROLE_SQL}
@@ -276,7 +288,7 @@ class Sessions:
                                    key=caller.key(request), transport=transport, others=[], replaced=False,
                                    **keep or {}) as row:
             def cycle(session):
-                row["leased"] = session._identity[2]
+                row.update(leased(session, self.observers[self.writer.name]))
                 if during is not None:
                     during(session, row, after)
                 begun = time.monotonic()
@@ -316,7 +328,7 @@ class Sessions:
                                    key=caller.key(request), token=caller.token(captured), transport=transport,
                                    reader=node.name, others=[], replaced=False, **keep or {}) as row:
             def cycle(session):
-                row["leased"] = session._identity[2]
+                row.update(leased(session, self.observers[node.name]))
                 if during is not None:
                     during(session, row, after)
                 result = caller.read(session, request, captured, **options)
@@ -729,6 +741,19 @@ def other_settings(run):
             query(observer, f"ALTER ROLE {user} RESET ALL")
 
 
+def write_until(caller, request, budget):
+    """One write with a deadline of its own, and how long after that deadline its result came."""
+    deadline = Deadline(budget)
+    result = caller.capture_once(request, deadline)
+    return dict(recorded(result), request=request, token=caller.token(result), late=time.monotonic() - deadline.at)
+
+
+def deadline_actions(client):
+    """How often each action of a deadline took place in this client so far, by its name."""
+    return Counter({labels[1]: count for labels, count in client.counters.snapshot().items()
+                    if labels[0] == "deadline"})
+
+
 BACKENDS_SQL = """
     SELECT count(*), count(*) FILTER (WHERE wait_event_type = 'Lock') FROM pg_stat_activity WHERE usename = %s
 """
@@ -751,19 +776,20 @@ def expired(run):
                     query(blocker, "SELECT pg_stat_clear_snapshot()")
                     return query(blocker, BACKENDS_SQL, caller.user)[0]
 
-                pending = [pool.submit(caller.capture_once, request, Deadline(plan.EXPIRED_BUDGET))
-                           for request in requests]
+                before = deadline_actions(caller.client)
+                pending = [pool.submit(write_until, caller, request, plan.EXPIRED_BUDGET) for request in requests]
                 row["waiting"] = 0
                 while not all(item.done() for item in pending):
                     row["waiting"] = max(row["waiting"], backends()[1])
                     time.sleep(0.02)
-                row["results"] = [dict(recorded(item.result()), request=request, token=caller.token(item.result()))
-                                  for request, item in zip(requests, pending)]
+                row["results"] = [item.result() for item in pending]
                 returned = time.monotonic()
                 while backends()[0]:
                     require(time.monotonic() < returned + 30, f"{case}: backends of the client are still there")
                     time.sleep(0.02)
                 row["left"] = time.monotonic() - returned
+                require(caller.client.cancels.join(5), f"{case}: a cancel request is still running")
+                row["actions"] = dict(deadline_actions(caller.client) - before)
                 query(blocker, "COMMIT")
                 row["effects"] = [effect for request in requests
                                   for effect in caller.effects(run.observers[run.writer.name], request)]
@@ -890,7 +916,8 @@ class Cascades:
                                    key=caller.key(request), token=caller.token(captured), reader=name, others=[],
                                    upstream=self.upstream[name]) as row:
             with caller.client.open(name) as session:
-                row["leased"] = session._identity[2]
+                with node.connection() as conn:
+                    row.update(leased(session, conn))
                 if moment is not None:
                     at(session, moment, action)
                 result = caller.read(session, request, captured, **options)

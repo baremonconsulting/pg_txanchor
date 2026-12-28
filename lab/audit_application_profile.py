@@ -328,6 +328,13 @@ def audit_barrier(row, writes, anchors, witness):
           f"{case}: non-vacuous incompatible application effect was not held and discarded")
 
 
+def core_findings(case, row):
+    """How a result differs from what its cycle decided.  A session with an open transaction is refused
+    before the cycle, and no other request is."""
+    early = {"UNSUPPORTED:SESSION_BUSY"} if case == "q03-held-transaction" else ()
+    return read_findings(dict(row, value=row["rows"]), row["events"], backend=row["backend"], early=early)
+
+
 def audit_group(root, expected, source_hash):
     builds = rows(root, "build")
     need(len(builds) == 1 and builds[0]["source_manifest_sha256"] == source_hash and
@@ -362,7 +369,7 @@ def audit_group(root, expected, source_hash):
               f"{case}: required operation or isolation witness differs")
         check(row["token"] == writes[row["request"]]["token"], f"{case}: dependency was not genuinely captured")
         check_known_writes(row, writes)
-        differs = read_findings(dict(row, value=row["rows"]), row["events"], backend=row["backend"])
+        differs = core_findings(case, row)
         check(not differs, f"{case}: the result does not follow from its cycle: {differs}")
         check(row["outcome"] == "SATISFIED" or row["rows"] is None, f"{case}: rows escaped on refusal")
         if row["outcome"] == "SATISFIED":

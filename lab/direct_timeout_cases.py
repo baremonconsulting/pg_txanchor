@@ -38,7 +38,7 @@ from callers import CALLERS, write
 from capture_boundaries import configure
 from capture_oracle import query, require, value
 from contract_sql import IDENTITY_SQL, WAIT_SQL
-from direct_fixture import decided
+from direct_fixture import commit_record, decided
 from lineage import parse_exact_token, parse_lsn
 from replication_relay import Relay
 import timeout_diagnostics
@@ -320,9 +320,11 @@ class O3:
         elif case == "c3b-apply-delay":
             self.set_delay(APPLY_DELAY_MS)
             condition = dict(recovery_min_apply_delay_ms=APPLY_DELAY_MS)
+        since = value(self.watch, "SELECT pg_catalog.pg_current_wal_flush_lsn()::text")
         captured = write(self.caller, request)
         token = self.caller.token(captured)
         anchor = parse_exact_token(token)
+        commit = commit_record(self.watch, since, anchor.xid)
         if case == "c2c-in-flight":
             condition = self.await_sent(anchor)
         elif case.startswith(("c3", "c4", "c5")):
@@ -340,7 +342,7 @@ class O3:
             self.release(case)
         entry.update(case=case, arm=arm, rep=rep, request=request, condition=condition, captures=1,
                      target=dict(kind="exact", lsn=timeout_record.lsn_text(anchor.end), timeline=anchor.timeline),
-                     token=token, token_sha256=timeout_record.fingerprint(token), xid=anchor.xid,
+                     token=token, token_sha256=timeout_record.fingerprint(token), xid=anchor.xid, commit=commit,
                      write=dict(decided(captured), outcome=captured.outcome, token=token),
                      forbidden=entry["forbidden"] + [f"op-{request}", "txa4-receipt"])
         return entry

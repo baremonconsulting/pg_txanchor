@@ -64,12 +64,13 @@ def clean_run(case, rep=1, caller="receipt"):
     budget = plan["budget_s"]
     request = f"o1d-{case[0]}-{rep}"
     xid, pid = 700 + rep, 5000 + rep
-    commit = dict(start_lsn=text_lsn(0x3000000 + rep * 0x100), end_lsn=text_lsn(0x3000080 + rep * 0x100))
+    record = 0x3000000 + rep * 0x100, 0x3000080 + rep * 0x100
+    commit = dict(zip(("start_lsn", "end_lsn"), map(text_lsn, record)))
     effects = [dict(value=own_row(caller, request, xid)[0], xid=str(xid))]
     capture = envelope(
         plan["capture"], pid, core="WRITE_FAILED" if case == "b-write-blocked" else plan["capture"],
         in_time=not plan["expired"], reason=None if plan["capture"] == "EXACT" else "57014",
-        state=STATES[plan["capture"]], expired=plan["expired"], token=token(request, xid), xid=xid, pid=pid,
+        state=STATES[plan["capture"]], expired=plan["expired"], token=token(request, xid, record), xid=xid, pid=pid,
         started=0.001, trace=[dict(phase="before_arm", t=0.01), dict(phase="before_write", t=0.02)])
     run = dict(case=case, rep=rep, request=request, budget_s=budget, reserve_s=plan["reserve_s"],
                wait_ms=plan["wait_ms"], deadline_at=budget, condition={}, read=None, control=None, relay=[],
@@ -248,10 +249,36 @@ class AuditTests(unittest.TestCase):
                 find(ev, case)[part].update(core=None, binding=None, incarnation=None)
                 self.assertFinding(ev, "no-decision", case)
 
-    def test_a_refused_write_that_does_not_say_why(self):
+    def test_a_result_that_does_not_say_why(self):
+        for part, case in (("capture", "c-connection-lost"), ("capture", "b-write-blocked"),
+                           ("read", "a-commit-cancelled"), ("read", "e-wait-timeout"), ("read", "g-read-blocked")):
+            with self.subTest(case=case, part=part):
+                ev = evidence()
+                find(ev, case)[part]["reason"] = None
+                self.assertFinding(ev, "no-reason", case)
+
+    def test_only_the_read_after_the_deadline_is_refused_before_its_cycle(self):
+        """A result that lost its decision, its steps and its backend would pass for one."""
+        lost = dict(core=None, binding=None, incarnation=None, trace=[])
+        for part, case in (("read", "e-wait-timeout"), ("read", "g-read-blocked"), ("control", "a-commit-cancelled"),
+                           ("capture", "b-write-blocked")):
+            with self.subTest(case=case, part=part):
+                ev = evidence()
+                find(ev, case)[part].update(lost, outcome="TIMEOUT", reason="DEADLINE", value=None)
+                self.assertFinding(ev, "no-cycle", case)
         ev = evidence()
-        find(ev, "c-connection-lost")["capture"]["reason"] = None
-        self.assertFinding(ev, "no-reason", "c-connection-lost")
+        find(ev, "a-commit-cancelled")["read"]["reason"] = "CONNECTION"
+        self.assertFinding(ev, "no-cycle", "a-commit-cancelled")
+
+    def test_a_token_of_another_commit_record(self):
+        for name in ("start_lsn", "end_lsn"):
+            with self.subTest(name=name):
+                ev = evidence()
+                find(ev, "e-wait-timeout")["server"]["commit"][name] = "0/3000008"
+                self.assertFinding(ev, "other-record", "e-wait-timeout")
+        ev = evidence()
+        find(ev, "e-wait-timeout")["server"]["commit"] = None
+        self.assertFinding(ev, "no-record", "e-wait-timeout")
 
     def test_a_result_of_another_backend_than_the_one_that_the_suite_saw(self):
         for part, case in (("read", "e-wait-timeout"), ("capture", "b-write-blocked"),

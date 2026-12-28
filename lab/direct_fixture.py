@@ -27,6 +27,11 @@ READER_USER = "txa4_reader"
 # The deadline of a request for which a suite sets none.  No suite relies on it.
 REQUEST_BUDGET_S = 3600
 REPLAY_BARRIER = "txa4-before-replay-completion"
+COMMIT_RECORD_SQL = """
+    SELECT start_lsn::text, end_lsn::text
+    FROM public.pg_get_wal_records_info(%s, pg_catalog.pg_current_wal_flush_lsn())
+    WHERE resource_manager = 'Transaction' AND record_type = 'COMMIT' AND xid = %s::xid
+"""
 
 
 def _jsonable(item):
@@ -35,6 +40,13 @@ def _jsonable(item):
     if isinstance(item, datetime):
         return item.isoformat()
     return item
+
+
+def commit_record(connection, since, xid):
+    """Where the COMMIT record of the transaction starts and ends in the log of the writer, or None.
+    The log is read from the position `since`, taken before the write."""
+    rows = query(connection, COMMIT_RECORD_SQL, since, str(xid & 0xFFFFFFFF))
+    return dict(start_lsn=rows[0][0], end_lsn=rows[0][1]) if rows else None
 
 
 def decided(result):

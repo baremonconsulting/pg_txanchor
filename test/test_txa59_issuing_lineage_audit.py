@@ -137,6 +137,8 @@ REFUSED = refused_at_coverage("HISTORY_UNKNOWN")
 OTHER = {"designated": "other-branch", "other-branch": "designated"}
 # The phase of a read at which the fixture replaces the declaration, by family.
 REPLACED = {"authority-replaced": "preliminary", "declaration-replaced": "issuing_lineage"}
+# What the client names where no comparison with an observation of the read node refused the read.
+WHY = {"AUTHORITY_UNKNOWN": "LINEAGE", "INVALID_TOKEN": "BINDING", "TOPOLOGY_CHANGED": "GENERATION"}
 
 
 # An answer of a client that releases a read whatever the comparison of the incarnations said.
@@ -345,6 +347,12 @@ class Group:
             return "TOPOLOGY_CHANGED", events[:first + (1 if events[first]["verdict"] == "BEHIND" else 2)]
         return "SATISFIED", events
 
+    def basis(self, observation):
+        """The last observation as the result of each caller names it."""
+        names = ("incarnation", "completed", "started")
+        return (dict({name: observation[name] for name in names}, target=observation["endpoint"]) if self.receipt else
+                observation)
+
     def protected_read(self, entry):
         write = self.writes[entry["request"]]
         anchor = parse_exact_token(write["token"])
@@ -383,12 +391,16 @@ class Group:
         answered = "HISTORY_UNKNOWN" if self.receipt and outcome == "SATISFIED" and not rows else outcome
         cycle = {}
         if self.judged:
-            # The receipt client sees within its cycle that a dependency names no lineage.
-            began = bool(events) or self.receipt and presented is None
+            # The receipt client sees within its cycle that a dependency names no lineage.  An answer that a
+            # test gives to an opened read is one of the cycle too, whatever it traced.
+            began = bool(events) or not unopened and answer is not None or self.receipt and presented is None
             cycle = dict(core=outcome if began else None, in_time=None if unopened else True, state=None, warnings=[],
                          binding="issuing-lineage" if began and presented is not None else None,
                          incarnation=incarnation(READER_BACKEND) if began else None,
-                         reason=None if answered == outcome else "RECEIPT_MISMATCH")
+                         reason="RECEIPT_MISMATCH" if answered != outcome else "DESIGNATION" if unopened else
+                         events[-1]["sqlstate"] if traced[-1:] == ["read_error"] else WHY.get(outcome))
+        named = [event["observation"] for event in events if event["phase"] == "replay"
+                 and answered in ("SATISFIED", "DIVERGED")]
         self.save("app-reads", dict(dict(
             case=entry["case"], token=write["token"], request=entry["request"], key=entry["key"], expected=None,
             isolation=entry["isolation"], wait_ms=15000 if entry["wait"] else None, reader=entry["reader"],
@@ -401,7 +413,8 @@ class Group:
                               final=seen(entry, history, replayed, backend=OBSERVER_BACKEND)),
             record_checks={entry["request"]: source.decoded(anchor)} if held else {},
             events=events, timing=[], started_ns=started, finished_ns=self.now(), outcome=answered,
-            rows=rows if answered == "SATISFIED" else None, revision=None, validity=None), **unopened, **cycle))
+            rows=rows if answered == "SATISFIED" else None, revision=before["revision"] if named else None,
+            validity=self.basis(named[-1]) if named else None), **unopened, **cycle))
         nodes = dict(self.clusters, **{name: self.clusters[upstream] for name, upstream in self.standbys.items()})
         bound = dict(issued_lineage=issued, presented_lineage=presented, replaced=replaced) if qualified else {}
         self.save("lineage-observations", dict(
@@ -1282,14 +1295,22 @@ class QualificationFindingTests(Qualified):
                             "issuing-lineage" in finding for finding in report["findings"]))
 
     def test_a_sibling_dependency_that_another_check_refused_is_not_as_required(self):
-        def undeclared(entry, events):
-            return "AUTHORITY_UNKNOWN", []
+        def failed(entry, events):
+            return "HISTORY_UNKNOWN", [*events, dict(phase="read_error", sqlstate="42501")]
 
         for family in ("sibling-branch", "mirror"):
             with self.subTest(family=family):
-                report = self.failed({family: undeclared}, not_as_required=4 * len(SEEDS))
-                self.assertTrue(all("AUTHORITY_UNKNOWN decided by declaration" in finding
+                report = self.failed({family: failed}, not_as_required=4 * len(SEEDS))
+                self.assertTrue(all("HISTORY_UNKNOWN decided by session-error" in finding
                                     for finding in report["findings"]))
+
+    def test_a_sibling_dependency_refused_as_required_without_a_comparison_of_its_lineage_fails(self):
+        for family in ("sibling-branch", "mirror"):
+            with self.subTest(family=family):
+                report = self.failed({family: lambda entry, events: ("AUTHORITY_UNKNOWN", [])})
+                self.assertGreaterEqual(len(report["inconsistencies"]), 4 * len(SEEDS))
+                self.assertTrue(all(f"/{family}-" in item and "no-trace" in item
+                                    for item in report["inconsistencies"]))
 
     def test_a_divergence_that_is_answered_otherwise_is_not_as_required(self):
         report = self.failed({"stable-fork": REFUSED}, not_as_required=4 * len(SEEDS), false_diverged=0)

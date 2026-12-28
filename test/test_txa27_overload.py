@@ -442,6 +442,11 @@ def text_lsn(number):
     return f"{number >> 32:X}/{number & 0xFFFFFFFF:X}"
 
 
+def commit_record(index):
+    """Where the COMMIT record of the request with this number starts and ends."""
+    return 0x100000 + index * 0x100 - 0x20, 0x100000 + index * 0x100
+
+
 def own_row(caller, request, index, xid):
     """What the writer holds for the request, and the phase with which a read's snapshot holds it."""
     if caller == "application":
@@ -466,8 +471,8 @@ def simulate(arm, repetition=1, caller="receipt"):
         name = f"o2-r{repetition}-{arm['name']}-{index}"
         record = dict(index=index, request=name, scheduled=offset, started=offset + 0.001, outcome=None,
                       writer_opened=offset + 0.001, writer_pid=10000 + index, captured=offset + 0.011,
-                      capture="EXACT", token=whole.token(name, 1000 + index), xid=1000 + index,
-                      writer_closed=offset + 0.012, submitted=offset + 0.013, core=None, end=0x100000 + index * 0x100,
+                      capture="EXACT", token=whole.token(name, 1000 + index, commit_record(index)), xid=1000 + index,
+                      writer_closed=offset + 0.012, submitted=offset + 0.013, core=None, end=commit_record(index)[1],
                       write=whole.envelope("EXACT", 10000 + index, state="COMMITTED"))
         row, record["snapshot"] = own_row(caller, name, index, record["xid"])
         record["effects"] = [dict(value=row, xid=str(record["xid"]))]
@@ -585,8 +590,7 @@ def simulate(arm, repetition=1, caller="receipt"):
                 settings_before=dict(reader=delayed, writer=WRITER_SETTINGS),
                 settings_after=dict(reader=READER_SETTINGS, writer=WRITER_SETTINGS),
                 start_lsn="0/100000", logs_before=dict(writer=0, reader=0), logs_after=dict(writer=0, reader=0))
-    commits = [[str(1000 + r["index"]), text_lsn(0x100000 + r["index"] * 0x100 - 0x20),
-                text_lsn(0x100000 + r["index"] * 0x100)] for r in records]
+    commits = [[str(1000 + r["index"]), *map(text_lsn, commit_record(r["index"]))] for r in records]
     return dict(meta=meta, events=events, records=records, commits=commits, caller=caller,
                 samples=dict(tag=tag, samples=samples,
                              bystander=[dict(t=k / 2, ok=True, seconds=0.002) for k in range(int(ended * 2))]),
@@ -721,6 +725,31 @@ class AuditTests(unittest.TestCase):
         evidence = simulate(TINY)
         self.records(evidence, "TIMEOUT")[0]["effects"] = []
         self.assert_finds(evidence, "state-untrue", "check_core")
+
+    def test_a_token_of_another_commit_record(self):
+        for place, position in ((1, "0/100008"), (2, "0/100010")):
+            evidence = simulate(TINY)
+            xid = self.records(evidence, "TIMEOUT")[0]["xid"]
+            next(commit for commit in evidence["commits"] if commit[0] == str(xid))[place] = position
+            self.assert_finds(evidence, "other-record", "check_core")
+        evidence = simulate(TINY)
+        xid = self.records(evidence, "TIMEOUT")[0]["xid"]
+        evidence["commits"] = [commit for commit in evidence["commits"] if commit[0] != str(xid)]
+        self.assert_finds(evidence, "no-record", "check_core")
+
+    def test_only_an_arm_without_a_gate_has_no_connection_for_a_read(self):
+        """A read that lost its decision, its steps and its backend would pass for one without a session."""
+        lost = dict(whole.unopened("AUTHORITY_UNKNOWN", reason="CONNECTION"), value=None)
+        for name, expected in (("paused", True), ("no-gate", False)):
+            for reason, found in (("CONNECTION", expected), ("DESIGNATION", True)):
+                evidence = simulate(dict(TINY, name=name))
+                record = next(r for r in self.records(evidence, "TIMEOUT") if "reader_pid" in r)
+                record.update(lost, reason=reason)
+                for key in ("reader_pid", "opened", "read_trace"):
+                    del record[key]
+                with self.subTest(arm=name, reason=reason):
+                    codes = self.audit_of(evidence)[0]["arms"][evidence["meta"]["tag"]]["findings"]
+                    self.assertEqual(found, "no-cycle" in codes, codes)
 
     def test_a_write_without_a_result_that_left_a_row(self):
         evidence = simulate(TINY)

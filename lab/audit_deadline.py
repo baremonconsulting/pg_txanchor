@@ -34,7 +34,8 @@ import argparse
 import json
 from pathlib import Path
 
-from audit_core import own_write_findings, read_findings, timing_findings, write_findings
+from audit_core import own_write_findings, read_findings, record_findings, timing_findings, write_findings
+from audit_lineage import lsn
 
 CALLERS = ("receipt", "application")
 HARD_GRACE_S = 1.0       # the client shuts the socket down this long after the deadline
@@ -79,6 +80,8 @@ PLAN = {
         capture="EXACT", expired=False, read="TIMEOUT", control=None),
 }
 WRITTEN = ("a-commit-cancelled", "c-connection-lost", "d-network-held")
+# This read is asked for after its deadline, so it gets no session.  Every other request had its cycle.
+NOT_SERVED = {("a-commit-cancelled", "read"): {"TIMEOUT:DEADLINE"}}
 # The state that each capture has to report.  The one that is TIMEOUT had sent its write.
 STATES = {"EXACT": "COMMITTED", "COMMIT_UNKNOWN": "UNKNOWN", "TIMEOUT": "NOT_COMMITTED"}
 
@@ -155,11 +158,17 @@ class Run:
             if got != self.plan[part]:
                 self.find("outcome", f"{part} {got}, planned {self.plan[part]}")
             if got is not None:
-                for code, detail in read_findings(entry, entry["trace"], backend=entry["pid"], timed=True):
+                for code, detail in read_findings(entry, entry["trace"], backend=entry["pid"], timed=True,
+                                                  early=NOT_SERVED.get((self.case, part), ())):
                     self.find(code, f"{part}: {detail}")
         if capture.get("outcome") is not None:
             for code, detail in write_findings(capture, capture["trace"], self.run["server"]["effects"] or [],
                                                state=STATES[self.plan["capture"]], backend=capture["pid"], timed=True):
+                self.find(code, f"capture: {detail}")
+        if capture.get("outcome") == "EXACT":
+            commit = self.run["server"].get("commit") or dict(start_lsn=None, end_lsn=None)
+            for code, detail in record_findings(capture["token"], *(
+                    position and lsn(position) for position in (commit["start_lsn"], commit["end_lsn"]))):
                 self.find(code, f"capture: {detail}")
         for part in ("capture", "read", "control"):
             entry = self.run.get(part)

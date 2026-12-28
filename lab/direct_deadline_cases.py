@@ -50,7 +50,7 @@ from callers import CALLERS, write
 from capture_boundaries import configure
 from capture_oracle import query, require, value
 from direct_authority import Refusal
-from direct_fixture import TracedClient, TracedSession, decided, not_opened
+from direct_fixture import TracedClient, TracedSession, commit_record, decided, not_opened
 from direct_timeout_cases import DIAG_USER, STREAM, TimeoutFixture
 from lineage import parse_exact_token, parse_lsn
 from replication_relay import Relay
@@ -82,11 +82,6 @@ RECEIVERS_SQL = "SELECT count(*) FROM pg_catalog.pg_stat_wal_receiver"
 CLIENT_BACKENDS_SQL = """
     SELECT count(*) FROM pg_catalog.pg_stat_activity
     WHERE usename = ANY(%s) AND pid <> pg_catalog.pg_backend_pid()
-"""
-COMMIT_SQL = """
-    SELECT start_lsn::text, end_lsn::text
-    FROM public.pg_get_wal_records_info(%s, pg_catalog.pg_current_wal_flush_lsn())
-    WHERE resource_manager = 'Transaction' AND record_type = 'COMMIT' AND xid = %s::xid
 """
 STANDBY_LOCK_SQL = """
     SELECT EXISTS (SELECT FROM pg_catalog.pg_locks
@@ -448,8 +443,8 @@ class Lab:
                 run.setdefault("deadline_at", None)
                 run["server"]["backends_after"] = self.quiet()
                 xid = run["capture"].get("xid")
-                rows = query(self.watch, COMMIT_SQL, start_lsn, str(xid & 0xFFFFFFFF)) if xid is not None else []
-                run["server"]["commit"] = dict(start_lsn=rows[0][0], end_lsn=rows[0][1]) if rows else None
+                if xid is not None:
+                    run["server"]["commit"] = commit_record(self.watch, start_lsn, xid)
                 run["server"]["effects"] = self.caller.effects(self.watch, request)
                 after = self.log_sizes()
                 run["logs"] = {node: [logs[node], after[node]] for node in logs}

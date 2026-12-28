@@ -206,7 +206,7 @@ EXPIRED, EXPIRED_BUDGET = 30, 2.0
 # The state of each of these writes, and what it can name as its reason: the cancel that ended its
 # statement, or the connection that the client gave up.  An opening ends before there is either.
 EXPIRED_WRITES = {"expired-writes": ("NOT_COMMITTED", {"57014", "CONNECTION_LOST"}),
-                  "expired-openings": ("NOT_STARTED", {None})}
+                  "expired-openings": ("NOT_STARTED", {"DEADLINE"})}
 
 # --- The upstream of a cascading standby is promoted. --------------------------------------------------
 # Whether the operator designated the promoted node, whether its history is the designated one, and

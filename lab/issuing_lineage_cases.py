@@ -170,7 +170,8 @@ def unopened(fixture, writer, reader, entry, dependency, wait_ms):
         authority=dict(writer=writer.name), policy_before=revision,
         policy_after=client.authority_file.load().revision,
         observations=dict(initial=position, final=sample(reader)), record_checks={}, events=[],
-        dials=[dials, len(client.dials)], started_ns=started, finished_ns=finished, rows=None, **refused))
+        dials=[dials, len(client.dials)], started_ns=started, finished_ns=finished, rows=None, revision=None,
+        validity=None, **refused))
 
 
 @contextmanager

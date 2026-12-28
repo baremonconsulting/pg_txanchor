@@ -33,7 +33,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from audit_core import own_write_findings, read_findings, timing_findings, write_findings
+from audit_core import own_write_findings, read_findings, record_findings, timing_findings, write_findings
 
 CALLERS = ("receipt", "application")
 LINGER_S = 0.5          # a backend may outlive its client's close by this much
@@ -156,12 +156,25 @@ class Arm:
     def deadline(self):
         return self.arm.get("admission") == "client"
 
+    @property
+    def early(self):
+        """What a read of this arm can get before its cycle.  The client turns it away when its queue is full,
+        or when the time that is left is not enough for a cycle.  Without a gate the server may have no
+        connection left for it."""
+        if self.deadline:
+            return {"REJECTED:READ_QUEUE", "TIMEOUT:READ_QUEUE", "TIMEOUT:CONNECTION", "TIMEOUT:DEADLINE"}
+        return {"AUTHORITY_UNKNOWN:CONNECTION"} if self.arm["name"] == "no-gate" else set()
+
     def find(self, code, detail):
         self.findings.append((code, detail))
 
+    def commit_record(self, record):
+        """Where the COMMIT record of the request's own transaction starts and ends on the writer."""
+        xid = record.get("xid")
+        return (None, None) if xid is None else self.commits.get(int(xid) & 0xFFFFFFFF, (None, None))
+
     def commit_end(self, record):
-        found = self.commits.get(int(record["xid"]) & 0xFFFFFFFF) if record.get("xid") is not None else None
-        return found[1] if found else None
+        return self.commit_record(record)[1]
 
     def replay_after(self, t, stamp=None):
         """The replay position of the first reader sample taken at or after t.
@@ -417,6 +430,8 @@ class Arm:
                 write = dict(record["write"], outcome=record["capture"], token=record["token"])
                 found += write_findings(write, record.get("write_trace"), effects, backend=record["writer_pid"],
                                         timed=self.deadline)
+                if record["capture"] == "EXACT":
+                    found += record_findings(record["token"], *self.commit_record(record))
                 if self.deadline:
                     found += timing_findings(write, record["captured"], record["deadline_at"], BUDGET_SLACK_S,
                                              self.arm["reserve_s"])
@@ -432,7 +447,8 @@ class Arm:
             elif "submitted" in record and record["outcome"] is not None:
                 # Without a session there was no cycle, and so no steps.
                 steps = record.get("read_trace") if "reader_pid" in record else []
-                found += read_findings(record, steps, backend=record.get("reader_pid"), timed=self.deadline)
+                found += read_findings(record, steps, backend=record.get("reader_pid"), timed=self.deadline,
+                                       early=self.early)
                 if self.deadline:
                     found += timing_findings(record, record["finished"], record["deadline_at"], BUDGET_SLACK_S,
                                              self.arm["reserve_s"])

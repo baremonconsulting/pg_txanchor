@@ -100,6 +100,7 @@ class CycleTests(unittest.TestCase):
     def read(self, *steps, **changes):
         results, row = Results(), dict(whole.envelope("HISTORY_UNKNOWN", 4242, **changes), receipt=None)
         results.compare("sibling", row["outcome"], equal_fork_oracle(row["outcome"]), "SATISFIED", lost="sibling")
+        steps = steps or [whole.observed("initial", "HISTORY_UNKNOWN", 4242)]
         results.follows("sibling", row, row["receipt"], [dict(phase="issuing_lineage"), *steps], 4242)
         return results.summary()
 
@@ -124,7 +125,19 @@ class CycleTests(unittest.TestCase):
                                  (dict(incarnation=dict(self.HOME, random=None)), "no-incarnation"),
                                  (dict(incarnation=dict(self.HOME, pid=4243)), "other-backend")):
             with self.subTest(finding=finding):
-                self.assertEqual(finding, self.read(**changes)["disagreements"][0]["finding"])
+                self.assertIn(finding, [found["finding"] for found in self.read(**changes)["disagreements"]])
+
+    def test_only_a_request_for_a_session_at_work_is_refused_before_its_cycle(self):
+        """Any other result that has no decision, no steps and no backend has lost them."""
+        busy = dict(whole.unopened("UNSUPPORTED", reason="LEASE_BUSY"), trace=[], backend=None)
+        for name, reason, found in (("contender", "LEASE_BUSY", []), ("contender", "SESSION_BUSY", ["no-cycle"]),
+                                    ("holder", "LEASE_BUSY", ["no-cycle"]), ("next", "LEASE_BUSY", ["no-cycle"])):
+            with self.subTest(name=name, reason=reason):
+                results, early = Results(), audit.CONTENDED.get(name, ())
+                results.answered("read", dict(busy, reason=reason), None, early)
+                results.wrote("write", dict(busy, reason=reason, state="NOT_STARTED", token=None), "NOT_STARTED", [],
+                              [], None, early)
+                self.assertEqual(found * 2, [found["finding"] for found in results.disagreements])
 
     def written(self, state, wanted, rows, outcome="COMMIT_UNKNOWN", token=None, **changes):
         results = Results()

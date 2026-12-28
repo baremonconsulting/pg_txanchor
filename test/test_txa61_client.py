@@ -20,7 +20,9 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "test"))
 import scripted_backend as sb  # noqa: E402
-from scripted_backend import Backend, Client, Clock, Deadline, Script, exact_token, opened, statements  # noqa: E402
+from scripted_backend import (  # noqa: E402
+    Backend, Client, Clock, Deadline, Due, Script, exact_token, opened, statements,
+)
 
 DEPENDENCY = exact_token("dependency")
 SHORT, SLACK = 0.2, 1.5
@@ -745,17 +747,15 @@ class DeadlineTests(unittest.TestCase):
     def test_the_cancel_reaches_a_blocked_statement(self, caller):
         for writer in (False, True):
             with self.subTest(writer=writer):
-                backend, cancelled = Backend(writer=writer), threading.Event()
+                backend, due, cancelled = Backend(writer=writer), Due(), threading.Event()
 
                 def blocked(params):
-                    cancelled.wait(10)
+                    self.assertTrue(cancelled.wait(10))
                     return sb.sql_error("57014")
 
-                backend.answers[caller.write_sql if writer else caller.read_sql] = blocked
-                session, direct = opened(self, backend, deadline=Deadline(SHORT), cancel=cancelled.set)
-                start = time.monotonic()
+                backend.answers[caller.write_sql if writer else caller.read_sql] = due.during(blocked)
+                session, direct = opened(self, backend, deadline=due, cancel=cancelled.set)
                 result = caller.write(session) if writer else caller.read(session)
-                self.assertLess(time.monotonic() - start, SHORT + SLACK)
                 self.assertEqual("TIMEOUT", result.outcome)
                 self.assertTrue(direct.cancels.join(5))
                 self.assertEqual([(backend.writer and "writer" or "reader", f"{'writer' if writer else 'reader'}_role",
@@ -764,31 +764,27 @@ class DeadlineTests(unittest.TestCase):
 
     @both
     def test_a_statement_that_ignores_the_cancel_loses_its_socket(self, caller):
-        backend = Backend()
-        backend.answers[caller.read_sql] = backend.cut
-        session, direct = opened(self, backend, deadline=Deadline(SHORT))
+        backend, due = Backend(), Due()
+        backend.answers[caller.read_sql] = due.during(backend.cut)
+        session, direct = opened(self, backend, deadline=due)
         direct.watchdog._grace = SHORT
-        start = time.monotonic()
         result = caller.read(session)
-        elapsed = time.monotonic() - start
+        elapsed = time.monotonic() - due.at
         self.assertEqual("TIMEOUT", result.outcome)
-        self.assertGreaterEqual(elapsed, 2 * SHORT - 0.05)
-        self.assertLess(elapsed, 2 * SHORT + SLACK)
+        self.assertGreaterEqual(elapsed, SHORT)
+        self.assertLess(elapsed, SHORT + SLACK)
         counts = direct.counters.snapshot()
         self.assertEqual((1, 1), (counts["deadline", "expired"], counts["deadline", "abandoned"]))
 
     @both
     def test_no_cancel_once_the_commit_is_acknowledged(self, caller):
         """The transaction is committed; a cancel could only cost its token."""
-        backend = Backend(writer=True)
-
-        def slow(params):
-            time.sleep(2 * SHORT)
-
-        backend.answers[statements.TAKE_SQL] = slow
-        session, direct = opened(self, backend, deadline=Deadline(SHORT))
+        backend, due = Backend(writer=True), Due()
+        backend.answers[statements.TAKE_SQL] = due.during()
+        session, direct = opened(self, backend, deadline=due)
         result = caller.write(session)
         self.assertEqual(("EXACT", True), (result.outcome, result.expired))
+        self.assertTrue(direct.cancels.join(5))
         self.assertEqual([], direct.cancelled)
 
     @both
@@ -813,13 +809,9 @@ class DeadlineTests(unittest.TestCase):
     @both
     def test_after_a_fired_deadline_the_session_serves_nothing_more(self, caller):
         """The cancel may still be on its way."""
-        backend = Backend()
-
-        def slow(params):
-            time.sleep(2 * SHORT)
-
-        backend.answers[caller.read_sql] = slow
-        session, direct = opened(self, backend, deadline=Deadline(SHORT))
+        backend, due = Backend(), Due()
+        backend.answers[caller.read_sql] = due.during()
+        session, direct = opened(self, backend, deadline=due)
         self.assertEqual("TIMEOUT", caller.read(session).outcome)
         self.assertTrue(backend.closed)
         self.assertEqual(1, direct.counters.snapshot()["lease", "DEADLINE"])

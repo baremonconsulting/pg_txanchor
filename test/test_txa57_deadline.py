@@ -18,8 +18,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "test"))
 import scripted_backend as sb  # noqa: E402
 from scripted_backend import (  # noqa: E402
-    BEHIND, COVERED, Backend, Client, Clock, Deadline, Refusal, Script, client, exact_token, load, opened, psycopg2,
-    sql_error, statements,
+    BEHIND, COVERED, Backend, Client, Clock, Deadline, Due, Refusal, Script, client, exact_token, load, opened,
+    psycopg2, sql_error, statements,
 )
 
 gates, = load("admission_gate")
@@ -250,11 +250,10 @@ class OpenTests(unittest.TestCase):
         self.assertEqual("AUTHORITY_UNKNOWN", self.refusal(direct, deadline=Deadline(5)))
 
     def test_full_queue_is_rejected_at_once_without_a_connection(self):
-        direct = self.make(read_limit=1, read_queue=0)
+        direct = self.make(read_limit=1, read_queue=0, admission_log=True)
         self.hold(direct)
-        start = time.monotonic()
         self.assertEqual("REJECTED", self.refusal(direct, deadline=Deadline(10)))
-        self.assertLess(time.monotonic() - start, 0.5)
+        self.assertEqual(["admit", "reject"], [event["event"] for event in direct.admission.events])
         self.assertEqual(1, len(direct.dials))
 
     def test_queue_time_counts_towards_the_deadline(self):
@@ -270,18 +269,18 @@ class OpenTests(unittest.TestCase):
         # A read admitted later could not wait at all: the WAIT keeps the reserve.
         direct = self.make(read_limit=1, read_queue=1, read_reserve_s=SHORT)
         self.hold(direct)
-        start = time.monotonic()
-        self.assertEqual("TIMEOUT", self.refusal(direct, deadline=Deadline(3 * SHORT)))
+        start, deadline = time.monotonic(), Deadline(3 * SHORT)
+        with mock.patch.object(direct.admission, "enter", wraps=direct.admission.enter) as enter:
+            self.assertEqual("TIMEOUT", self.refusal(direct, deadline=deadline))
         self.assertGreaterEqual(time.monotonic() - start, 1.8 * SHORT)
-        self.assertLess(time.monotonic() - start, 2.8 * SHORT)
+        self.assertAlmostEqual(deadline.at - SHORT, enter.call_args.args[0], places=3)
         self.assertEqual(1, len(direct.dials))
 
     def test_a_read_without_time_for_its_reserve_never_queues(self):
-        direct = self.make(read_limit=1, read_queue=1, read_reserve_s=1.0)
+        direct = self.make(read_limit=1, read_queue=1, read_reserve_s=1.0, admission_log=True)
         self.hold(direct)
-        start = time.monotonic()
         self.assertEqual("TIMEOUT", self.refusal(direct, deadline=Deadline(0.5)))
-        self.assertLess(time.monotonic() - start, SHORT)
+        self.assertEqual(["admit", "late"], [event["event"] for event in direct.admission.events])
         self.assertEqual((1, 0), direct.admission.state())
 
     def test_a_queued_open_takes_the_released_slot(self):
@@ -409,13 +408,13 @@ class ReadTests(unittest.TestCase):
         self.assertEqual([], backend.statements())
 
     def test_the_watchdog_cancel_is_a_timeout_not_cancelled(self):
-        cancelled = threading.Event()
+        due, cancelled = Due(), threading.Event()
 
         def wait(params):
             cancelled.wait(10)
             return sql_error("57014", "canceling statement due to user request")
 
-        session, backend = self.reader(wait=wait, deadline=Deadline(SHORT), cancel=cancelled.set, reserve=0.0)
+        session, backend = self.reader(wait=due.during(wait), deadline=due, cancel=cancelled.set, reserve=0.0)
         self.assertEqual("TIMEOUT", self.read(session).outcome)
         self.assertTrue(backend.closed)
 
@@ -424,28 +423,27 @@ class ReadTests(unittest.TestCase):
         self.assertEqual("CANCELLED", self.read(session, 1000).outcome)
 
     def test_a_cut_socket_is_a_timeout(self):
-        hung = threading.Event()
+        due, hung = Due(), threading.Event()
         self.addCleanup(hung.set)
-        session, backend = self.reader(deadline=Deadline(SHORT), cancel=hung.wait, reserve=0.0)
+        session, backend = self.reader(deadline=due, cancel=hung.wait, reserve=0.0)
         session._client.watchdog._grace = SHORT
-        backend.answers[statements.WAIT_SQL] = backend.cut
+        backend.answers[statements.WAIT_SQL] = due.during(backend.cut)
         start = time.monotonic()
         self.assertEqual("TIMEOUT", self.read(session).outcome)
         self.assertLess(time.monotonic() - start, 2 * SHORT + SLACK)
 
     def test_a_deadline_passed_during_the_wait_starts_no_snapshot(self):
-        def wait(params):
-            time.sleep(SHORT * 1.5)
-            return ("success",)
-
-        session, backend = self.reader(wait=wait, deadline=Deadline(SHORT), reserve=0.0)
+        due = Due()
+        session, backend = self.reader(wait=due.during(("success",)), deadline=due, reserve=0.0)
         self.assertEqual("TIMEOUT", self.read(session).outcome)
+        self.assertIn(statements.WAIT_SQL, backend.statements())
         self.assertNotIn(RECEIPTS, backend.statements())
         self.assertTrue(backend.closed)
 
     def test_a_result_decided_after_the_deadline_is_never_satisfied(self):
-        session, backend = self.reader(deadline=Deadline(SHORT), reserve=0.0)
-        backend.answers[statements.OBSERVE_SQL] = Script(None, None, lambda params: time.sleep(SHORT * 1.5))
+        due = Due()
+        session, backend = self.reader(deadline=due, reserve=0.0)
+        backend.answers[statements.OBSERVE_SQL] = Script(None, None, due.during())
         self.assertEqual("TIMEOUT", self.read(session).outcome)
         self.assertIn(RECEIPTS, backend.statements())
 
@@ -461,12 +459,8 @@ class ReadTests(unittest.TestCase):
     def test_a_wait_that_succeeded_is_never_reported_as_a_timeout(self):
         recorder = types.SimpleNamespace(contexts=[])
         recorder.submit = recorder.contexts.append
-
-        def wait(params):
-            time.sleep(SHORT * 1.5)
-            return ("success",)
-
-        session, _ = self.reader(wait=wait, deadline=Deadline(SHORT), reserve=0.0, diagnostics=recorder)
+        due = Due()
+        session, _ = self.reader(wait=due.during(("success",)), deadline=due, reserve=0.0, diagnostics=recorder)
         self.assertEqual("TIMEOUT", self.read(session).outcome)
         self.assertEqual([], recorder.contexts)
 
@@ -489,58 +483,55 @@ class CaptureTests(unittest.TestCase):
         self.assertIn("COMMIT", backend.statements())
 
     def test_expiry_before_commit_never_sends_commit(self):
-        session, backend = self.writer({WRITE: lambda params: time.sleep(SHORT * 1.5)}, deadline=Deadline(SHORT))
+        due = Due()
+        session, backend = self.writer({WRITE: due.during()}, deadline=due)
         self.expect(session, "TIMEOUT", expired=True, state="NOT_COMMITTED")
         self.assertNotIn("COMMIT", backend.statements())
         self.assertTrue(backend.closed)
 
     def test_a_cancelled_blocked_write_is_a_timeout(self):
-        cancelled = threading.Event()
+        due, cancelled = Due(), threading.Event()
 
         def write(params):
             cancelled.wait(10)
             return sql_error("57014", "canceling statement due to user request")
 
-        session, backend = self.writer({WRITE: write}, deadline=Deadline(SHORT), cancel=cancelled.set)
+        session, backend = self.writer({WRITE: due.during(write)}, deadline=due, cancel=cancelled.set)
         self.expect(session, "TIMEOUT", expired=True, state="NOT_COMMITTED")
         self.assertNotIn("COMMIT", backend.statements())
 
     def test_a_cancelled_commit_wait_keeps_the_exact_token(self):
-        cancelled = threading.Event()
+        due, cancelled = Due(), threading.Event()
 
         def commit(params):
             # PostgreSQL ends the synchronous-replication wait with a WARNING; COMMIT succeeds.
-            cancelled.wait(10)
+            self.assertTrue(cancelled.wait(10))
             return "COMMIT"
 
-        session, backend = self.writer({"COMMIT": commit}, deadline=Deadline(SHORT), cancel=cancelled.set)
-        start = time.monotonic()
+        session, backend = self.writer({"COMMIT": due.during(commit)}, deadline=due, cancel=cancelled.set)
         self.expect(session, "EXACT", TOKEN, expired=True, state="COMMITTED")
-        self.assertLess(time.monotonic() - start, SHORT + SLACK)
         sent = backend.statements()
         self.assertLess(sent.index("COMMIT"), sent.index(statements.TAKE_SQL))
         self.assertTrue(backend.closed)
 
     def test_a_commit_that_never_answers_is_unknown(self):
-        hung = threading.Event()
+        due, hung = Due(), threading.Event()
         self.addCleanup(hung.set)
-        session, backend = self.writer(deadline=Deadline(SHORT), cancel=hung.wait, grace=SHORT)
-        backend.answers["COMMIT"] = backend.cut
-        start = time.monotonic()
+        session, backend = self.writer(deadline=due, cancel=hung.wait, grace=SHORT)
+        backend.answers["COMMIT"] = due.during(backend.cut)
         self.expect(session, "COMMIT_UNKNOWN", expired=True, state="UNKNOWN")
-        elapsed = time.monotonic() - start
-        self.assertGreaterEqual(elapsed, 2 * SHORT - 0.05)
-        self.assertLess(elapsed, 2 * SHORT + SLACK)
+        self.assertGreaterEqual(time.monotonic() - due.at, SHORT)
+        self.assertLess(time.monotonic() - due.at, SHORT + SLACK)
 
     def test_a_cut_take_after_commit_has_no_token(self):
-        cancelled = threading.Event()
+        due, cancelled = Due(), threading.Event()
 
         def commit(params):
             cancelled.wait(10)
             return "COMMIT"
 
-        session, _ = self.writer({"COMMIT": commit, statements.TAKE_SQL: sql_error("57014")},
-                                 deadline=Deadline(SHORT), cancel=cancelled.set)
+        session, _ = self.writer({"COMMIT": due.during(commit), statements.TAKE_SQL: sql_error("57014")},
+                                 deadline=due, cancel=cancelled.set)
         self.expect(session, "COMMITTED_NO_TOKEN", expired=True, state="COMMITTED")
 
     def test_a_rolled_back_commit_is_still_a_failed_write(self):

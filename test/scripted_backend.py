@@ -17,6 +17,7 @@ import json
 import socket
 import sys
 import threading
+import time
 import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -401,6 +402,8 @@ def opened(test, backend, *, declarations=None, deadline=None, cancel=None, kind
     direct = kind(backend, declarations=declarations, **options)
     if cancel is not None:
         direct.on_cancel = cancel
+    if isinstance(deadline, Due):
+        deadline.watchdog = direct.watchdog
     test.addCleanup(backend.dispose)
     manager = direct.open(None if backend.writer else "reader", writer=backend.writer, deadline=deadline)
     session = manager.__enter__()
@@ -425,3 +428,32 @@ class Clock:
 
     def __call__(self):
         return self.now
+
+
+class Due(Deadline):
+    """A deadline that passes when the test says so.
+
+    A test that gives its request little time instead depends on how fast the steps before the one it
+    is about run, and fails on a computer that pauses for a moment."""
+
+    def __init__(self, watchdog=None):
+        super().__init__(60)
+        self.watchdog = watchdog
+
+    def passes(self):
+        """Let the deadline pass now.  Returns when the watchdog has seen that."""
+        with self.watchdog._condition:
+            running = [operation for operation in self.watchdog._operations if operation.deadline is self]
+            self.at = time.monotonic()
+            self.watchdog._condition.notify_all()
+        while not all(operation.expired for operation in running):
+            if time.monotonic() > self.at + 5:
+                raise AssertionError("the watchdog did not see the deadline pass")
+            time.sleep(0.001)
+
+    def during(self, answer=None):
+        """The answer of a statement during which the deadline passes."""
+        def late(params):
+            self.passes()
+            return answer(params) if callable(answer) else answer
+        return late

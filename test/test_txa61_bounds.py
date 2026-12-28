@@ -69,12 +69,22 @@ class WatchdogTests(unittest.TestCase):
             time.sleep(0.001)
         self.assertIsNotNone(watchdog._wake_at)
 
+    def long_ago(self, deadline):
+        """Move a deadline into the past, its grace included, and let the thread go once through all that
+        it watches."""
+        fired = threading.Event()
+        with self.watchdog._condition:
+            deadline.at -= 3600
+            self.watchdog._condition.notify_all()
+        with self.watchdog.watch(bounds.Deadline(0.01), expire=fired.set):
+            self.assertTrue(fired.wait(SLACK))
+
     def test_an_operation_that_ends_in_time_is_left_alone(self):
-        calls = []
-        with self.watchdog.watch(bounds.Deadline(SHORT), expire=lambda: calls.append("expire"),
+        deadline, calls = bounds.Deadline(60), []
+        with self.watchdog.watch(deadline, expire=lambda: calls.append("expire"),
                                  abandon=lambda: calls.append("abandon")) as watched:
-            pass
-        time.sleep(4 * SHORT)
+            self.asleep(self.watchdog)
+        self.long_ago(deadline)
         self.assertEqual(([], False, False), (calls, watched.expired, watched.abandoned))
 
     def test_expiry_at_the_deadline_and_abandonment_after_the_grace(self):
@@ -99,27 +109,34 @@ class WatchdogTests(unittest.TestCase):
     def test_no_action_runs_after_the_operation_has_left(self):
         # The operation leaves while its expiry action runs: leaving waits for the action,
         # and the later abandonment never comes.
-        entered, calls = threading.Event(), []
+        deadline, entered, calls = bounds.Deadline(0.01), threading.Event(), []
+        self.watchdog._grace = 30
 
         def expire():
             entered.set()
             time.sleep(SHORT)
             calls.append("expired")
 
-        with self.watchdog.watch(bounds.Deadline(0.01), expire=expire, abandon=lambda: calls.append("abandon")):
+        with self.watchdog.watch(deadline, expire=expire, abandon=lambda: calls.append("abandon")):
             self.assertTrue(entered.wait(SLACK))
         self.assertEqual(["expired"], calls)
-        time.sleep(4 * SHORT)
+        self.long_ago(deadline)
         self.assertEqual(["expired"], calls)
 
     def test_one_thread_serves_every_operation(self):
         threads, expired, gate = set(), [], threading.Barrier(9)
 
         def operation(index):
-            with self.watchdog.watch(bounds.Deadline(SHORT + index / 100),
-                                     expire=lambda: (threads.add(threading.current_thread()), expired.append(index))):
+            served = threading.Event()
+
+            def expire():
+                threads.add(threading.current_thread())
+                expired.append(index)
+                served.set()
+
+            with self.watchdog.watch(bounds.Deadline(SHORT + index / 100), expire=expire):
                 gate.wait(5)
-                time.sleep(4 * SHORT)
+                self.assertTrue(served.wait(5))
 
         workers = [threading.Thread(target=operation, args=(index,)) for index in range(8)]
         for worker in workers:
@@ -127,7 +144,7 @@ class WatchdogTests(unittest.TestCase):
         gate.wait(5)
         for worker in workers:
             worker.join(10)
-        self.assertEqual((1, list(range(8))), (len(threads), expired))
+        self.assertEqual((1, list(range(8))), (len(threads), sorted(expired)))
 
     def test_an_earlier_deadline_wakes_the_thread(self):
         fired, watchdog = threading.Event(), bounds.Watchdog(linger_s=60)

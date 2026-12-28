@@ -1037,9 +1037,11 @@ the last observation. A write names its state: `NOT_STARTED`, `NOT_COMMITTED`,
 an observation of the read node with the authority file and the dependency
 found; every other refusal names its reason. The parts around the cycle, which
 are the workload, the topology provider and the adapter, can only refuse. A
-defect of one of them, or a value that the driver cannot send, ends the
-request with the reason `INTERNAL_ERROR` and with the true state of its write.
-The interface is not stable.
+defect of one of them while the session is opened or used, or a value that the
+driver cannot send, ends the request with the reason `INTERNAL_ERROR` and with
+the true state of its write. A defect of the client's own bookkeeping, or one
+while it closes the session, is an exception: the caller has no result then,
+and a write has to be treated as `UNKNOWN`. The interface is not stable.
 
 The rules of the cycle that this suite exercises:
 

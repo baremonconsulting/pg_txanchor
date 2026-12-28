@@ -602,7 +602,7 @@ def write_evidence(root, evidence, repeat=1):
     meta = dict(meta, logs_after={node: len(logs[node].encode()) for node in logs})
     (root / "o2-plan.json").write_text(_json.dumps(dict(repeat=repeat, plan=[meta["arm"]],
                                                         caller=evidence.get("caller", "receipt"))))
-    (root / "authority.jsonl").write_text(_json.dumps(evidence.get("declared", dict(timeline=1, forks=[]))) + "\n")
+    (root / "authority.jsonl").write_text(_json.dumps(evidence.get("declared", whole.DECLARED)) + "\n")
     (root / "o2-arms.jsonl").write_text(_json.dumps(meta) + "\n")
     (root / "o2-gate.jsonl").write_text(_json.dumps(dict(tag=meta["tag"], events=evidence["events"])) + "\n")
     (root / "o2-samples.jsonl").write_text(_json.dumps(evidence["samples"]) + "\n")
@@ -735,9 +735,10 @@ class AuditTests(unittest.TestCase):
         self.assert_finds(evidence, "no-record", "check_core")
 
     def test_a_token_of_another_history_than_the_declared_one(self):
-        for declared in (dict(timeline=2, forks=[]), dict(timeline=1, forks=[[3, 0x100000]])):
-            with self.subTest(**declared):
-                self.assert_finds(dict(simulate(TINY), declared=declared), "other-origin", "check_core")
+        for changes in (dict(timeline=2), dict(forks=[[3, 0x100000]]), dict(system=8), dict(database=6)):
+            with self.subTest(**changes):
+                evidence = dict(simulate(TINY), declared=dict(whole.DECLARED, **changes))
+                self.assert_finds(evidence, "other-origin", "check_core")
 
     def test_a_token_of_another_request_or_transaction_than_the_writer_saw(self):
         """The steps of the write changed with it, so only the record of the request and the row show it."""

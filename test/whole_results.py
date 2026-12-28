@@ -9,6 +9,8 @@ RECORD = 0xB00100, 0xB00128
 COMMIT_TIME_US = 8517
 # The digest of a timeline that has no parent.
 NO_ANCESTORS = "e3b0c44298fc1c149afbf4c8996fb924"
+# The line that a suite with one unchanged declaration keeps of it.
+DECLARED = dict(system=SYSTEM, database=DATABASE, timeline=1, forks=[])
 # What the client names where it ends a request itself.
 REASONS = dict(TIMEOUT="DEADLINE", CANCELLED="57014", REJECTED="READ_QUEUE")
 WRITING = ("before_arm", "before_write", "before_commit", "committed", "before_take", "captured")

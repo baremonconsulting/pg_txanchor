@@ -147,7 +147,7 @@ def evidence(repeat=1, cases=None, caller="receipt"):
 
 def write(root, ev):
     (root / "plan.json").write_text(json.dumps(ev["plan"]))
-    (root / "authority.jsonl").write_text(json.dumps(dict(dict(timeline=1, forks=[]), **ev.get("declared", {}))) + "\n")
+    (root / "authority.jsonl").write_text(json.dumps(dict(whole.DECLARED, **ev.get("declared", {}))) + "\n")
     (root / "deadline-runs.jsonl").write_text("".join(json.dumps(run) + "\n" for run in ev["runs"]))
     (root / "records.jsonl").write_text("".join(json.dumps(rec) + "\n" for rec in ev["records"]))
     for node, text in ev["logs"].items():
@@ -282,7 +282,7 @@ class AuditTests(unittest.TestCase):
         self.assertFinding(ev, "no-record", "e-wait-timeout")
 
     def test_a_token_of_another_history_than_the_declared_one(self):
-        for declared in (dict(timeline=2), dict(forks=[[1, 0x2000000]])):
+        for declared in (dict(timeline=2), dict(forks=[[1, 0x2000000]]), dict(system=8), dict(database=6)):
             with self.subTest(**declared):
                 ev = dict(evidence(), declared=declared)
                 self.assertFinding(ev, "other-origin", "e-wait-timeout")

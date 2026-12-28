@@ -324,6 +324,31 @@ class PartTests(unittest.TestCase):
                             self.judge(self.one_call(direct, writer, application), writer=writer)
                             self.assertEqual([], direct.dials)
 
+    def test_a_code_that_only_the_other_kind_of_request_has(self):
+        """BEHIND says nothing about a write, and WRITE_FAILED nothing about a read."""
+        for writer, error in ((True, sb.Refusal("BEHIND")), (False, sb.Refusal("WRITE_FAILED"))):
+            with self.subTest(writer=writer, place="the provider"):
+                declarations = sb.Declarations()
+                declarations.load = self.raised(error)
+                self.judge(self.one_call(Client(declarations=declarations), writer, False), writer=writer)
+            with (self.subTest(writer=writer, place="the adapter"),
+                  mock.patch.object(sb.transport.DirectTransport, "node_evidence", self.raised(error))):
+                backend = Backend(writer=writer)
+                self.addCleanup(backend.dispose)
+                self.judge(self.one_call(Client(backend), writer, False), writer=writer)
+
+    def test_a_defect_while_the_session_is_closed_is_an_exception(self):
+        """The caller gets no result then, not even the state of its write.  The guide says so."""
+        for writer in (False, True):
+            with self.subTest(writer=writer), mock.patch.object(
+                    sb.transport.DirectTransport, "dispose", self.raised(KeyError("a defect"))):
+                backend = Backend(writer=writer)
+                self.addCleanup(backend.dispose)
+                direct = Client(backend)
+                with self.assertRaises(KeyError):
+                    self.one_call(direct, writer, False)
+                self.assertEqual(0, direct.connections.open("writer" if writer else "reader"))
+
     def test_the_adapter_when_it_connects(self):
         for error in FOREIGN:
             for writer in (False, True):

@@ -100,7 +100,7 @@ def write_plan(root, evidences):
 
     (root / "o2-plan.json").write_text(json.dumps(dict(repeat=1, plan=[meta["arm"] for meta in metas],
                                                        caller="receipt")))
-    (root / "authority.jsonl").write_text(json.dumps(dict(timeline=1, forks=[])) + "\n")
+    (root / "authority.jsonl").write_text(json.dumps(whole.DECLARED) + "\n")
     (root / "o2-arms.jsonl").write_text(lines(metas))
     (root / "o2-gate.jsonl").write_text(lines(dict(tag=m["tag"], events=e["events"]) for m, e in zip(metas, evidences)))
     (root / "o2-samples.jsonl").write_text(lines(e["samples"] for e in evidences))

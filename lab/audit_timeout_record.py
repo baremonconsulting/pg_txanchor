@@ -141,7 +141,9 @@ class Audit:
             self.problem("evidence", "BLOCKED", "missing plan, runs, settings, diagnostic statements, logs or the one "
                                                 "declaration")
             return self.result(plan, runs or [], records)
-        self.origin = declared[0]["timeline"], ancestry_digest(declared[0]["forks"])
+        declaration, = declared
+        self.origin = dict(system=declaration["system"], database=declaration["database"],
+                           timeline=declaration["timeline"], ancestry=ancestry_digest(declaration["forks"]))
         self.write = WRITES.get(plan.get("caller"))
         if self.write is None:
             self.problem("evidence", "FAIL", f"unknown caller {plan.get('caller')}")
@@ -260,7 +262,7 @@ class Audit:
             found.append(("token-differs", f"the read did not depend on its own write: {token}"))
         commit = run["commit"] or dict(start_lsn=None, end_lsn=None)
         found += record_findings(token, lsn(commit["start_lsn"]), lsn(commit["end_lsn"]))
-        found += origin_findings(token, *self.origin)
+        found += origin_findings(token, **self.origin)
         if lsn(run["target"]["lsn"]) != lsn(commit["end_lsn"]):
             found.append(("target-differs", f"the read waited for {run['target']['lsn']}, the write ends at {commit}"))
         for code, detail in found:

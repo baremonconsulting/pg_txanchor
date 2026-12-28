@@ -425,7 +425,7 @@ class Arm:
             release = phase(record, "replay", stage="release")
             observation = (release or {}).get("observation") or {}
             if (observation.get("completed_tli"), observation.get("endpoint")) != (
-                    self.origin[0], self.meta.get("reader", "reader")):
+                    self.origin["timeline"], self.meta.get("reader", "reader")):
                 self.find("false-satisfied", f"{name}: released from {observation.get('endpoint')} "
                                              f"on timeline {observation.get('completed_tli')}")
 
@@ -440,7 +440,7 @@ class Arm:
                                         timed=self.deadline)
                 if record["capture"] == "EXACT":
                     found += record_findings(record["token"], *self.commit_record(record))
-                    found += origin_findings(record["token"], *self.origin)
+                    found += origin_findings(record["token"], **self.origin)
                 if self.deadline:
                     found += timing_findings(write, record["captured"], record["deadline_at"], BUDGET_SLACK_S,
                                              self.arm["reserve_s"])
@@ -698,7 +698,8 @@ def audit(path):
             requests.setdefault(record["tag"], []).append(record)
     # The declaration never changes in this suite.
     declared, = read_jsonl(root / "authority.jsonl")
-    origin = declared["timeline"], ancestry_digest(declared["forks"])
+    origin = dict(system=declared["system"], database=declared["database"], timeline=declared["timeline"],
+                  ancestry=ancestry_digest(declared["forks"]))
     logs = {node: (root / f"{node}.log").read_bytes() if (root / f"{node}.log").exists() else b""
             for node in ("writer", "reader")}
     expected = [f"r{repetition}-{arm['name']}" for repetition in range(1, plan["repeat"] + 1)

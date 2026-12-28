@@ -99,7 +99,7 @@ home = whole.home
 class Evidence:
     """Consistent evidence for the whole plan, one repetition, that the tests then change."""
 
-    def __init__(self, caller="receipt", declared=dict(timeline=1, forks=[])):
+    def __init__(self, caller="receipt", declared=whole.DECLARED):
         self.caller, self.declared = caller, declared
         self.runs, self.records, self.writer, self.reader = [], [], [], []
         self.settings = [dict(node="writer", name="log_statement", setting="all"),
@@ -288,9 +288,9 @@ class AuditTests(unittest.TestCase):
                 self.assertCheck(self.audit(evidence), "core")
 
     def test_a_token_of_another_history_than_the_declared_one_fails(self):
-        for declared in (dict(timeline=2, forks=[]), dict(timeline=1, forks=[[3, 0x100000]])):
-            with self.subTest(**declared):
-                summary = self.audit(Evidence(declared=declared))
+        for changes in (dict(timeline=2), dict(forks=[[3, 0x100000]]), dict(system=8), dict(database=6)):
+            with self.subTest(**changes):
+                summary = self.audit(Evidence(declared=dict(whole.DECLARED, **changes)))
                 self.assertCheck(summary, "core")
                 self.assertEqual({"other-origin"}, {problem.split(": ")[1] for problem in
                                                     summary["checks"]["core"]["problems"]})

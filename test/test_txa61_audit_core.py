@@ -293,6 +293,23 @@ class ReadTests(unittest.TestCase):
                 with self.subTest(phase=phase, observation=observation):
                     self.assertIn("steps-differ", codes(of_read(read(trace=trace))))
 
+    def test_a_row_comes_from_the_database_that_the_dependency_names(self):
+        for place, other in ((3, whole.SYSTEM + 1), (4, whole.DATABASE + 1)):
+            fields = TOKEN.split(":")
+            fields[place] = str(other)
+            with self.subTest(place=place):
+                self.assertEqual(["not-covered"], codes(of_read(read(token=":".join(fields)))))
+
+    def test_what_refuses_a_read_before_its_first_step(self):
+        """The dependency names no lineage or another database, or the declaration does not let the cycle begin."""
+        for outcome, reason in (("INVALID_TOKEN", "BINDING"), ("CLUSTER_MISMATCH", "TOKEN"),
+                                ("AUTHORITY_UNKNOWN", "DECLARATION"), ("AUTHORITY_UNKNOWN", "DESIGNATION"),
+                                ("TOPOLOGY_CHANGED", "DESIGNATION")):
+            with self.subTest(outcome=outcome, reason=reason):
+                self.assertEqual([], of_read(refused(outcome, reason=reason, trace=[])))
+                # What has another reason was found later, and the evidence has lost the steps.
+                self.assertEqual(["no-trace"], codes(of_read(refused(outcome, reason="LINEAGE", trace=[]))))
+
     def test_the_lineage_is_compared_first_and_only_where_the_dependency_names_one(self):
         unbound = covered()[1:]
         self.assertEqual([], of_read(read(binding="none", trace=unbound), bound=False))
@@ -301,9 +318,12 @@ class ReadTests(unittest.TestCase):
         self.assertEqual(["steps-differ"], codes(of_read(refused("TOPOLOGY_CHANGED", trace=unbound))))
 
     def test_a_divergence_is_what_the_first_comparison_found(self):
-        """The declared history excludes the dependency, and the node does not know its branch."""
+        """The declared history excludes the dependency.  The node does not know its branch, or it is still on
+        the timeline that the branch left, and then it has not reached the dependency."""
+        for answer in (UNKNOWN, "BEHIND"):
+            self.assertEqual([], of_read(refused("DIVERGED", trace=compared(answer, "DIVERGED"))))
         for trace in (compared(), compared(UNKNOWN), compared(UNKNOWN, "COVERED"), compared(UNKNOWN, "BEHIND"),
-                      compared("COVERED", "DIVERGED"), compared("BEHIND", "DIVERGED"), compared(None, "DIVERGED"),
+                      compared("COVERED", "DIVERGED"), compared(None, "DIVERGED"),
                       LED_TO["DIVERGED"][:-1], waited() + looked("after_wait", UNKNOWN), covered()):
             with self.subTest(trace=[item["phase"] for item in trace], answer=trace[2]["local_outcome"]):
                 self.assertEqual(["steps-differ"], codes(of_read(refused("DIVERGED", trace=trace))))
@@ -768,12 +788,15 @@ class RecordTests(unittest.TestCase):
             with self.subTest(record=record):
                 self.assertEqual(["no-record"], codes(core.record_findings(TOKEN, *record)))
 
-    def test_a_token_names_the_timeline_of_its_record_and_the_history_of_that(self):
-        self.assertEqual([], core.origin_findings(TOKEN, 1, whole.NO_ANCESTORS))
-        for token, timeline, ancestry in ((TOKEN, 2, whole.NO_ANCESTORS), (TOKEN, 1, "e4" * 16), (TOKEN, None, None),
-                                          (None, 1, whole.NO_ANCESTORS), (None, None, None), ("TXA1", 1, None)):
-            with self.subTest(token=token, timeline=timeline, ancestry=ancestry):
-                self.assertEqual(["other-origin"], codes(core.origin_findings(token, timeline, ancestry)))
+    def test_a_token_names_the_declared_database_and_the_history_of_its_timeline(self):
+        declared = dict(system=whole.SYSTEM, database=whole.DATABASE, timeline=1, ancestry=whole.NO_ANCESTORS)
+        self.assertEqual([], core.origin_findings(TOKEN, **declared))
+        for token, changes in ((TOKEN, dict(system=whole.SYSTEM + 1)), (TOKEN, dict(database=whole.DATABASE + 1)),
+                               (TOKEN, dict(timeline=2)), (TOKEN, dict(ancestry="e4" * 16)),
+                               (TOKEN, dict.fromkeys(declared)), (None, {}), (None, dict.fromkeys(declared)),
+                               ("TXA1", dict(ancestry=None))):
+            with self.subTest(token=token, **changes):
+                self.assertEqual(["other-origin"], codes(core.origin_findings(token, **dict(declared, **changes))))
 
 
 class TimingTests(unittest.TestCase):

@@ -178,7 +178,7 @@ class Run:
             commit = self.run["server"].get("commit") or dict(start_lsn=None, end_lsn=None)
             for code, detail in record_findings(capture["token"], *(
                     position and lsn(position) for position in (commit["start_lsn"], commit["end_lsn"]))) + \
-                    origin_findings(capture["token"], *self.origin):
+                    origin_findings(capture["token"], **self.origin):
                 self.find(code, f"capture: {detail}")
         for part in ("capture", "read", "control"):
             entry = self.run.get(part)
@@ -335,7 +335,8 @@ def audit(path):
     records = read_jsonl(root / "records.jsonl") if (root / "records.jsonl").exists() else []
     # The declaration never changes in this suite.
     declared, = read_jsonl(root / "authority.jsonl")
-    origin = declared["timeline"], ancestry_digest(declared["forks"])
+    origin = dict(system=declared["system"], database=declared["database"], timeline=declared["timeline"],
+                  ancestry=ancestry_digest(declared["forks"]))
     logs = {node: (root / f"{node}.log").read_bytes() if (root / f"{node}.log").exists() else b""
             for node in ("writer", "reader", "sync")}
     by_request = {}

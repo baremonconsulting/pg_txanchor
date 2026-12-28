@@ -32,6 +32,10 @@ ENVELOPE = ("outcome", "core", "reason", "state", "in_time", "incarnation", "bin
 # What a node answers about a dependency that it can still reach.  It does not know a timeline before it
 # has replayed the switch to it.
 REACHABLE = ("BEHIND", "HISTORY_UNKNOWN")
+# What refuses a read before its first step: the dependency names no lineage or another database, or the
+# declaration is unreadable or does not designate the node any more.
+UNBEGUN = {"INVALID_TOKEN:BINDING", "CLUSTER_MISMATCH:TOKEN", "AUTHORITY_UNKNOWN:DECLARATION",
+           "AUTHORITY_UNKNOWN:DESIGNATION", "TOPOLOGY_CHANGED:DESIGNATION"}
 # What can follow each step of a cycle, and None is its beginning.  A step has its stage in its name.
 READ_STEPS = {
     None: ("issuing_lineage", "before_history initial"),
@@ -194,10 +198,13 @@ def position(text):
 
 
 def covers(look, token):
-    """Whether a standby had replayed the COMMIT record of the token to its end, on a history that has the
-    record.  A suite that keeps no history names the timeline of the position, and then it is the token's."""
-    timeline, end = token_parts(token)[5], position(token_parts(token)[8])
-    completed = look.get("completed")
+    """Whether a standby of the token's database had replayed its COMMIT record to the end, on a history that
+    has the record.  A suite that keeps no history names the timeline of the position, and then it is the
+    token's."""
+    fields, home, completed = token_parts(token), look.get("incarnation"), look.get("completed")
+    timeline, end = fields[5], position(fields[8])
+    if is_whole(home) and fields[3:5] != [str(home["system"]), str(home["database"])]:
+        return False
     if isinstance(completed, dict):
         replayed, history = completed.get("end"), look.get("history")
     else:
@@ -214,12 +221,11 @@ def decision_findings(row, trace, timed):
     They come in the order of the cycle, which goes on only from a step that lets it, so a step that failed
     or refused was the last one and decided.  The lineage is compared first where the dependency names one.
     A row goes out after the last look at the node, a divergence is what the comparison of the first look
-    found, and a node that is behind has said so.  Only a wait or a near deadline times out.  No suite reads
-    under a declaration that its cycle cannot use, so a cycle that took no step has refused a dependency that
-    names no lineage."""
+    found, and a node that is behind has said so.  Only a wait or a near deadline times out."""
     decided = row["core"]
     if not trace:
-        return [] if decided == "INVALID_TOKEN" else [("no-trace", f"{decided} of a cycle that took no step")]
+        why = f"{code_of(decided)}:{row.get('reason')}"
+        return [] if why in UNBEGUN else [("no-trace", f"{why} of a cycle that took no step")]
     looks = [step for step in trace if step.get("phase") == "replay"]
     last, answer = trace[-1], looks[-1].get("local_outcome") if looks else None
     name, ended = step_name(last), ended_by(last)
@@ -227,7 +233,7 @@ def decision_findings(row, trace, timed):
     unwanted = "before_history initial" if row.get("binding") == "issuing-lineage" else "issuing_lineage"
     if (wrong is not None or step_name(trace[0]) == unwanted or ended not in (None, decided) or
             decided == "SATISFIED" and (name, answer) != ("replay release", "COVERED") or
-            decided == "DIVERGED" and (last.get("verdict"), answer) != ("DIVERGED", "HISTORY_UNKNOWN") or
+            decided == "DIVERGED" and (last.get("verdict") != "DIVERGED" or answer not in REACHABLE) or
             decided == "BEHIND" and (name not in COMPARISONS or answer not in REACHABLE or
                                      last.get("verdict", "BEHIND") != "BEHIND") or
             decided == "TIMEOUT" and ended is None and not timed):
@@ -342,12 +348,13 @@ def record_findings(token, start, end):
     return [] if named == found else [("other-record", f"{token} is about {named}, the record is at {found}")]
 
 
-def origin_findings(token, timeline, ancestry):
-    """An exact token names the timeline of its COMMIT record and the digest of the ancestry that the
-    suite's own declaration gives that timeline."""
+def origin_findings(token, *, system, database, timeline, ancestry):
+    """An exact token names the cluster and the database of the suite's own declaration, the timeline of its
+    COMMIT record, and the digest of the ancestry that the declaration gives that timeline."""
     fields = token_parts(token)
-    return [] if (fields[5], fields[10]) == (str(timeline), ancestry) else [
-        ("other-origin", f"{token} is not of timeline {timeline} with the ancestry {ancestry}")]
+    return [] if [*fields[3:6], fields[10]] == [str(system), str(database), str(timeline), ancestry] else [
+        ("other-origin", f"{token} is not of cluster {system}, database {database}, timeline {timeline} with the "
+                         f"ancestry {ancestry}")]
 
 
 def token_findings(row, effects):

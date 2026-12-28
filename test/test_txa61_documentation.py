@@ -294,6 +294,17 @@ class Plan(unittest.TestCase):
                         self.assertIn(f'"{name}"', lineage, row)
         self.assertGreater(found, 8)
 
+    def test_the_results_that_are_kept_without_their_steps(self):
+        """Each audit that accepts such results says so with a marker."""
+        groups = dict(audit_direct_protocol="the thousand transport reads of the direct protocol suite",
+                      audit_timeout_record="the writes of the timeout-record suite",
+                      audit_shared_core="the writes of the shared-core suite that expire behind one lock")
+        self.assertEqual(set(groups), {path.stem for path in (ROOT / "lab").glob("audit_*.py")
+                                       if "UNTRACED" in path.read_text(encoding="utf-8")} - {"audit_core"})
+        listed = part(self.section, "Three groups of results are kept without their steps:", ".")
+        for group in groups.values():
+            self.assertIn(group, listed)
+
     def test_every_topology_case_of_the_suite_is_in_the_plan_table(self):
         table = squeeze(" ".join(self.rows))
         for words in ("Direct primary and physical standby", "Planned switchover", "Unplanned promotion",

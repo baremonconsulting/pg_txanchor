@@ -438,8 +438,7 @@ READER_SETTINGS = [["hot_standby_feedback", "off", None], ["max_connections", "1
 WRITER_SETTINGS = [["max_connections", "100", None], ["synchronous_standby_names", "", None]]
 
 
-def text_lsn(number):
-    return f"{number >> 32:X}/{number & 0xFFFFFFFF:X}"
+text_lsn = whole.lsn
 
 
 def commit_record(index):
@@ -476,11 +475,9 @@ def simulate(arm, repetition=1, caller="receipt"):
                       write=whole.envelope("EXACT", 10000 + index, state="COMMITTED"))
         row, record["snapshot"] = own_row(caller, name, index, record["xid"])
         record["effects"] = [dict(value=row, xid=str(record["xid"]))]
-        record["write_trace"] = [dict(phase="before_commit", t=offset + 0.010, request=name, xid=record["xid"]),
-                                 *(dict(phase=step, t=offset + 0.0105, request=name, xid=record["xid"])
-                                   for step in ("committed", "before_take")),
-                                 dict(phase="captured", t=offset + 0.011, request=name, token=record["token"],
-                                      xid=record["xid"])]
+        record["write_trace"] = whole.timed(
+            whole.write_steps(name, record["xid"], 6, commit_record(index)),
+            *(offset + after for after in (0.004, 0.005, 0.010, 0.0105, 0.0105, 0.011)))
         visible = record["captured"] + 0.002
         if delay is not None:
             # The standby applies the COMMIT the delay after the commit, just before the token.
@@ -501,33 +498,33 @@ def simulate(arm, repetition=1, caller="receipt"):
         if wait_ms < 1:
             record.update(outcome="BUDGET_EXHAUSTED", finished=decided, left=decided + 0.0001)
         else:
-            pid = 20000 + record["index"]
-
-            def seen(stage, answer, t):
-                return dict(whole.observed(stage, answer, pid, completed="0/0", completed_tli=1, started="0/0",
-                                           started_tli=1, backend=pid, recovery=True, endpoint="reader"), t=t)
-
+            pid, reached = 20000 + record["index"], dict(completed=dict(tli=1, end=record["end"]))
             record.update(wait_ms=wait_ms, reader_pid=pid, opened=decided + 0.002)
-            start = decided + 0.004
-            trace = [seen("initial", "BEHIND" if record["covered"] > start else "COVERED", decided + 0.003)]
+            start = finish = decided + 0.004
+            times = [decided + after for after in (0.0024, 0.0026, 0.003, 0.0032)]
             if record["covered"] > start:
                 finish = min(record["covered"], start + wait_ms / 1000)
-                trace += [dict(phase="wait_started", t=start, target=text_lsn(record["end"]), timeout_ms=wait_ms),
-                          dict(phase="wait_finished", t=finish,
-                               status="success" if finish >= record["covered"] else "timeout")]
-                trace += [seen("after_wait", "COVERED", finish + 0.001)] * (finish >= record["covered"])
+                trace = whole.waited(pid, "success" if finish >= record["covered"] else "timeout", "BEHIND",
+                                     completed=dict(tli=1, end=0))
+                trace[-2].update(target=text_lsn(record["end"]), timeout_ms=wait_ms)
+                times += [start, finish]
+                if finish >= record["covered"]:
+                    trace += whole.looked(pid, "after_wait", **reached)
+                    times += [finish + 0.0008, finish + 0.001]
                 record.update(wait_started=start, wait_finished=finish)
             else:
-                finish = start
+                trace = whole.compared(pid, **reached)
             if finish >= record["covered"]:
-                trace += [dict(record["snapshot"], t=finish + 0.002), seen("release", "COVERED", finish + 0.004)]
+                trace += whole.released(pid, record["snapshot"], "COVERED", whole.seen(pid, **reached), **reached)
+                times += [finish + after for after in (0.0012, 0.0015, 0.002, 0.003, 0.0035, 0.004)]
                 record.update(outcome="SATISFIED", value=record["effects"][0]["value"], released=finish + 0.005)
             else:
                 # Some timed-out reads take long to finish, so that waiters behind them run out of time.
                 slow = 0.25 if record["index"] % 2 == 0 else 0.001
                 record.update(outcome="TIMEOUT", value=None, released=finish + slow)
             record.update(whole.envelope(record["outcome"], pid), finished=record["released"],
-                          closed=record["released"] + 0.001, left=record["released"] + 0.0015, read_trace=trace)
+                          closed=record["released"] + 0.001, left=record["released"] + 0.0015,
+                          read_trace=whole.timed(whole.short(trace), *times))
         record["queued_s"] = round(decided - record["submitted"], 6)
         heapq.heappush(heap, (record["left"], 0, "leave", record["index"]))
 
@@ -605,7 +602,7 @@ def write_evidence(root, evidence, repeat=1):
     meta = dict(meta, logs_after={node: len(logs[node].encode()) for node in logs})
     (root / "o2-plan.json").write_text(_json.dumps(dict(repeat=repeat, plan=[meta["arm"]],
                                                         caller=evidence.get("caller", "receipt"))))
-    (root / "authority.jsonl").write_text(_json.dumps(dict(timeline=1)) + "\n")
+    (root / "authority.jsonl").write_text(_json.dumps(evidence.get("declared", dict(timeline=1, forks=[]))) + "\n")
     (root / "o2-arms.jsonl").write_text(_json.dumps(meta) + "\n")
     (root / "o2-gate.jsonl").write_text(_json.dumps(dict(tag=meta["tag"], events=evidence["events"])) + "\n")
     (root / "o2-samples.jsonl").write_text(_json.dumps(evidence["samples"]) + "\n")
@@ -736,6 +733,29 @@ class AuditTests(unittest.TestCase):
         xid = self.records(evidence, "TIMEOUT")[0]["xid"]
         evidence["commits"] = [commit for commit in evidence["commits"] if commit[0] != str(xid)]
         self.assert_finds(evidence, "no-record", "check_core")
+
+    def test_a_token_of_another_history_than_the_declared_one(self):
+        for declared in (dict(timeline=2, forks=[]), dict(timeline=1, forks=[[3, 0x100000]])):
+            with self.subTest(**declared):
+                self.assert_finds(dict(simulate(TINY), declared=declared), "other-origin", "check_core")
+
+    def test_a_token_of_another_request_or_transaction_than_the_writer_saw(self):
+        """The steps of the write changed with it, so only the record of the request and the row show it."""
+        for other in (("another", None), (None, 4242)):
+            evidence = simulate(TINY)
+            record = self.records(evidence, "TIMEOUT")[0]
+            request, xid = other[0] or record["request"], other[1] or record["xid"]
+            steps = whole.write_steps(request, xid, 6, commit_record(record["index"]))
+            record.update(token=steps[-1]["token"], write_trace=[
+                dict(step, t=taken["t"]) for step, taken in zip(steps, record["write_trace"])])
+            with self.subTest(request=other[0], xid=other[1]):
+                self.assert_finds(evidence, "token-differs", "check_core")
+
+    def test_a_row_released_by_a_node_that_had_not_replayed_its_commit(self):
+        evidence = simulate(TINY)
+        record = self.records(evidence, "SATISFIED")[0]
+        record["read_trace"][-1]["observation"]["completed"] = text_lsn(commit_record(record["index"])[1] - 1)
+        self.assert_finds(evidence, "not-covered", "check_core")
 
     def test_only_an_arm_without_a_gate_has_no_connection_for_a_read(self):
         """A read that lost its decision, its steps and its backend would pass for one without a session."""
@@ -909,7 +929,8 @@ class AuditTests(unittest.TestCase):
     def test_a_read_observed_on_another_backend(self):
         evidence = simulate(TINY)
         record = self.records(evidence, "SATISFIED")[0]
-        record["read_trace"][0]["observation"] = dict(record["read_trace"][0]["observation"], backend=4242)
+        look = next(step for step in record["read_trace"] if step["phase"] == "replay")
+        look["observation"] = dict(look["observation"], backend=4242)
         self.assert_finds(evidence, "exclusive", "check_exclusive")
 
     def test_a_satisfied_read_released_from_another_endpoint(self):

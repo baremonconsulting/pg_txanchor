@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 import unittest.mock
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 
@@ -21,7 +22,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import audit_shared_core as audit
 import contract_sql
 import shared_core_plan as plan
-from whole_results import COMMIT_TIME_US, RECORD, envelope, home, observed, token, unopened, write_step
+import whole_results as whole  # noqa: E402
+from whole_results import COMMIT_TIME_US, RECORD, envelope, home, token, unopened, write_step
 
 LEASED, OTHER, STRANGER = 4100, 4200, 4300
 REQUEST, KEY, XID = "case-receipt", "case-receipt", 760
@@ -63,13 +65,9 @@ HOME = home(LEASED)
 SEEN = dict(leased=LEASED, leased_since=HOME["started_us"])
 DECODED = dict(outcome="VERIFIED", status="committed", request=REQUEST, xid=XID,
                observed=dict(zip(("start", "end"), RECORD), commit_time_us=COMMIT_TIME_US))
-STEPS = ("before_arm", "before_write", "before_commit", "committed", "before_take", "captured")
-# How many of these steps a write took that ended with each state.
-TAKEN = dict(NOT_STARTED=0, NOT_COMMITTED=2, UNKNOWN=3, COMMITTED=6)
-
-
-def taken(count):
-    return [write_step(name, REQUEST, XID) for name in STEPS[:count]]
+# How many steps a write took that ended with each state and without its token.
+TAKEN = dict(NOT_STARTED=0, NOT_COMMITTED=2, UNKNOWN=3, COMMITTED=5)
+taken = partial(whole.write_steps, REQUEST, XID)
 
 
 def spread(logs):
@@ -97,7 +95,7 @@ def write_row(name, **changes):
     row = envelope("EXACT", LEASED, state="COMMITTED", case=name, caller="receipt", request=REQUEST, key=KEY, **SEEN,
                    others=[], replaced=False, token=TOKEN, lineage=LINEAGES["1"], effects=[EFFECT], commit=DECODED)
     row = {**row, **changes}
-    return {"trace": taken(TAKEN[row["state"]]), **row}
+    return {"trace": taken(6 if row["token"] else TAKEN[row["state"]]), **row}
 
 
 def refused_write(name, state="NOT_COMMITTED", outcome="WRITE_FAILED", effects=(), **changes):
@@ -144,8 +142,9 @@ class TrueWrites(unittest.TestCase):
         for lineage in (None, "d5" * 16):
             with self.subTest(lineage=lineage):
                 self.assertEqual(self.judged(log, lineage=lineage), {"other-lineage"})
-        later = dict(token=TOKEN.replace(":1:760:", ":2:760:"))
-        self.assertEqual(self.judged(log, **later), {"other-lineage"})
+        later = TOKEN.replace(":1:760:", ":2:760:")
+        steps = [*taken(5), write_step("captured", REQUEST, XID, token=later)]
+        self.assertEqual(self.judged(log, token=later, trace=steps), {"other-lineage"})
         absent = {name: value for name, value in self.row.items() if name != "lineage"}
         self.assertEqual(judged_write(absent, log), {"other-lineage"})
 
@@ -180,7 +179,7 @@ class TrueWrites(unittest.TestCase):
                        dict(xid=XID + 1)):
             with self.subTest(change=change):
                 self.assertEqual(self.judged(log, commit={**commit, **change}), {"untrue-token"})
-        self.assertEqual(self.judged(log, effects=[dict(value=VALUE, xid="761")]), {"untrue-token"})
+        self.assertEqual(self.judged(log, effects=[dict(value=VALUE, xid="761")]), {"untrue-token", "token-differs"})
         self.assertEqual(self.judged(log, commit=None), {"no-record"})
         # xmin has no epoch.
         self.assertEqual(self.judged(log, commit={**commit, "xid": XID + (3 << 32)}), set())
@@ -565,7 +564,8 @@ class PlannedWrites(unittest.TestCase):
 
 class Reads(unittest.TestCase):
     SNAPSHOT = dict(phase="snapshot", receipts={REQUEST: VALUE})
-    TRACE = [observed("initial", "COVERED", LEASED), SNAPSHOT, observed("release", "COVERED", LEASED)]
+    COMPARED = whole.compared(LEASED)
+    TRACE = COMPARED + whole.released(LEASED, SNAPSHOT)
 
     def row(self, name, **changes):
         row = envelope("SATISFIED", LEASED, case=name, caller="receipt", request=REQUEST, key=KEY, token=TOKEN,
@@ -573,7 +573,7 @@ class Reads(unittest.TestCase):
         return {**row, **changes}
 
     def refused(self, name, outcome="TOPOLOGY_CHANGED", **changes):
-        return self.row(name, **{**dict(outcome=outcome, core=outcome, value=None, trace=self.TRACE[:1]), **changes})
+        return self.row(name, **{**dict(outcome=outcome, core=outcome, value=None, trace=self.COMPARED), **changes})
 
     def judged(self, row, log):
         found = case(row, reader=log)
@@ -642,7 +642,8 @@ class Reads(unittest.TestCase):
     def test_the_released_row_is_the_one_that_was_written(self):
         log = logged(LEASED, *OPENING, *READ_CYCLE)
         for changes in (dict(effects=[]), dict(effects=[dict(value=[REQUEST, "op-2", XID], xid=str(XID))]),
-                        dict(value=None), dict(xid=XID + 1), dict(trace=[self.TRACE[0], self.TRACE[2]])):
+                        dict(value=None), dict(xid=XID + 1),
+                        dict(trace=self.COMPARED + whole.released(LEASED, dict(phase="snapshot", receipts={})))):
             with self.subTest(changes=changes):
                 self.assertEqual(self.judged(self.row("kept-1", **changes), log), {"false-satisfied"})
         # Nor does the log show a read of another dependency.
@@ -653,7 +654,7 @@ class Reads(unittest.TestCase):
         row = self.refused("another-before-snapshot", replaced=True, others=[OTHER])
         log = logged(LEASED, *OPENING, *READ_CYCLE[:2])
         self.assertEqual(self.judged(row, log), set())
-        compared = [observed("initial", "HISTORY_UNKNOWN", LEASED), dict(phase="preliminary", verdict="DIVERGED")]
+        compared = whole.compared(LEASED, "HISTORY_UNKNOWN", "DIVERGED")
         self.assertEqual(self.judged({**row, "outcome": "DIVERGED", "core": "DIVERGED", "trace": compared}, log),
                          {"false-diverged"})
         # Also where the caller did not get to see it.
@@ -677,7 +678,7 @@ class Reads(unittest.TestCase):
         self.assertEqual(self.judged(self.row("kept-1", incarnation=dict(HOME, pid=OTHER)), log),
                          {"other-backend", "foreign-observation"})
         self.assertEqual(self.judged(self.row("kept-1", leased_since=HOME["started_us"] + 1), log), {"other-backend"})
-        elsewhere = dict(self.TRACE[-1], observation=dict(incarnation=dict(HOME, random="cd" * 16)))
+        elsewhere = dict(self.TRACE[-1], observation=whole.seen(LEASED, incarnation=dict(HOME, random="cd" * 16)))
         self.assertEqual(self.judged(self.row("kept-1", trace=[*self.TRACE[:-1], elsewhere]), log),
                          {"foreign-observation"})
 
@@ -777,7 +778,7 @@ class SessionsAndEndpoints(unittest.TestCase):
         self.assertEqual(judged("tls-skipped", received, authorized), set())
         self.assertEqual(judged("moved-address", received, node="second"), set())
         self.assertEqual(judged("other-name", received, SETTINGS), {"unproved"})
-        self.assertEqual(judged("other-name", received, outcome="SATISFIED"), {"unproved", "no-decision"})
+        self.assertEqual(judged("other-name", received, outcome="SATISFIED", reason=None), {"unproved", "no-decision"})
         self.assertEqual(judged("other-name", received, incarnation=HOME), {"unproved", "no-decision"})
         self.assertEqual(judged("other-name", received, reason="NODE_EVIDENCE"), {"unproved", "no-cycle"})
         self.assertEqual(judged("other-name", received, value=VALUE), {"value-with-refusal"})
@@ -939,12 +940,18 @@ class Topology(unittest.TestCase):
         self.assertEqual(self.judged(self.row("undesignated-before", **refused), logged(LEASED, ROLE)), {"other-case"})
         self.assertEqual(self.judged(self.row("cascade", own=self.FORK)), {"other-case", "foreign-history"})
 
+    @staticmethod
+    def on(timeline):
+        """What a node says that is on this timeline.  The second one begins after the COMMIT record."""
+        return dict(completed=dict(tli=timeline, end=RECORD[1]),
+                    history=dict(tli=timeline, forks=[[1, RECORD[1]]][:timeline - 1]))
+
     def test_a_promotion_during_the_read(self):
         def during(first, last, **changes):
-            before, after = (observed(stage, "COVERED", LEASED, completed=dict(tli=timeline))
-                             for stage, timeline in (("initial", first), ("release", last)))
-            row = self.row("designated-during", own=self.FORK, designated=self.FORK,
-                           trace=[before] if changes else [before, Reads.SNAPSHOT, after], **changes)
+            trace = whole.compared(LEASED, **self.on(first))
+            if not changes:
+                trace += whole.released(LEASED, Reads.SNAPSHOT, "COVERED", trace[-1]["observation"], **self.on(last))
+            row = self.row("designated-during", own=self.FORK, designated=self.FORK, trace=trace, **changes)
             row["held"]["completed"] = dict(tli=last, end=1)
             return self.judged(row)
 
@@ -956,12 +963,11 @@ class Topology(unittest.TestCase):
 
     def test_a_wait_for_the_timeline_of_the_dependency(self):
         """The node did not know that timeline when the read started, and followed its writer during the wait."""
-        def awaited(*observations):
-            stages = ("initial", "after_wait", "release")
-            before, *later = (observed(stage, answer, LEASED, completed=dict(tli=timeline))
-                              for stage, (answer, timeline) in zip(stages, observations))
+        def awaited(before, after, last):
+            looked = whole.looked(LEASED, "after_wait", after[0], **self.on(after[1]))
             row = self.row("designated-awaited", own=self.FORK, designated=self.FORK, trace=[
-                before, dict(phase="wait_finished", status="success"), later[0], Reads.SNAPSHOT, later[1]])
+                *whole.waited(LEASED, "success", before[0], **self.on(before[1])), *looked,
+                *whole.released(LEASED, Reads.SNAPSHOT, last[0], looked[-1]["observation"], **self.on(last[1]))])
             row["held"]["completed"] = dict(tli=2, end=1)
             return self.judged(row, logged(LEASED, *OPENING, ROLE, OBSERVE, WAIT, *READ_CYCLE[1:]))
 
@@ -973,25 +979,27 @@ class Topology(unittest.TestCase):
         self.assertEqual(awaited(unknown, ("COVERED", 1), covered), {"other-case"})
 
     def test_a_promotion_between_the_read_and_its_release(self):
-        def promoted(*trace, last=2, **changes):
-            row = self.row("undesignated-at-release", own=self.FORK, trace=list(trace), **changes)
+        def promoted(trace, last=2, **changes):
+            row = self.row("undesignated-at-release", own=self.FORK, trace=trace, **changes)
             row["held"]["completed"] = dict(tli=last, end=1)
             return self.judged(row)
 
-        def replay(timeline):
-            stage = "initial" if timeline == 1 else "release"
-            return observed(stage, "COVERED", LEASED, completed=dict(tli=timeline))
+        def released(before, last):
+            return whole.released(LEASED, Reads.SNAPSHOT, "COVERED", before[-1]["observation"], **self.on(last))
 
-        held = Reads.SNAPSHOT
         refused = dict(outcome="HISTORY_UNKNOWN", core="HISTORY_UNKNOWN", value=None)
-        self.assertEqual(promoted(replay(1), held, replay(2), **refused), set())
+        across = Reads.COMPARED + released(Reads.COMPARED, 2)
+        self.assertEqual(promoted(across, **refused), set())
         # The row was read after the promotion, or not at all, or nothing was observed after it.
-        self.assertEqual(promoted(replay(1), replay(2), held, **refused), {"other-case"})
-        self.assertEqual(promoted(replay(1), replay(2), held, replay(2), **refused), {"other-case"})
-        self.assertEqual(promoted(replay(1), replay(2), **refused), {"other-case"})
-        self.assertEqual(promoted(replay(1), held, replay(1), **refused), {"other-case"})
-        self.assertEqual(promoted(replay(1), held, replay(1), last=1, **refused), {"other-case"})
-        self.assertEqual(promoted(replay(1), held, replay(2)), {"foreign-history", "false-satisfied"})
+        followed = (whole.waited(LEASED, "success", "HISTORY_UNKNOWN") +
+                    whole.looked(LEASED, "after_wait", **self.on(2)))
+        self.assertEqual(promoted(followed + released(followed, 2), **refused), {"other-case"})
+        self.assertEqual(promoted(followed, **refused), {"other-case"})
+        self.assertEqual(promoted(across[:-1], reason="WHY", **refused), {"other-case"})
+        within = Reads.COMPARED + released(Reads.COMPARED, 1)
+        self.assertEqual(promoted(within, **refused), {"other-case"})
+        self.assertEqual(promoted(within, last=1, **refused), {"other-case"})
+        self.assertEqual(promoted(across), {"foreign-history", "false-satisfied"})
 
 
 class WholeRun(unittest.TestCase):

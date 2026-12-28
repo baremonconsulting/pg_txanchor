@@ -329,8 +329,9 @@ def about_lineage(decided, outcome):
 class Contradicted(RuntimeError):
     """The trace of a read contradicts its evidence.
 
-    The verdict of the read stands on content, so the row of a counted read that
-    was released without its commit comes with the inconsistency.
+    The verdict of the read stands on content, so the row of a counted read that was
+    released without its commit, or not refused as its case requires, comes with the
+    inconsistency.
     """
 
     def __init__(self, message, row):
@@ -542,7 +543,7 @@ def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys
                baselines=dict(position=read["observations"]["final"]["completed"]["end"] >= anchor.end,
                               transaction_id=reader["xact"] == "committed"))
     if contradiction is not None:
-        counted = verdict == "false SATISFIED" and entry["kind"] != "witness"
+        counted = entry["kind"] != "witness" and (verdict == "false SATISFIED" or as_required is False)
         raise Contradicted(str(contradiction), row if counted else None) from contradiction
     return row, unmet
 
@@ -599,7 +600,7 @@ def audit_group(path, label, step, group, seed, caller, source_hash, gaps, incon
             gaps.append(f"{label}/{entry['case']}: missing {error}")
         except Contradicted as error:
             inconsistencies.append(str(error))
-            # A read that was released without its commit is false, whatever its trace shows.
+            # Its trace does not undo what the read is counted for.
             if error.row is not None:
                 results.append(error.row)
         except RuntimeError as error:

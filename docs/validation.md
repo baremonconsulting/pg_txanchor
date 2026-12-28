@@ -169,6 +169,8 @@ The receipt client and the bounded application profile run through one protected
 
 The candidate matrix, the direct protocol suite and the runtime suite run the receipt client, and the application proof runs the application profile. Every audit of a read compares what the cycle decided with what the caller got. A read that only the workload's own check refused is a finding, because another workload on the same cycle would have received the row. The two exceptions are the limitation witnesses of an equal history, which the audits report apart. A request can also be refused before its cycle begins. Each suite names the cases for which that is right, with their answers, and any other result without the decision, the steps and the backend of a cycle is a finding.
 
+The evidence of these audits also holds the steps of each request, and they are judged as well. A cycle takes its steps in one order, and a step that failed or refused is the last one. A row goes out only between two observations of the read node that cover the dependency. An exact token has to name the cluster and the database of its backend, its own request and the transaction of its own write. Two groups of results are kept without their steps: the thousand transport reads of the direct protocol suite and the writes of the timeout-record suite.
+
 Where the evidence ends:
 
 - The exchange of a backend below a connection is made by a relay of the laboratory, on connections without TLS that only a client of the suite accepts. The suite shows what the cycle decides from the answers alone. The direct adapter excludes such an intermediary by its authenticated connection.

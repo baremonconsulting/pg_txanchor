@@ -41,7 +41,7 @@ def simulate_deadline(arm, repetition=1):
         if "reader_pid" not in record:
             # The client itself refused the read before it opened a session.
             record.update(whole.unopened("REJECTED" if record["outcome"] == "REJECTED" else "TIMEOUT",
-                                         reason="READ_QUEUE"))
+                                         reason="DEADLINE" if record["gate"] == "admitted" else "READ_QUEUE"))
         if "wait_ms" in record:
             record["wait_ms"] = driver.MAX_WAIT_MS
             for phase in record["read_trace"]:
@@ -100,7 +100,7 @@ def write_plan(root, evidences):
 
     (root / "o2-plan.json").write_text(json.dumps(dict(repeat=1, plan=[meta["arm"] for meta in metas],
                                                        caller="receipt")))
-    (root / "authority.jsonl").write_text(json.dumps(dict(timeline=1)) + "\n")
+    (root / "authority.jsonl").write_text(json.dumps(dict(timeline=1, forks=[])) + "\n")
     (root / "o2-arms.jsonl").write_text(lines(metas))
     (root / "o2-gate.jsonl").write_text(lines(dict(tag=m["tag"], events=e["events"]) for m, e in zip(metas, evidences)))
     (root / "o2-samples.jsonl").write_text(lines(e["samples"] for e in evidences))
@@ -284,17 +284,30 @@ class DeadlineAuditTests(unittest.TestCase):
             self.assert_finds(evidence, "in-time-untrue", "check_core")
 
     def test_only_the_queue_and_the_deadline_turn_a_read_away_before_its_cycle(self):
-        for outcome, reason, found in (("REJECTED", "CONNECTION_LIMIT", True), ("REJECTED", None, True),
-                                       ("TIMEOUT", "WAIT", True), ("TIMEOUT", "READ_QUEUE", False),
-                                       ("TIMEOUT", "CONNECTION", False), ("TIMEOUT", "DEADLINE", False)):
+        for gate, outcome, reason, found in (
+                ("rejected", "REJECTED", "READ_QUEUE", False), ("rejected", "REJECTED", "CONNECTION_LIMIT", True),
+                ("rejected", "REJECTED", None, True), ("rejected", "TIMEOUT", "DEADLINE", True),
+                ("expired", "TIMEOUT", "READ_QUEUE", False), ("expired", "TIMEOUT", "CONNECTION", True),
+                ("admitted", "TIMEOUT", "CONNECTION", False), ("admitted", "TIMEOUT", "DEADLINE", False),
+                ("admitted", "TIMEOUT", "WAIT", True), ("admitted", "TIMEOUT", "READ_QUEUE", True),
+                ("admitted", "REJECTED", "READ_QUEUE", True), (None, "REJECTED", "READ_QUEUE", True)):
             evidence = simulate_deadline(D_PAUSED)
             record = next(r for r in evidence["records"] if r["outcome"] == "REJECTED")
-            record.update(outcome=outcome, reason=reason, finished=record["deadline_at"])
-            with self.subTest(outcome=outcome, reason=reason):
+            record.update(gate=gate, outcome=outcome, reason=reason, finished=record["deadline_at"])
+            with self.subTest(gate=gate, outcome=outcome, reason=reason):
                 if found:
                     self.assert_finds(evidence, "no-cycle", "check_core")
                 else:
                     self.assertNotIn("no-cycle", self.findings(evidence))
+
+    def test_a_read_that_had_a_session_was_not_turned_away_before_its_cycle(self):
+        """Without its decision, its steps and its backend, such a read looks like one that never had any."""
+        for outcome, reason in (("REJECTED", "READ_QUEUE"), ("TIMEOUT", "READ_QUEUE"), ("TIMEOUT", "DEADLINE")):
+            evidence = simulate_deadline(D_PAUSED)
+            record = next(r for r in evidence["records"] if r["outcome"] == "SATISFIED")
+            record.update(whole.unopened(outcome, reason=reason), value=None, read_trace=[])
+            with self.subTest(outcome=outcome, reason=reason):
+                self.assert_finds(evidence, "no-cycle", "check_core")
 
     def test_a_wait_that_ignored_the_deadline(self):
         evidence = simulate_deadline(D_PAUSED)

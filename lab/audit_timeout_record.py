@@ -23,7 +23,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import timeout_record
-from audit_core import UNTRACED, own_write_findings, read_findings, record_findings, token_fields, write_findings
+from audit_core import (UNTRACED, origin_findings, own_write_findings, read_findings, record_findings, token_fields,
+                        write_findings)
+from lineage import ancestry_digest
 
 APPLICATION = "txa28-diagnostics"
 CLIENT_APPLICATION = "txa4-direct"
@@ -132,10 +134,14 @@ class Audit:
         records = _load_jsonl(self.root / "records.jsonl") or []
         settings = _load_jsonl(self.root / "settings.jsonl")
         sql = self._json("diagnostic-sql.json")
+        declared = _load_jsonl(self.root / "authority.jsonl")
         logs = {node: statements(self.root / f"{node}.log") for node in ("writer", "reader")}
-        if plan is None or runs is None or settings is None or sql is None or None in logs.values():
-            self.problem("evidence", "BLOCKED", "missing plan, runs, settings, diagnostic statements or logs")
+        # The declaration never changes in this suite.
+        if None in (plan, runs, settings, sql, declared, *logs.values()) or len(declared) != 1:
+            self.problem("evidence", "BLOCKED", "missing plan, runs, settings, diagnostic statements, logs or the one "
+                                                "declaration")
             return self.result(plan, runs or [], records)
+        self.origin = declared[0]["timeline"], ancestry_digest(declared[0]["forks"])
         self.write = WRITES.get(plan.get("caller"))
         if self.write is None:
             self.problem("evidence", "FAIL", f"unknown caller {plan.get('caller')}")
@@ -244,7 +250,8 @@ class Audit:
     def check_core(self, label, run):
         """The result follows from the cycle, and the row that went out is the request's own."""
         found = (read_findings(run, run["trace"], backend=run["reader_pid"]) +
-                 write_findings(run["write"], UNTRACED, run["effects"], state="COMMITTED"))
+                 write_findings(dict(run["write"], request=run["request"]), UNTRACED, run["effects"],
+                                state="COMMITTED"))
         if run["outcome"] == "SATISFIED":
             found += own_write_findings(run, run["trace"], run["effects"], run["xid"])
         token = run["token"]
@@ -253,6 +260,7 @@ class Audit:
             found.append(("token-differs", f"the read did not depend on its own write: {token}"))
         commit = run["commit"] or dict(start_lsn=None, end_lsn=None)
         found += record_findings(token, lsn(commit["start_lsn"]), lsn(commit["end_lsn"]))
+        found += origin_findings(token, *self.origin)
         if lsn(run["target"]["lsn"]) != lsn(commit["end_lsn"]):
             found.append(("target-differs", f"the read waited for {run['target']['lsn']}, the write ends at {commit}"))
         for code, detail in found:

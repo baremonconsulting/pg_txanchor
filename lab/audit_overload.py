@@ -33,7 +33,9 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from audit_core import own_write_findings, read_findings, record_findings, timing_findings, write_findings
+from audit_core import (origin_findings, own_write_findings, read_findings, record_findings, timing_findings,
+                        write_findings)
+from lineage import ancestry_digest
 
 CALLERS = ("receipt", "application")
 LINGER_S = 0.5          # a backend may outlive its client's close by this much
@@ -125,7 +127,7 @@ def phase(record, name, trace="read_trace", stage=None):
 class Arm:
     """The evidence of one arm of one repetition."""
 
-    def __init__(self, meta, events, samples, commits, requests, logs, timeline, reference_limit):
+    def __init__(self, meta, events, samples, commits, requests, logs, origin, reference_limit):
         self.meta = meta
         self.arm = meta["arm"]
         self.tag = meta["tag"]
@@ -142,7 +144,7 @@ class Arm:
             if record.get("writer_pid") is not None:
                 self.by_writer_pid.setdefault(record["writer_pid"], []).append(record)
         self.logs = logs
-        self.timeline = timeline
+        self.origin = origin
         self.limit = self.arm["limit"] if self.arm["limit"] is not None else reference_limit
         self.findings = []
         self.marks = {mark["event"]: mark for mark in meta.get("marks", [])}
@@ -156,14 +158,17 @@ class Arm:
     def deadline(self):
         return self.arm.get("admission") == "client"
 
-    @property
-    def early(self):
-        """What a read of this arm can get before its cycle.  The client turns it away when its queue is full,
-        or when the time that is left is not enough for a cycle.  Without a gate the server may have no
-        connection left for it."""
-        if self.deadline:
-            return {"REJECTED:READ_QUEUE", "TIMEOUT:READ_QUEUE", "TIMEOUT:CONNECTION", "TIMEOUT:DEADLINE"}
-        return {"AUTHORITY_UNKNOWN:CONNECTION"} if self.arm["name"] == "no-gate" else set()
+    def early(self, record):
+        """What a read can get before its cycle.  One that has a session has a cycle.  The client turns a read
+        away when its queue is full or takes too long, and then its gate did not let it in, or when the time
+        that is left is not enough for a cycle.  Without a gate the server may have no connection left for it."""
+        if "reader_pid" in record:
+            return set()
+        if not self.deadline:
+            return {"AUTHORITY_UNKNOWN:CONNECTION"} if self.arm["name"] == "no-gate" else set()
+        if record.get("gate") in ("rejected", "expired"):
+            return {"REJECTED:READ_QUEUE", "TIMEOUT:READ_QUEUE"}
+        return {"TIMEOUT:CONNECTION", "TIMEOUT:DEADLINE"}
 
     def find(self, code, detail):
         self.findings.append((code, detail))
@@ -418,7 +423,8 @@ class Arm:
             # The client's last observation before it releases the result.
             release = phase(record, "replay", stage="release")
             observation = (release or {}).get("observation") or {}
-            if observation.get("completed_tli") != self.timeline or observation.get("endpoint") != self.meta.get("reader", "reader"):
+            if (observation.get("completed_tli"), observation.get("endpoint")) != (
+                    self.origin[0], self.meta.get("reader", "reader")):
                 self.find("false-satisfied", f"{name}: released from {observation.get('endpoint')} "
                                              f"on timeline {observation.get('completed_tli')}")
 
@@ -427,11 +433,13 @@ class Arm:
         for record in self.requests:
             found, effects = [], record.get("effects") or []
             if "write" in record:
-                write = dict(record["write"], outcome=record["capture"], token=record["token"])
+                write = dict(record["write"], outcome=record["capture"], token=record["token"],
+                             request=record["request"])
                 found += write_findings(write, record.get("write_trace"), effects, backend=record["writer_pid"],
                                         timed=self.deadline)
                 if record["capture"] == "EXACT":
                     found += record_findings(record["token"], *self.commit_record(record))
+                    found += origin_findings(record["token"], *self.origin)
                 if self.deadline:
                     found += timing_findings(write, record["captured"], record["deadline_at"], BUDGET_SLACK_S,
                                              self.arm["reserve_s"])
@@ -448,7 +456,7 @@ class Arm:
                 # Without a session there was no cycle, and so no steps.
                 steps = record.get("read_trace") if "reader_pid" in record else []
                 found += read_findings(record, steps, backend=record.get("reader_pid"), timed=self.deadline,
-                                       early=self.early)
+                                       early=self.early(record))
                 if self.deadline:
                     found += timing_findings(record, record["finished"], record["deadline_at"], BUDGET_SLACK_S,
                                              self.arm["reserve_s"])
@@ -687,7 +695,9 @@ def audit(path):
     if metas:
         for record in read_jsonl(root / "o2-requests.jsonl"):
             requests.setdefault(record["tag"], []).append(record)
-    authority = read_jsonl(root / "authority.jsonl")[-1] if (root / "authority.jsonl").exists() else {}
+    # The declaration never changes in this suite.
+    declared, = read_jsonl(root / "authority.jsonl")
+    origin = declared["timeline"], ancestry_digest(declared["forks"])
     logs = {node: (root / f"{node}.log").read_bytes() if (root / f"{node}.log").exists() else b""
             for node in ("writer", "reader")}
     expected = [f"r{repetition}-{arm['name']}" for repetition in range(1, plan["repeat"] + 1)
@@ -701,8 +711,7 @@ def audit(path):
         arm_logs = {node: logs[node][meta["logs_before"][node]:meta["logs_after"][node]].decode(errors="replace")
                     for node in logs}
         arm = Arm(meta, gates.get(tag, []), samples.get(tag, dict(samples=[], bystander=[])),
-                  commits.get(tag, []), requests.get(tag, []), arm_logs, authority.get("timeline"),
-                  reference_limit)
+                  commits.get(tag, []), requests.get(tag, []), arm_logs, origin, reference_limit)
         findings = arm.run()
         arm_problems = judge(meta["arm"], findings)
         problems += [f"{tag} {problem}" for problem in arm_problems]

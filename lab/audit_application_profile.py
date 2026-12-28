@@ -116,8 +116,8 @@ def verify_write(row, *, receipt=False):
 
 
 def verify_state(row):
-    """The state that the client reported for a write, against its decoded COMMIT."""
-    differs = write_findings(row, row["trace"], [row["commit"]], backend=row["backend"])
+    """The state and the token that the client reported for a write, against its decoded row version."""
+    differs = write_findings(row, row["trace"], row["heap"], backend=row["backend"])
     check(not differs, f"{row['request']}: {differs}")
 
 

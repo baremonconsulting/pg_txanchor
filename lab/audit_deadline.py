@@ -34,8 +34,10 @@ import argparse
 import json
 from pathlib import Path
 
-from audit_core import own_write_findings, read_findings, record_findings, timing_findings, write_findings
+from audit_core import (origin_findings, own_write_findings, read_findings, record_findings, timing_findings,
+                        write_findings)
 from audit_lineage import lsn
+from lineage import ancestry_digest
 
 CALLERS = ("receipt", "application")
 HARD_GRACE_S = 1.0       # the client shuts the socket down this long after the deadline
@@ -84,6 +86,8 @@ WRITTEN = ("a-commit-cancelled", "c-connection-lost", "d-network-held")
 NOT_SERVED = {("a-commit-cancelled", "read"): {"TIMEOUT:DEADLINE"}}
 # The state that each capture has to report.  The one that is TIMEOUT had sent its write.
 STATES = {"EXACT": "COMMITTED", "COMMIT_UNKNOWN": "UNKNOWN", "TIMEOUT": "NOT_COMMITTED"}
+# A cancelled wait for the synchronous standby ends with COMMIT, and with a warning.
+WARNINGS = {"a-commit-cancelled": ("01000",)}
 
 
 def read_jsonl(path):
@@ -102,8 +106,9 @@ def quantile(values, q):
 class Run:
     """The evidence of one run of one case."""
 
-    def __init__(self, run, logs, records):
+    def __init__(self, run, logs, records, origin):
         self.run = run
+        self.origin = origin
         self.case = run["case"]
         self.plan = PLAN[self.case]
         self.logs = logs
@@ -158,17 +163,22 @@ class Run:
             if got != self.plan[part]:
                 self.find("outcome", f"{part} {got}, planned {self.plan[part]}")
             if got is not None:
-                for code, detail in read_findings(entry, entry["trace"], backend=entry["pid"], timed=True,
+                # The request read with the token of its own write.
+                for code, detail in read_findings(dict(entry, token=capture["token"]), entry["trace"],
+                                                  backend=entry["pid"], timed=True,
                                                   early=NOT_SERVED.get((self.case, part), ())):
                     self.find(code, f"{part}: {detail}")
         if capture.get("outcome") is not None:
-            for code, detail in write_findings(capture, capture["trace"], self.run["server"]["effects"] or [],
-                                               state=STATES[self.plan["capture"]], backend=capture["pid"], timed=True):
+            for code, detail in write_findings(
+                    dict(capture, request=self.run["request"]), capture["trace"], self.run["server"]["effects"] or [],
+                    state=STATES[self.plan["capture"]], backend=capture["pid"], timed=True,
+                    warnings=WARNINGS.get(self.case, ())):
                 self.find(code, f"capture: {detail}")
         if capture.get("outcome") == "EXACT":
             commit = self.run["server"].get("commit") or dict(start_lsn=None, end_lsn=None)
             for code, detail in record_findings(capture["token"], *(
-                    position and lsn(position) for position in (commit["start_lsn"], commit["end_lsn"]))):
+                    position and lsn(position) for position in (commit["start_lsn"], commit["end_lsn"]))) + \
+                    origin_findings(capture["token"], *self.origin):
                 self.find(code, f"capture: {detail}")
         for part in ("capture", "read", "control"):
             entry = self.run.get(part)
@@ -323,6 +333,9 @@ def audit(path):
     plan = json.loads((root / "plan.json").read_text())
     runs = read_jsonl(root / "deadline-runs.jsonl")
     records = read_jsonl(root / "records.jsonl") if (root / "records.jsonl").exists() else []
+    # The declaration never changes in this suite.
+    declared, = read_jsonl(root / "authority.jsonl")
+    origin = declared["timeline"], ancestry_digest(declared["forks"])
     logs = {node: (root / f"{node}.log").read_bytes() if (root / f"{node}.log").exists() else b""
             for node in ("writer", "reader", "sync")}
     by_request = {}
@@ -349,7 +362,7 @@ def audit(path):
             continue
         sliced = {node: logs[node][start:end].decode(errors="replace")
                   for node, (start, end) in (run.get("logs") or {}).items() if node in logs}
-        item = Run(run, sliced, by_request.get(run["request"], []))
+        item = Run(run, sliced, by_request.get(run["request"], []), origin)
         problems += [f"{run['case']}/r{run['rep']} {code}: {detail}" for code, detail in item.check()]
         audited.append(item)
     summary = dict(result="FAIL" if problems or not runs else "PASS", problems=len(problems), runs=len(runs),

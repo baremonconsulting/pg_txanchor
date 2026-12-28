@@ -99,7 +99,7 @@ class CycleTests(recorded.Qualified):
                     if (row["family"], row["kind"]) == ("sibling-branch", "negative")]
         self.assertEqual({(row["outcome"], row["answered"], row["verdict"]) for row in receipts},
                          {("SATISFIED", "HISTORY_UNKNOWN", "false SATISFIED")})
-        self.assertTrue(any("['workload-refusal']" in item for item in report["inconsistencies"]))
+        self.assertTrue(any("'workload-refusal'" in item for item in report["inconsistencies"]))
 
     def test_a_result_that_the_cycle_did_not_decide_fails(self):
         def released(group):

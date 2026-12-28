@@ -67,6 +67,11 @@ def phase_events(events, phase, key="phase"):
     return [event for event in events if event[key] == phase]
 
 
+def held(receipts):
+    """The receipts that the writer holds for a request, each with the transaction that wrote it."""
+    return [dict(value=receipt, xid=receipt[2]) for receipt in receipts]
+
+
 def one(items, label):
     need(len(items) == 1, f"missing or ambiguous {label}")
     return items[0]
@@ -98,6 +103,10 @@ def covered_read(row, anchor):
 # The request that finds its session at work for another one is refused before its cycle.  No other request
 # of this suite is.
 CONTENDED = {"contender": {"UNSUPPORTED:LEASE_BUSY"}}
+# What the client names where the fixture interrupts a capture: the SQLSTATE of the cancelled statement, the
+# ROLLBACK that answered COMMIT, or a connection that was lost during a statement or closed before the next.
+INTERRUPTED = {**dict.fromkeys(WRITE_BOUNDARIES, "57014"), "rollback-ack": "ROLLED_BACK", "before": "CONNECTION",
+               "after": "CONNECTION", "during": "CONNECTION_LOST", "before_take-timeout": "CONNECTION_LOST"}
 
 
 class Results:
@@ -129,7 +138,7 @@ class Results:
         self.compare(name, response["outcome"], expected, numeric_baseline(row["final"], anchor),
                      lost=anchor.token if lost else None, receipt_matches=response["receipt"] == wanted,
                      baseline_at_ns=row["final"]["at_ns"])
-        self.follows(name, response, response["receipt"], row["trace"], row["backend"])
+        self.follows(name, dict(response, token=anchor.token), response["receipt"], row["trace"], row["backend"])
 
     def _disagree(self, name, findings):
         self.disagreements += [dict(case=name, finding=code, detail=detail) for code, detail in findings]
@@ -139,13 +148,18 @@ class Results:
         a read that only the check of the rows refused would have reached a caller without one."""
         self._disagree(name, read_findings(dict(row, value=value), trace, backend=backend, early=early))
 
-    def answered(self, name, row, value, early=()):
-        """The same for a result that is recorded with its own steps."""
-        self.follows(name, row, value, row["trace"], row["backend"], early)
+    def answered(self, name, row, value, anchor, early=()):
+        """The same for a result that is recorded with its own steps and without its dependency."""
+        self.follows(name, dict(row, token=anchor.token), value, row["trace"], row["backend"], early)
 
-    def wrote(self, name, row, state, effects, trace, backend, early=()):
-        """A write reported the state that its last completed step gives it, and the writer agrees."""
-        self._disagree(name, write_findings(row, trace, effects, state=state, backend=backend, early=early))
+    def wrote(self, name, row, request, state, effects, trace, backend, early=(), warnings=(), reason=None):
+        """A write reported the state that its last completed step gives it, and the writer agrees.  `reason` is
+        what the client has to name where the fixture itself interrupted the write."""
+        found = write_findings(dict(row, request=request), trace, effects, state=state, backend=backend, early=early,
+                               warnings=warnings)
+        if reason not in (None, row.get("reason")):
+            found.append(("reason-differs", f"{row['outcome']} because of {row.get('reason')}, not of {reason}"))
+        self._disagree(name, found)
 
     def summary(self):
         found = dict(disagreements=self.disagreements) if self.disagreements else {}
@@ -354,17 +368,21 @@ def audit_fork(root, results, seed):
                   "sequential read controls disagreed")
             check(overlap["response"]["receipt"] is None, "contender returned a receipt")
             for name, answer in answers.items():
-                results.answered(f"{seed}-ownership-read-{name}", answer, answer["receipt"], CONTENDED.get(name, ()))
+                results.answered(f"{seed}-ownership-read-{name}", answer, answer["receipt"],
+                                 common if name == "first" else child, CONTENDED.get(name, ()))
             baseline = numeric_baseline(overlap["target"], child)
         else:
             check(not row["inner_rows"] and overlap["response"]["token"] is None and
                   row["first"]["token"] == genuine(row["outer"]).token and
                   row["sequential"]["token"] == genuine(row["next"]).token,
                   "capture ownership controls disagreed")
-            effects = dict(first=row["outer"]["rows"], sequential=row["next"]["rows"], contender=row["inner_rows"])
+            written = dict(first=("overlap-outer", row["outer"]["rows"]),
+                           contender=("overlap-inner", row["inner_rows"]),
+                           sequential=("sequential", row["next"]["rows"]))
             for name, answer in answers.items():
-                results.wrote(f"{seed}-ownership-capture-{name}", answer,
-                              "NOT_STARTED" if name == "contender" else "COMMITTED", effects[name],
+                request, receipts = written[name]
+                results.wrote(f"{seed}-ownership-capture-{name}", answer, request,
+                              "NOT_STARTED" if name == "contender" else "COMMITTED", held(receipts),
                               answer["trace"], answer["backend"], CONTENDED.get(name, ()))
             baseline = "NOT_APPLICABLE"
         results.compare(f"{seed}-ownership-{kind}", overlap["response"]["outcome"], "UNSUPPORTED",
@@ -464,10 +482,14 @@ def completed(proof, expected):
     return record
 
 
+# What the driver itself adds to the record of a capture.
+DRIVER_EVENTS = {"capture-started", "disconnect-requested", "disconnect-completed", "capture-returned"}
+
+
 def client_steps(events):
     """The steps of the client in the record of a capture, which ends with the driver's own event."""
     check(events[-1]["phase"] == "capture-returned", "the client took a step after its capture had returned")
-    return events[:-1]
+    return [event for event in events if event["phase"] not in DRIVER_EVENTS]
 
 
 def audit_commit(root, results, seed):
@@ -543,8 +565,10 @@ def audit_commit(root, results, seed):
         results.compare(f"{seed}-commit-{phase}", row["response"]["outcome"], outcome, baseline, baseline_at_ns=baseline_at)
         state = ("UNKNOWN" if outcome == "COMMIT_UNKNOWN" else
                  "COMMITTED" if outcome in {"EXACT", "COMMITTED_NO_TOKEN"} else "NOT_COMMITTED")
-        results.wrote(f"{seed}-commit-{phase}", row["response"], state, row["rows"], client_steps(row["events"]),
-                      row["backend"])
+        # A cancelled wait for the synchronous standby ends with COMMIT, and with a warning.
+        results.wrote(f"{seed}-commit-{phase}", row["response"], row["request"], state, held(row["rows"]),
+                      client_steps(row["events"]), row["backend"], warnings=("01000",) * (phase == "during-cancel"),
+                      reason=INTERRUPTED.get(phase))
     retry = one(rows(root, "commit-retry"), "fresh write/read control")
     anchor = genuine(retry["proof"])
     covered_read(retry["read"], anchor)
@@ -580,9 +604,9 @@ def audit_concurrent(root, results, seed):
         check(not request["target"]["rows"], "discarded branch receipt survived on the new authority")
         results.compare(f"{seed}-{name}", request["response"]["outcome"], expected, baseline, lost=lost,
                         baseline_at_ns=request["target"]["at_ns"] if lost else None)
-        results.wrote(f"{seed}-{name}", request["response"],
-                      "COMMITTED" if expected == "COMMITTED_NO_TOKEN" else "NOT_COMMITTED", request["after"]["rows"],
-                      request["trace"], request["backend"])
+        results.wrote(f"{seed}-{name}", request["response"], name,
+                      "COMMITTED" if expected == "COMMITTED_NO_TOKEN" else "NOT_COMMITTED",
+                      held(request["after"]["rows"]), request["trace"], request["backend"], reason="GENERATION")
     anchor = genuine(row["positive"])
     covered_read(row["read"], anchor)
     results.read(f"{seed}-new-authority", row["read"], anchor, "SATISFIED")
@@ -640,9 +664,11 @@ def audit_application(root, results, seed):
             check(row["first"]["outcome"] == row["sequential"]["outcome"] == "SATISFIED" and
                   row["first"]["rows"] == [[400, 50]] and row["sequential"]["rows"] == [[1400, 60]] and
                   overlap["response"]["rows"] is None, "application read ownership disagreed")
-            for name, answer in (("first", row["first"]), ("sequential", row["sequential"]),
-                                 ("contender", overlap["response"])):
-                results.answered(f"{seed}-app-ownership-read-{name}", answer, answer["rows"], CONTENDED.get(name, ()))
+            for name, answer, request in (("first", row["first"], "common"),
+                                          ("sequential", row["sequential"], "horizon"),
+                                          ("contender", overlap["response"], "horizon")):
+                results.answered(f"{seed}-app-ownership-read-{name}", answer, answer["rows"], anchors[request],
+                                 CONTENDED.get(name, ()))
             outcome = overlap["response"]["outcome"]
             baseline = "SATISFIED" if overlap["target"]["completed"]["end"] >= anchors["horizon"].end else "BEHIND"
         else:
@@ -652,9 +678,11 @@ def audit_application(root, results, seed):
                   not overlap["has_dependency"] and record["outcome"] == "VERIFIED" and
                   record["observed"]["end"] == anchor.end,
                   "application capture ownership disagreed")
-            results.wrote(f"{seed}-app-ownership-capture-first", row, "COMMITTED", row["outer"], row["trace"],
+            # These rows do not name their transaction.  The COMMIT record at the token's place does.
+            written = [dict(value=value, xid=record["observed"]["xid"]) for value in row["outer"]]
+            results.wrote(f"{seed}-app-ownership-capture-first", row, "app-outer", "COMMITTED", written, row["trace"],
                           row["backend"])
-            results.wrote(f"{seed}-app-ownership-capture-contender", overlap, "NOT_STARTED", row["inner"],
+            results.wrote(f"{seed}-app-ownership-capture-contender", overlap, "app-inner", "NOT_STARTED", row["inner"],
                           overlap["trace"], overlap["backend"], CONTENDED["contender"])
             outcome = overlap["outcome"]
             baseline = "NOT_APPLICABLE"

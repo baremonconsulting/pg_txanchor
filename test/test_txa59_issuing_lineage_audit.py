@@ -108,6 +108,7 @@ def released(entry, history, anchor, replayed, rows, receipt=False):
         behind = anchor.end - 0x20
         events += observed(entry, history, "initial", behind, "BEHIND")
         events += [dict(phase="preliminary", verdict="BEHIND", observation=seen(entry, history, behind)),
+                   dict(phase="wait_started", target="0/20", timeout_ms=15000),
                    dict(phase="wait_finished", status="success")]
         events += observed(entry, history, "after_wait", replayed)
     else:
@@ -1399,16 +1400,21 @@ class QualificationFindingTests(Qualified):
                                     for item in report["inconsistencies"]), report["inconsistencies"][:2])
 
     def test_the_answers_of_the_witnesses_decide_nothing(self):
-        # sibling-reader and the restores answer the other way round than the mechanism predicts.
-        status, report = self.qualified(answers={"sibling-reader": REFUSED, "snapshot-restore": RELEASED,
-                                            "retained": RELEASED})
+        # sibling-reader answers the other way round than the mechanism predicts.
+        status, report = self.qualified(answers={"sibling-reader": REFUSED})
         self.assertEqual((status, report["result"]), (0, "PASS"))
         witnesses = report["limitation_witnesses"]
         self.assertEqual((witnesses["refused"], witnesses["satisfied_without_commit"]),
-                         (4 * len(SEEDS), 4 * 4 * len(SEEDS)))
+                         (3 * 4 * len(SEEDS), 3 * 4 * len(SEEDS)))
         families = {(row["group"], row["family"]): row for row in report["families"]}
-        self.assertEqual(families["restore", "retained"]["verdicts"], {"true SATISFIED": 4 * len(SEEDS)})
-        self.assertEqual(families["restore", "snapshot-restore"]["verdicts"], {"false SATISFIED": 4 * len(SEEDS)})
+        self.assertEqual(families["siblings", "sibling-reader"]["verdicts"], {"refused": 4 * len(SEEDS)})
+
+    def test_a_witness_is_read_by_a_client_that_follows_its_own_comparison(self):
+        # The restored nodes have another incarnation, and the client released their rows all the same.
+        status, report = self.qualified(answers={"snapshot-restore": RELEASED, "retained": RELEASED})
+        self.assertEqual((status, report["result"], report["findings"]), (1, "FAIL", []))
+        self.assertEqual(len(report["inconsistencies"]), 2 * 4 * len(SEEDS))
+        self.assertTrue(all("'steps-differ'" in item for item in report["inconsistencies"]))
 
 
 class QualificationEvidenceTests(Qualified):

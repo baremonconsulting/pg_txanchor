@@ -26,13 +26,17 @@ class DirectAuditTests(unittest.TestCase):
     HOME = whole.home(4242)
 
     def verdicts(self, case="T36-replace-snapshot", outcome="TOPOLOGY_CHANGED", **changes):
+        """The session was replaced once the row had been read."""
         row = whole.envelope(outcome, 4242, case=case, request="dependency", token=TOKEN, expected=outcome,
                              expected_receipt=None, isolation="read committed", policy_before=[1], policy_after=[1],
-                             receipt=None)
+                             receipt=None, reason="CONNECTION")
         row.update(changes)
         row = {name: value for name, value in row.items() if value is not ...}
         with tempfile.TemporaryDirectory() as path:
-            traces = dict(case=case, backend=4242, events=[whole.observed("initial", "COVERED", 4242)])
+            events = whole.compared(4242) + whole.released(4242, dict(phase="snapshot", receipts={}))[:3]
+            # A read that is bound to no lineage begins with its first look at the node.
+            unbound = case in direct.UNBOUND_READS
+            traces = dict(case=case, backend=4242, events=events[1:] if unbound else events)
             for name, record in (("reads", row), ("traces", traces)):
                 (Path(path) / f"{name}.jsonl").write_text(json.dumps(record) + "\n")
             _, _, verdicts = direct.audit_reads(Path(path), {case: outcome}, {case: {}})
@@ -62,6 +66,72 @@ class DirectAuditTests(unittest.TestCase):
         for other in (None, dict(self.HOME, random="cd" * 16), dict(self.HOME, pid=4243)):
             with self.subTest(incarnation=other):
                 self.assertEqual({"core_disagreements": 1}, self.verdicts(incarnation=other))
+
+
+class DirectCaseTests(unittest.TestCase):
+    """What the direct profile has besides its protected reads: the cases of its other statements, and the
+    tokens of a thousand writes against the WAL of the writer."""
+
+    READS = [dict(case=case, request=f"request-of-{case}", outcome=outcome)
+             for case, outcome in (direct.STOCK_READS | direct.PROMOTION_READS | direct.BARRIER_READS).items()]
+    TRANSPORT = dict(count=1000, replayed=1000, writer_sessions=4)
+
+    def cases(self):
+        """The rows of the cases as a run without a problem writes them."""
+        return {row["case"]: dict(row, result="PASS") for row in self.READS if row["case"] != "G1-C5"} | {
+            "T28-interleave": dict(different_backend="UNAVAILABLE:NO_TOKEN", nested="interleaved-b"),
+            "T28-mismatch": dict(wrong_request="UNAVAILABLE:REQUEST_MISMATCH", after_mismatch="UNAVAILABLE:NO_TOKEN",
+                                 outcome="COMMIT_UNKNOWN"),
+            "direct-wrong-node-certificate": dict(outcome="AUTHORITY_UNKNOWN"),
+            "T25b": dict(sqlstate="42501"), "T19b": dict(barriers=5), "T30-unsafe-timeouts": dict(refused=[0, 0.4]),
+            "T30-held-transaction": dict(sqlstate="55000"), "T22a": dict(promoted_after_wait="success"),
+            "T20": dict(candidate="UNSUPPORTED", missing_receipt=True, initial_snapshot="9:9:", reused_snapshot="9:9:"),
+            "T20b": dict(candidate="UNSUPPORTED", stale_transaction_coverage="COVERED"),
+            "T36-numeric-snapshot": dict(baseline="SATISFIED", receipt=False),
+        }
+
+    def test_every_case_names_the_answer_that_it_got(self):
+        cases = self.cases()
+        planned = direct.STOCK_CASES | direct.PROMOTION_CASES | direct.BARRIER_CASES
+        # transport() and audit_routes() judge the other three.
+        self.assertEqual(planned - {"G1-C5", "T21", "T21a"}, cases.keys())
+        direct.check_answers({**cases, "G1-C5": {}, "T21": {}, "T21a": {}}, self.READS)
+        for case, row in cases.items():
+            for name, value in row.items():
+                if name not in ("case", "result"):
+                    with self.subTest(case=case, name=name), self.assertRaisesRegex(RuntimeError, case):
+                        other = not value if isinstance(value, bool) else "another"
+                        direct.check_answers({**cases, case: {**row, name: other}}, self.READS)
+
+    def transported(self, case=TRANSPORT, **changes):
+        """A thousand writes, each with its token, its record on the writer and the read that needed it."""
+        emitted, wal, read = [], [], []
+        for index in range(1000):
+            request, xid, at = f"r-{index}", 700 + index, 0xB00000 + 0x100 * index
+            token = whole.token(request, xid, (at, at + 0x28))
+            emitted.append(dict(request=request, token=token, pid=4242 + index % 4, top=xid,
+                                second="UNAVAILABLE:NO_TOKEN"))
+            wal.append({**dict(request=request, token=token, top=xid, commit_time_us=whole.COMMIT_TIME_US,
+                               system=whole.SYSTEM, database_oid=whole.DATABASE, timeline=1, writer_history=[],
+                               ancestry_digest=whole.NO_ANCESTORS, observed_receipt=["op", xid],
+                               commit=[whole.lsn(at), whole.lsn(at + 0x28), xid, "Transaction", "COMMIT"]), **changes})
+            read.append(dict(case="G1-C5", request=request, token=token, receipt=[request, "op", xid],
+                             outcome="SATISFIED", isolation=("read committed", "repeatable read")[index % 2]))
+        with tempfile.TemporaryDirectory() as path:
+            for name, rows in (("transport", emitted), ("oracle", wal)):
+                (Path(path) / f"{name}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+            return direct.transport(Path(path), read, case)
+
+    def test_a_token_names_the_history_of_its_writer(self):
+        self.assertEqual(1000, self.transported()["cycles"])
+        for changes in (dict(writer_history=[[1, 0xA00000]]), dict(ancestry_digest="0" * 32)):
+            with self.subTest(**changes), self.assertRaisesRegex(RuntimeError, "independent WAL disagreed"):
+                self.transported(**changes)
+
+    def test_the_transport_names_how_many_writes_and_sessions_it_had(self):
+        for name in self.TRANSPORT:
+            with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, "G1-C5: recorded"):
+                self.transported(dict(self.TRANSPORT, **{name: 999}))
 
 
 class RefusedBeforeTheCycleTests(unittest.TestCase):

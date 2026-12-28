@@ -531,6 +531,8 @@ class WorkloadCheckTests(unittest.TestCase):
         for answer, reason in (("UNAVAILABLE:REQUEST_MISMATCH", "REQUEST_MISMATCH"), ("UNAVAILABLE", "UNKNOWN_ANSWER"),
                                ("UNAVAILABLE:", "UNKNOWN_ANSWER"), ("UNAVAILABLE:mixed_Case", "UNKNOWN_ANSWER"),
                                ("UNAVAILABLE:TWO WORDS", "UNKNOWN_ANSWER"), ("OTHER:REASON", "UNKNOWN_ANSWER"),
+                               ("OTHER:REQUEST_MISMATCH", "UNKNOWN_ANSWER"),
+                               ("CAPTURED:REQUEST_MISMATCH", "UNKNOWN_ANSWER"),
                                ("UNAVAILABLE:BRAND_NEW", "UNKNOWN_ANSWER"), ("UNAVAILABLE:\u00c9", "UNKNOWN_ANSWER"),
                                ("UNAVAILABLE:" + "A" * 65, "UNKNOWN_ANSWER"),
                                ("captured", "UNKNOWN_ANSWER"), (None, "UNKNOWN_ANSWER"), (7, "UNKNOWN_ANSWER"),

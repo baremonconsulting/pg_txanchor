@@ -279,9 +279,14 @@ class ReadCycleTests(CycleTests):
                                    for stage, (seen, verdict) in self.lease.observations.items()}
         self.operation.answer = (None, ("row",))
         self.lease.incarnation = None
-        decision = self.run_cycle()
-        self.assertEqual(("TOPOLOGY_CHANGED", "INCARNATION", None), (decision.outcome, decision.reason, decision.held))
-        self.assertEqual(["designated", "negotiated"], self.lease.log)
+        for negotiated in (incarnation(), None):
+            with self.subTest(negotiated=negotiated):
+                self.lease.log.clear()
+                self.lease.negotiates(incarnation=negotiated)
+                decision = self.run_cycle()
+                self.assertEqual(("TOPOLOGY_CHANGED", "INCARNATION", None),
+                                 (decision.outcome, decision.reason, decision.held))
+                self.assertEqual(["designated", "negotiated"], self.lease.log)
 
     def test_a_reader_with_a_right_of_the_writer_is_refused(self):
         for answer, reason in (((True, True), "READER_ROLE"), ((None, True), "READER_ROLE"),

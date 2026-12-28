@@ -260,6 +260,9 @@ class ReadTests(unittest.TestCase):
     def test_a_late_result_must_be_a_timeout(self):
         self.assertEqual(["core-differs"], codes(of_read(read(in_time=False))))
         self.assertEqual(["core-differs"], codes(of_read(refused("DIVERGED", in_time=False))))
+        # This is not the refusal of a workload, which the suites report as a known limitation.
+        self.assertEqual(["core-differs"], codes(of_read(
+            refused("HISTORY_UNKNOWN", core="SATISFIED", reason="RECEIPT_MISMATCH", in_time=False))))
 
     def test_a_suite_without_near_deadlines_has_no_late_result(self):
         for row in (refused("TIMEOUT", in_time=False), not_served("REJECTED", in_time=False)):
@@ -301,7 +304,8 @@ class LeaseTests(unittest.TestCase):
 
     def test_a_backend_that_is_not_recorded_whole_is_a_finding(self):
         partial = {name: value for name, value in HOME.items() if name != "random"}
-        for incarnation in (None, 4242, {}, partial, dict(HOME, random=None), dict(HOME, more=1), dict(HOME, pid=0),
+        for incarnation in (None, 4242, {}, partial, dict(HOME, random=None), dict(HOME, random=""), dict(HOME, more=1),
+                            dict(HOME, pid=0), dict(HOME, pid=4242.0), dict(HOME, system=True),
                             dict(HOME, started_us=-1)):
             self.both(["no-incarnation"], incarnation)
 
@@ -349,6 +353,15 @@ class OwnWriteTests(unittest.TestCase):
                 with self.subTest(caller=caller, name=name):
                     self.assertEqual(["false-satisfied"], codes(core.own_write_findings(
                         row, row["trace"], effects, xid))[:1])
+
+    def test_nothing_agrees_with_nothing(self):
+        """A read that released no value, held none and finds none on the writer proves nothing."""
+        for caller, empty in (("receipt", dict(receipts={})), ("receipt", dict(receipts=None)),
+                              ("application", dict(rows=[]))):
+            row, nothing = read(caller, value=None), [dict(effect(caller), value=None)]
+            for trace in ([], [dict(SNAPSHOTS[caller], **empty)]):
+                with self.subTest(caller=caller, trace=trace):
+                    self.assertEqual(["false-satisfied"], codes(core.own_write_findings(row, trace, nothing, 700)))
 
 
 class WriteTests(unittest.TestCase):
@@ -488,8 +501,10 @@ class RecordTests(unittest.TestCase):
             with self.subTest(token=token, start=start, end=end):
                 self.assertEqual(["other-record"], codes(core.record_findings(token, start, end)))
 
-    def test_a_token_without_a_record_is_a_finding(self):
-        self.assertEqual(["no-record"], codes(core.record_findings(TOKEN, None, None)))
+    def test_a_token_without_a_whole_record_is_a_finding(self):
+        for start, end in ((None, None), (0x10, None), (None, 0x20)):
+            with self.subTest(start=start, end=end):
+                self.assertEqual(["no-record"], codes(core.record_findings(TOKEN, start, end)))
 
 
 class TimingTests(unittest.TestCase):

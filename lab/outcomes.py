@@ -161,7 +161,9 @@ class Envelope:
             raise ValueError("a write has one of the four states")
         if (code == "COMMITTED_NO_TOKEN") and reason is None:
             raise ValueError("a committed write without a token says why")
-        decided = code in {"SATISFIED", "DIVERGED"} and state is None
+        decided = code in {"SATISFIED", "DIVERGED"}
+        if decided and state is not None:
+            raise ValueError("a write is never SATISFIED or DIVERGED")
         if decided != (validity is not None) or decided != (authority is not None):
             raise ValueError("SATISFIED and DIVERGED, and only they, name their generation and observation")
         return cls(request, code, reason, profile, PROVENANCE, in_time, core, binding, authority, validity,

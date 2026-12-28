@@ -192,6 +192,13 @@ class TrueWrites(unittest.TestCase):
         self.assertEqual(self.judged(logged(LEASED, *OPENING, *WRITE_CYCLE), case="without-transaction-id"),
                          {"broken-chain"})
 
+    def test_the_token_of_another_request_on_the_other_backend(self):
+        """What another client asked for after the cycle is no part of it, unless it was the same token."""
+        cycle = logged(LEASED, *OPENING, *WRITE_CYCLE)
+        for sql, expected in ((TAKE.replace(REQUEST, "another"), set()), (TAKE, {"broken-chain"})):
+            with self.subTest(sql=sql):
+                self.assertEqual(self.judged(("", cycle, logged(OTHER, sql)), others=[OTHER]), expected)
+
     def test_an_unknown_statement(self):
         self.assertEqual(self.judged(logged(LEASED, *OPENING, *WRITE_CYCLE, "SELECT txanchor.capabilities()")),
                          {"unknown-statement"})
@@ -272,6 +279,13 @@ class TrueStates(unittest.TestCase):
         row = refused_write("lost-commit", state="UNKNOWN", outcome="COMMIT_UNKNOWN")
         self.assertEqual(judged_write(row, self.ARMED + logged(LEASED, COMMIT)), {"log-and-rows"})
 
+    def test_a_failed_write_outside_its_transaction_left_nothing(self):
+        row = refused_write("lost-id", others=[OTHER])
+        begun, elsewhere = logged(LEASED, *OPENING, BEGIN, ARM), logged(OTHER, WRITE)
+        refused = logged(OTHER, ("ERROR", "permission denied for function capture_write"))
+        self.assertEqual(judged_write(row, begun + elsewhere + refused) - {"other-case"}, set())
+        self.assertEqual(judged_write(row, begun + elsewhere) - {"other-case"}, {"state-differs"})
+
     def committed(self, *statements, key=KEY):
         text = "".join(logged(backend, *sent) for backend, *sent in statements)
         return audit.committed_writes(case(write_row("x"), writer=text).statements, REQUEST, key)
@@ -294,6 +308,8 @@ class TrueStates(unittest.TestCase):
         # The block ends with COMMIT, and a second COMMIT finds no transaction, as on another backend.
         self.assertEqual(self.committed((LEASED, BEGIN, INSERT, COMMIT, COMMIT), key=7), 1)
         self.assertEqual(self.committed((LEASED, BEGIN, INSERT), (OTHER, COMMIT), key=7), 0)
+        # A read names the same row and writes nothing.
+        self.assertEqual(self.committed((LEASED, BEGIN_READ, READ, COMMIT)), 0)
 
 
 class DisturbedWrites(unittest.TestCase):
@@ -329,6 +345,10 @@ class DisturbedWrites(unittest.TestCase):
         self.assertEqual(self.judged("commit-fresh", logged(LEASED, *OPENING, *WRITE_CYCLE[:4]), **row),
                          {"other-case", "state-differs"})
         self.assertEqual(self.judged("id-busy", log, **row), {"other-case"})
+        # The statement went to both backends.
+        both = logged(LEASED, *OPENING, *WRITE_CYCLE[:4]) + logged(OTHER, COMMIT) + logged(LEASED, COMMIT)
+        self.assertEqual(self.judged("commit-fresh", both, **row), {"other-case", "broken-chain", "log-and-rows",
+                                                                    "state-differs"})
 
     def test_a_writer_that_may_not_write(self):
         denied = "ERROR", "permission denied for function capture_write"
@@ -342,6 +362,8 @@ class DisturbedWrites(unittest.TestCase):
         log = logged(LEASED, *OPENING, *WRITE_CYCLE[:5])
         self.assertEqual(self.judged("lost-commit", log, **row), set())
         self.assertEqual(self.judged("lost-commit", log + logged(LEASED, TAKE), **row), {"other-case"})
+        # The client had the token although the answer was lost.
+        self.assertIn("other-case", self.judged("lost-commit", log, **row, token=TOKEN))
 
     def test_how_the_library_was_loaded(self):
         def extended(sql):
@@ -363,6 +385,9 @@ class DisturbedWrites(unittest.TestCase):
             row = write_row(f"load-{loading}", first_block=answer)
             wrong = twice if opening is OPENING else OPENING
             self.assertEqual(judged_write(row, logged(LEASED, *wrong, *WRITE_CYCLE)), {"other-case"})
+            # One more negotiation than this load needs.
+            again = [*opening, "SELECT 1", NEGOTIATE]
+            self.assertEqual(judged_write(row, logged(LEASED, *again, *WRITE_CYCLE)), {"other-case"})
 
     def test_a_cancelled_write(self):
         row = dict(outcome="TIMEOUT", seconds=1.0, login=["search_path=hostile, pg_catalog"])
@@ -576,6 +601,8 @@ class Reads(unittest.TestCase):
                 # The statement stayed on the leased backend, or ran there as well.
                 self.assertEqual(self.judged(refused, logged(LEASED, *OPENING, *cycle[:place + 1])), {"other-case"})
                 self.assertEqual(self.judged(refused, log + logged(LEASED, cycle[place])), {"other-case"})
+                # Nobody ran it.
+                self.assertEqual(self.judged(refused, logged(LEASED, *OPENING, *cycle[:place])), {"other-case"})
                 found = self.judged(self.row(f"moved-{name}", others=[OTHER]),
                                     log + logged(LEASED, *cycle[place + 1:]))
                 self.assertLessEqual({"foreign-answer", "broken-chain"}, found)
@@ -759,6 +786,8 @@ class SessionsAndEndpoints(unittest.TestCase):
         self.assertEqual(judged("other-name"), {"other-case"})
         self.assertEqual(judged("moved-address", received), {"other-case"})
         self.assertEqual(judged("tls-skipped", received), {"other-case"})
+        encrypted = ("LOG", authorized[1] + " SSL enabled (protocol=TLSv1.3, cipher=TLS_AES_256_GCM_SHA384, bits=256)")
+        self.assertEqual(judged("tls-skipped", received, encrypted), {"other-case"})
         self.assertEqual(judged("other-name", received, authorized), {"other-case"})
 
 
@@ -849,6 +878,9 @@ class ExpiredWrites(unittest.TestCase):
         self.assertEqual(changed(request="another"), {"expired"})
         self.assertEqual(changed(reason="42501"), {"expired"})
         self.assertEqual(changed(core="COMMIT_UNKNOWN"), {"state-differs"})
+        # Every write of this case had a session, so none of them was refused before its cycle.
+        self.assertEqual(changed(core=None, incarnation=None, reason="DEADLINE"),
+                         {"no-decision", "other-backend", "expired"})
         # More statements say that they were cancelled than the server cancelled.
         row = self.row()
         for result in row["results"][:10]:
@@ -858,6 +890,10 @@ class ExpiredWrites(unittest.TestCase):
         row = self.row()
         row["results"].pop()
         self.assertEqual(self.judged(row, *self.ENDED), {"expired", "other-backend"})
+        # Two results of one request are not the results of two.
+        row = self.row()
+        row["requests"][1] = row["results"][1]["request"] = row["requests"][0]
+        self.assertEqual(self.judged(row, *self.ENDED), {"expired"})
 
 
 class Topology(unittest.TestCase):
@@ -951,6 +987,7 @@ class Topology(unittest.TestCase):
         self.assertEqual(promoted(replay(1), held, replay(2), **refused), set())
         # The row was read after the promotion, or not at all, or nothing was observed after it.
         self.assertEqual(promoted(replay(1), replay(2), held, **refused), {"other-case"})
+        self.assertEqual(promoted(replay(1), replay(2), held, replay(2), **refused), {"other-case"})
         self.assertEqual(promoted(replay(1), replay(2), **refused), {"other-case"})
         self.assertEqual(promoted(replay(1), held, replay(1), **refused), {"other-case"})
         self.assertEqual(promoted(replay(1), held, replay(1), last=1, **refused), {"other-case"})
@@ -996,6 +1033,8 @@ class WholeRun(unittest.TestCase):
                 writer=(logged(LEASED, *OPENING), logged(LEASED, *WRITE_CYCLE[:3]) + logged(OTHER, XID_SQL),
                         logged(LEASED, COMMIT)))
             self.add("sessions", "core-reads", Reads().row("kept-1", caller=caller), reader=reads)
+            self.add("sessions", "core-reads", Reads().refused("lost-read", caller=caller),
+                     reader=logged(LEASED, *OPENING, *READ_CYCLE[:4]))
             session = dict(caller=caller, leased=LEASED, others=[], requests=plan.REQUESTS)
             role = [ROLE] * (caller == "application")
             self.add("sessions", "core-sessions", dict(session, case="kept-writes"),
@@ -1033,7 +1072,8 @@ class WholeRun(unittest.TestCase):
         (root / "sessions/operator/authority.json").write_text(json.dumps(dict(lineage=LINEAGES)))
         writes = {"with-transaction-id": plan.EXACT, "lost-commit": ("COMMIT_UNKNOWN", "UNKNOWN", "WHY")}
         witnesses = {"witness-other-commits": ("TOPOLOGY_CHANGED", "NOT_COMMITTED", "WHY")}
-        small = dict(write_cases=lambda caller: writes, read_cases=lambda: {"kept-1": plan.RELEASED},
+        reads = {"kept-1": plan.RELEASED, "lost-read": ("TOPOLOGY_CHANGED", None)}
+        small = dict(write_cases=lambda caller: writes, read_cases=lambda: reads,
                      witness_cases=lambda caller: witnesses,
                      UNPROVED={"other-name": "CONNECTION"}, TOPOLOGY={"cascade": plan.RELEASED},
                      EXPIRED_WRITES={"expired-writes": plan.EXPIRED_WRITES["expired-writes"]})
@@ -1123,6 +1163,12 @@ class WholeRun(unittest.TestCase):
                  writer=logged(LEASED, *OPENING, *WRITE_CYCLE[:3], ended))
         judged()
 
+    def test_a_dependency_whose_write_left_no_row(self):
+        """Nothing on the writer and nothing on the node is no agreement."""
+        row, = self.rows("topology", "core-topology", "cascade")
+        row.update(effects=[], held=dict(row["held"], effects=[]), outcome="BEHIND", core="BEHIND", value=None)
+        self.assertEqual(self.run_audit()[0], 2)
+
     def test_an_incomplete_log(self):
         row, = self.rows("sessions", "core-reads", "kept-1")
         row["logs"]["reader"][1] += 10 ** 6
@@ -1144,6 +1190,20 @@ class WholeRun(unittest.TestCase):
                 self.setUp()
                 self.parts["topology"]["rows"]["build"][0].update(change)
                 self.assertEqual(self.run_audit()[0], 1)
+
+    def test_what_a_case_did_to_the_session_is_judged(self):
+        """The answer that the case lost was not the one that it names."""
+        for kind, name, row, cycle in (
+                ("core-writes", "lost-commit", refused_write("lost-commit", state="UNKNOWN", outcome="COMMIT_UNKNOWN",
+                                                             effects=[EFFECT]), WRITE_CYCLE),
+                ("core-reads", "lost-read", Reads().refused("lost-read"), READ_CYCLE[:5])):
+            with self.subTest(name):
+                self.setUp()
+                self.parts["sessions"]["rows"][kind].remove(self.rows("sessions", kind, name)[0])
+                home = "writer" if kind == "core-writes" else "reader"
+                self.add("sessions", kind, row, **{home: logged(LEASED, *OPENING, *cycle)})
+                code, report = self.run_audit()
+                self.assertEqual((code, {item["code"] for item in report["findings"]}), (1, {"other-case"}))
 
     def test_every_kind_of_case_is_judged(self):
         """A fault in one row of each kind, which only the check of that kind looks for."""

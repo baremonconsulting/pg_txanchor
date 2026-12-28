@@ -117,6 +117,12 @@ class EnvelopeTests(unittest.TestCase):
             with self.subTest(fields=fields), self.assertRaises(ValueError):
                 self.envelope("BEHIND", **fields)
 
+    def test_a_write_is_never_satisfied_or_diverged(self):
+        for outcome in ("SATISFIED", "DIVERGED"):
+            for fields in ({}, dict(authority=(1, "ab"), validity="observation")):
+                with self.subTest(outcome=outcome, fields=fields), self.assertRaises(ValueError):
+                    self.envelope(outcome, state="COMMITTED", **fields)
+
     def test_a_result_with_an_unknown_code_or_state_is_never_built(self):
         with self.assertRaises(ValueError):
             self.envelope("COVERED")

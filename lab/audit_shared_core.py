@@ -169,8 +169,7 @@ class Case:
             if item.backend in (row["leased"], *row["others"]):
                 self.require(item.kind is not None, "unknown-statement", item.text)
             else:
-                self.require(item.kind is None or item.names not in names, "unknown-backend",
-                             f"backend {item.backend} ran {item.text}")
+                self.require(item.names not in names, "unknown-backend", f"backend {item.backend} ran {item.text}")
             if item.backend == row["leased"]:
                 self.require(item.node == home, "unknown-backend", f"the leased backend is on {item.node}")
         # The lease refuses a session that was replaced between two requests, before a cycle begins.  In

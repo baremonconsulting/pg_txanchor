@@ -37,8 +37,9 @@ The operator provisions direct writer and standby endpoints and confirms that ea
 | `INVALID_TOKEN` or `CLUSTER_MISMATCH` | Token validation or deployment/database membership failed. |
 | `UNSUPPORTED` | The operation or connection mode is outside the supported contract. |
 | `TIMEOUT` or `CANCELLED` | An expected wait outcome prevented a guaranteed read. |
+| `REJECTED` | The client did not start the request: its queue or its bound on connections was full, or the client object was closed. |
 
-An uncertain COMMIT acknowledgement is a separate unknown write outcome. The reference capture client checks the PostgreSQL command completion tag before treating COMMIT as acknowledged. An acknowledged rollback represents a failed write. A confirmed commit without an eligible token yields `COMMITTED_NO_TOKEN`; an interrupted COMMIT without an acknowledgement yields `COMMIT_UNKNOWN`. Retry a non-idempotent write only after establishing its actual outcome. On other errors, recover the connection and revalidate before relying on it.
+An uncertain COMMIT acknowledgement is a separate unknown write outcome. The reference capture client checks the PostgreSQL command completion tag before treating COMMIT as acknowledged. An acknowledged rollback represents a failed write. A confirmed commit without an eligible token yields `COMMITTED_NO_TOKEN`; an interrupted COMMIT without an acknowledgement yields `COMMIT_UNKNOWN`. An acknowledgement that does not belong to the armed transaction is no better than none: a COMMIT that PostgreSQL acknowledges with a warning because no transaction was open, and a COMMIT after which the backend knows no result of the request, yield `COMMIT_UNKNOWN` as well. Retry a non-idempotent write only after establishing its actual outcome. On other errors, recover the connection and revalidate before relying on it.
 
 ## Invariants and model
 

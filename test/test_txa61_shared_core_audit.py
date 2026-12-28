@@ -471,6 +471,25 @@ class Topology(unittest.TestCase):
         self.assertEqual(during(2, 2, **refused), {"other-case"})
         self.assertEqual(during(1, 2), {"false-satisfied"})
 
+    def test_a_promotion_between_the_read_and_its_release(self):
+        def promoted(*trace, last=2, **changes):
+            row = self.row("undesignated-at-release", own=self.FORK, trace=list(trace), **changes)
+            row["held"]["completed"] = dict(tli=last, end=1)
+            return self.judged(row)
+
+        def replay(timeline):
+            return dict(phase="replay", observation=dict(completed=dict(tli=timeline)))
+
+        held = next(event for event in Reads.TRACE if event["phase"] == "snapshot")
+        refused = dict(outcome="HISTORY_UNKNOWN", core="HISTORY_UNKNOWN", value=None)
+        self.assertEqual(promoted(replay(1), held, replay(2), **refused), set())
+        # The row was read after the promotion, or not at all, or nothing was observed after it.
+        self.assertEqual(promoted(replay(1), replay(2), held, **refused), {"other-case"})
+        self.assertEqual(promoted(replay(1), replay(2), **refused), {"other-case"})
+        self.assertEqual(promoted(replay(1), held, replay(1), **refused), {"other-case"})
+        self.assertEqual(promoted(replay(1), held, replay(1), last=1, **refused), {"other-case"})
+        self.assertEqual(promoted(replay(1), held, replay(2)), {"foreign-history", "false-satisfied"})
+
 
 class WholeRun(unittest.TestCase):
     """The audit of a run: every planned case, the witnesses apart, and an exit code that says it."""

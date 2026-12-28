@@ -21,7 +21,7 @@ Include the PostgreSQL version and build options, the `pg_txanchor` commit SHA, 
 ## Current safety boundary
 
 - The extension is a laboratory prototype with C hooks in the server. It is not trusted and not relocatable.
-- Its functions are revoked from `PUBLIC`. The lab guide grants the client interface to `txanchor_client` and the history function to `txanchor_diagnostics`. [Role grants](lab/README.md#direct-read-candidate)
+- Its functions are revoked from `PUBLIC`. The lab guide grants the client interface to `txanchor_client`, the functions that a read needs to `txanchor_reader` and the history function to `txanchor_diagnostics`. [Role grants](lab/README.md#direct-read-candidate)
 - `txanchor.capture_write` is the only `SECURITY DEFINER` function. Its `search_path` is pinned to `pg_catalog, pg_temp`.
 - Tokens are not authenticated. The candidate assumes that they come from trusted service clients.
 - Only the [tested PostgreSQL 19.0 build](README.md#scope-and-limitations) is qualified. On a server reporting a different PostgreSQL 19 minor version, the library refuses capture and protected reads if it loads. A different major version rejects the library.

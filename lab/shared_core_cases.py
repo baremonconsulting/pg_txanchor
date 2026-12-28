@@ -764,7 +764,7 @@ class Cascades:
     def replay(self, name, end, timeline=None):
         self.fixture.await_replay(self.nodes[name], end, timeline)
 
-    def read(self, caller, case, expected, dependency, name, during=None):
+    def read(self, caller, case, expected, dependency, name, *, moment=None, action=None):
         """One read on a standby, and what that standby holds for the dependency afterwards."""
         node, (request, captured) = self.nodes[name], dependency
         anchor = parse_exact_token(caller.token(captured))
@@ -773,8 +773,8 @@ class Cascades:
                                    upstream=self.upstream[name]) as row:
             with caller.client.open(name) as session:
                 row["leased"] = session._identity[2]
-                if during is not None:
-                    at(session, "pre_snapshot", during)
+                if moment is not None:
+                    at(session, moment, action)
                 result = caller.read(session, request, captured)
                 row.update(recorded(result), value=caller.returned(result), trace=list(session.trace))
             with node.connection() as conn:
@@ -791,14 +791,25 @@ class Cascades:
         advance(self.nodes[name], flushed(self.nodes[name]))
         self.replay(f"{name}-cascade", flushed(self.nodes[name]), 2)
 
-    def while_both_read(self, case, expected, name, action):
-        """Run an action once while a read of either caller has proved its coverage and has not read yet."""
-        first, second = self.callers
-        dependencies = {caller.name: self.issue(caller, f"{case}-{caller.name}") for caller in self.callers}
-        for caller in self.callers:
-            self.replay(name, parse_exact_token(caller.token(dependencies[caller.name][1])).end)
-        self.read(first, case, expected, dependencies[first.name], name,
-                  lambda: self.read(second, case, expected, dependencies[second.name], name, action))
+    def while_reading(self, kind, name, action):
+        """Run an action once while two reads of each caller stand at the two moments of the plan."""
+        waiting = []
+        for moment in plan.MOMENTS:
+            for caller in self.callers:
+                dependency = self.issue(caller, f"{kind}-{moment}-{caller.name}")
+                self.replay(name, parse_exact_token(caller.token(dependency[1])).end)
+                waiting.append((caller, moment, dependency))
+
+        def start():
+            """Start the next read, which starts the one after it at its moment; the last one acts."""
+            if not waiting:
+                action()
+                return
+            caller, moment, dependency = waiting.pop(0)
+            case = f"{kind}-{moment}"
+            self.read(caller, case, plan.TOPOLOGY[case], dependency, name, moment=plan.MOMENTS[moment], action=start)
+
+        start()
 
 
 def topology(fixture):
@@ -822,8 +833,7 @@ def topology(fixture):
         run.replay("before-cascade", end, 2)
         for dependency in (shared[caller.name], later):
             run.read(caller, "undesignated-before", plan.TOPOLOGY["undesignated-before"], dependency, "before-cascade")
-    run.while_both_read("undesignated-during", plan.TOPOLOGY["undesignated-during"], "during-cascade",
-                        lambda: run.promoted("during"))
+    run.while_reading("undesignated", "during-cascade", lambda: run.promoted("during"))
 
     # A planned switchover: the writer stops once its standbys have everything, and one of them follows it.
     def switchover():
@@ -831,7 +841,7 @@ def topology(fixture):
         run.promoted("designated")
         run.declare(run.nodes["designated"])
 
-    run.while_both_read("designated-during", plan.TOPOLOGY["designated-during"], "designated-cascade", switchover)
+    run.while_reading("designated", "designated-cascade", switchover)
     # Another standby of the old writer is promoted at the same position.
     run.promoted("equal")
     equal_histories(fixture, *(identity(fixture, run.nodes[name]) for name in ("designated", "equal")))

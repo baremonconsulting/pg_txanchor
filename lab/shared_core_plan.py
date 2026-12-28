@@ -167,14 +167,18 @@ AFTER_CHECKPOINT = 5
 
 # --- The upstream of a cascading standby is promoted. --------------------------------------------------
 # Whether the operator designated the promoted node, whether its history is the designated one, and
-# whether it happens before the read or while the read runs.
+# whether it happens before the read or while the read runs.  A read then stands at one of two
+# observation points: its coverage is proved and it has read nothing, or it holds its row.
+MOMENTS = {"during": "pre_snapshot", "at-release": "before_release"}
 TOPOLOGY = {
     "cascade": ("SATISFIED", None),
     "several-standbys": ("SATISFIED", None),
     "designated-during": ("TOPOLOGY_CHANGED", "GENERATION"),
+    "designated-at-release": ("TOPOLOGY_CHANGED", "GENERATION"),
     "designated-before": ("SATISFIED", None),
     "designated-after": ("SATISFIED", None),
     "undesignated-during": ("HISTORY_UNKNOWN", None),
+    "undesignated-at-release": ("HISTORY_UNKNOWN", None),
     "undesignated-before": ("HISTORY_UNKNOWN", None),
     "equal-history-shared": ("SATISFIED", None),
 }

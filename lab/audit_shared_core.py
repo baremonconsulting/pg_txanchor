@@ -396,10 +396,18 @@ def audit_topology(case):
     foreign = own != designated[:len(own)] or len(own) > len(designated)
     case.require(foreign == name.startswith("undesignated-"), "other-case", f"histories {own} and {designated}")
     case.require(not foreign or row["outcome"] == "HISTORY_UNKNOWN", "foreign-history", f"{row['outcome']}")
-    if name.endswith("-during"):
-        first = next(event for event in row["trace"] if event["phase"] == "replay")["observation"]["completed"]["tli"]
-        case.require((first, held["completed"]["tli"]) == (1, 2), "other-case", "the promotion was not during the read")
+    moment = next((moment for moment in plan.MOMENTS if name.endswith(f"-{moment}")), None)
+    if moment is not None:
+        timelines = [event["observation"]["completed"]["tli"] for event in row["trace"] if event["phase"] == "replay"]
+        case.require((timelines[0], held["completed"]["tli"]) == (1, 2), "other-case",
+                     "the promotion was not during the read")
         case.require(row["outcome"] != "SATISFIED", "false-satisfied", "a read across a promotion was released")
+    if moment == "at-release":
+        # The row was there before the promotion, and an observation after it was not.
+        steps = [event["observation"]["completed"]["tli"] if event["phase"] == "replay" else "row"
+                 for event in row["trace"] if event["phase"] in ("replay", "snapshot", "application_snapshot")]
+        case.require(steps[-2:] == ["row", 2] and set(steps[:-2]) == {1}, "other-case",
+                     f"the promotion was not between the read and its release: {steps}")
     if plan.TOPOLOGY.get(name, (None,))[0] == "SATISFIED":
         case.require(row["outcome"] == "SATISFIED", "undisturbed", f"{row['outcome']} without a disturbance")
     return present

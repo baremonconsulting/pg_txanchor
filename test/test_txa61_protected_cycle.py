@@ -12,6 +12,7 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lab"))
+import cycle_counters  # noqa: E402
 import lineage  # noqa: E402
 import negotiation  # noqa: E402
 import outcomes  # noqa: E402
@@ -31,17 +32,23 @@ def incarnation(pid=4242, random="0" * 32):
 HISTORY = lineage.History(ANCHOR.timeline)
 
 
-def designation(*, revision=1, issued=LINEAGE):
+def designation(*, revision=1, issued=LINEAGE, node="the node"):
     authority = types.SimpleNamespace(system=ANCHOR.system, database=ANCHOR.database, history=HISTORY,
                                       endpoints=frozenset({"reader"}))
-    return cycle.Designation("writer", authority, {ANCHOR.timeline: issued} if issued else {}, revision)
+    return cycle.Designation("writer", authority, {ANCHOR.timeline: issued} if issued else {}, revision, node)
+
+
+# Codes that neither a lease nor a workload can give: the cycle itself finds them, or nobody knows them.
+FOREIGN = ("SATISFIED", "DIVERGED", "DIVERGED:FORK", "EXACT", "COMMITTED_NO_TOKEN", "COMMIT_UNKNOWN", "LEASE_LOST",
+           "LEASE_LOST:NOW", "timeout", "", None, 7, ["TIMEOUT"])
 
 
 class Lease:
     """A backend that answers from a script and records what the cycle asked it."""
 
     adapter, provider = "direct", "operator-declaration"
-    node_evidence, write_evidence, carries_report = "authenticated-target", "authenticated-session", True
+    node, node_evidence = "the node", "authenticated-target"
+    write_evidence, carries_report = "authenticated-session", True
 
     def __init__(self, test, *, writer=False):
         self.test, self.incarnation = test, incarnation()
@@ -237,7 +244,8 @@ class ReadCycleTests(CycleTests):
 
     def test_a_token_of_another_database_is_refused_before_its_lineage(self):
         self.lease.declared.authority.database += 1
-        self.assertEqual("CLUSTER_MISMATCH", self.run_cycle().outcome)
+        decision = self.run_cycle()
+        self.assertEqual(("CLUSTER_MISMATCH", "TOKEN"), (decision.outcome, decision.reason))
         self.assertEqual([], self.events)
 
     def test_every_deciding_answer_must_come_from_the_leased_backend(self):
@@ -306,7 +314,7 @@ class ReadCycleTests(CycleTests):
                 self.setUp()
                 self.lease.observations["observe0"] = (self.observation(self.lease), value)
                 decision = self.run_cycle()
-                self.assertEqual((value, None, None), (decision.outcome, decision.reason, decision.held))
+                self.assertEqual((value, "VALIDATE", None), (decision.outcome, decision.reason, decision.held))
 
     def test_a_backend_without_proof_of_its_node_reads_nothing(self):
         for evidence in (None, "", "assumed", True):
@@ -317,6 +325,71 @@ class ReadCycleTests(CycleTests):
                 self.assertEqual(("AUTHORITY_UNKNOWN", "NODE_EVIDENCE", None),
                                  (decision.outcome, decision.reason, decision.held))
                 self.assertEqual(["designated"], self.lease.log)
+
+    def test_the_proof_has_to_be_about_the_node_that_the_target_has_now(self):
+        """A target can be declared again, on another node.  The backend was proved on the earlier one, and
+        its answers can fit the new declaration as well as those of the new node."""
+        for node in ("another node", None):
+            with self.subTest(node=node):
+                self.setUp()
+                self.lease.declared = designation(node=node)
+                decision = self.run_cycle()
+                self.assertEqual(("TOPOLOGY_CHANGED", "DESIGNATION", None),
+                                 (decision.outcome, decision.reason, decision.held))
+                self.assertEqual((["designated"], ["DESIGNATION"]), (self.lease.log, self.lease.ended))
+        self.setUp()
+        self.lease.declared, self.lease.node = designation(node=None), None
+        decision = self.run_cycle()
+        self.assertEqual(("AUTHORITY_UNKNOWN", "NODE_EVIDENCE"), (decision.outcome, decision.reason))
+
+    def test_a_code_that_is_not_for_the_adapter_to_give_is_a_defect(self):
+        """Its code would otherwise be the answer: a divergence that nobody found, or no known answer."""
+        def script(code):
+            self.setUp()
+            self.lease.observations["observe0"] = (self.behind(), "BEHIND")
+            return outcomes.Refusal(code, "WHY")
+
+        steps = ("designated", "negotiated", "role", "observe0", "revision", "check", "wait", "observe1", "read",
+                 "observe2")
+        for step in steps:
+            for code in (*FOREIGN, "WRITE_FAILED"):
+                with self.subTest(step=step, code=code):
+                    failure = script(code)
+                    self.lease.fail[step] = failure
+                    decision = self.run_cycle(wait_ms=100)
+                    self.assertEqual(("HISTORY_UNKNOWN", "INTERNAL_ERROR", None),
+                                     (decision.outcome, decision.reason, decision.held))
+                    self.assertEqual((["ERROR"], "internal_error"), (self.lease.ended, self.events[-1]))
+            with self.subTest(step=step, code="known"):
+                failure = script("REJECTED")
+                self.lease.fail[step] = failure
+                decision = self.run_cycle(wait_ms=100)
+                self.assertEqual(("REJECTED", "WHY", []), (decision.outcome, decision.reason, self.lease.ended))
+        for code in FOREIGN:
+            with self.subTest(step="accept", code=code):
+                failure = script(code)
+                self.operation.accept = lambda columns: (_ for _ in ()).throw(failure)
+                decision = self.run_cycle(wait_ms=100)
+                self.assertEqual(("HISTORY_UNKNOWN", "INTERNAL_ERROR", None),
+                                 (decision.outcome, decision.reason, decision.held))
+
+    def test_a_reason_of_the_adapter_is_a_word(self):
+        """It becomes the label of a counter, and no text of a server may travel in it."""
+        for outcome, reason in (("TOPOLOGY_CHANGED", "connection to server was lost"), ("TOPOLOGY_CHANGED", 7),
+                                ("TOPOLOGY_CHANGED", "X" * 65), ("UNSUPPORTED:no such thing", None),
+                                ("UNSUPPORTED:no such thing", "WHY")):
+            with self.subTest(outcome=outcome, reason=reason):
+                self.setUp()
+                self.lease.fail["observe0"] = outcomes.Refusal(outcome, reason)
+                decision = self.run_cycle()
+                self.assertEqual(("HISTORY_UNKNOWN", "INTERNAL_ERROR"), (decision.outcome, decision.reason))
+        for reason in ("57P01", "CONNECTION_LOST", "X" * 64, None):
+            with self.subTest(reason=reason):
+                self.setUp()
+                self.lease.fail["observe0"] = outcomes.Refusal("TOPOLOGY_CHANGED", reason)
+                decision = self.run_cycle()
+                self.assertEqual(("TOPOLOGY_CHANGED", reason), (decision.outcome, decision.reason))
+                cycle_counters.CycleCounters().add("outcome", "read", decision.outcome, decision.reason)
 
     def test_the_cycle_itself_judges_the_negotiation(self):
         """An adapter hands the result over; whether a read may rest on it is decided here."""
@@ -577,6 +650,35 @@ class WriteCycleTests(CycleTests):
                 self.assertEqual(("AUTHORITY_UNKNOWN", "NODE_EVIDENCE", "NOT_STARTED"),
                                  (decision.outcome, decision.reason, decision.state))
                 self.assertEqual(["designated"], self.lease.log)
+
+    def test_the_proof_has_to_be_about_the_node_that_the_writer_has_now(self):
+        self.lease.declared = designation(node="another node")
+        decision = self.run_cycle()
+        self.assertEqual(("TOPOLOGY_CHANGED", "DESIGNATION", "NOT_STARTED"),
+                         (decision.outcome, decision.reason, decision.state))
+        self.assertEqual((["designated"], ["DESIGNATION"]), (self.lease.log, self.lease.ended))
+
+    def test_a_code_that_is_not_for_the_adapter_to_give_ends_with_the_true_state(self):
+        states = {"NOT_STARTED": ("HISTORY_UNKNOWN", ("designated", "negotiated", "role", "ready")),
+                  "NOT_COMMITTED": ("WRITE_FAILED", ("begin", "arm", "write", "transaction_id", "revision", "check")),
+                  "UNKNOWN": ("COMMIT_UNKNOWN", ("commit",)), "COMMITTED": ("COMMITTED_NO_TOKEN", ("take",))}
+        for state, (outcome, steps) in states.items():
+            for step in steps:
+                for code in FOREIGN:
+                    with self.subTest(step=step, code=code):
+                        self.setUp()
+                        self.operation.role = "role statement"
+                        self.lease.fail[step] = outcomes.Refusal(code, "WHY")
+                        decision = self.run_cycle()
+                        self.assertEqual((outcome, "INTERNAL_ERROR", state, None),
+                                         (decision.outcome, decision.reason, decision.state, decision.token))
+                        self.assertIn("ERROR", self.lease.ended)
+                        self.assertEqual("internal_error", self.events[-1])
+        self.setUp()
+        self.operation.accept = lambda row: (_ for _ in ()).throw(outcomes.Refusal("EXACT", "WHY"))
+        decision = self.run_cycle()
+        self.assertEqual(("WRITE_FAILED", "INTERNAL_ERROR", "NOT_COMMITTED"),
+                         (decision.outcome, decision.reason, decision.state))
 
     def test_the_cycle_itself_judges_the_negotiation_of_a_write(self):
         for changes, reason in ((dict(state="SERVER_VERSION_UNQUALIFIED", incarnation=None),
@@ -903,6 +1005,26 @@ class WriteCycleTests(CycleTests):
                 decision = self.run_cycle(report=True)
                 self.assertEqual(("COMMIT_UNKNOWN", "NO_REPORT", "UNKNOWN"),
                                  (decision.outcome, decision.reason, decision.state))
+
+    def test_a_report_is_judged_before_the_session_that_brought_it(self):
+        """The report came with the answer to COMMIT.  An adapter that notices a lost connection right
+        after it must not turn a report that disproves the commit into a committed write."""
+        for sequence, expected in ((8, ("COMMIT_UNKNOWN", "NO_REPORT", "UNKNOWN")),
+                                   (7, ("COMMITTED_NO_TOKEN", "CONNECTION", "COMMITTED"))):
+            with self.subTest(sequence=sequence):
+                self.setUp()
+                self.lease.armed, self.lease.token = "ARMED:7", f"R1:{sequence}:{ANCHOR.request}:{TOKEN}"
+
+                def lost(step):
+                    def look():
+                        step()
+                        if "commit" in self.lease.log:
+                            raise outcomes.Refusal("TOPOLOGY_CHANGED", "CONNECTION")
+                    return look
+
+                self.lease.check, self.lease.ready = lost(self.lease.check), lost(self.lease.ready)
+                decision = self.run_cycle(report=True)
+                self.assertEqual(expected, (decision.outcome, decision.reason, decision.state))
 
     def test_a_writer_role_is_checked_before_begin(self):
         self.operation.role = "role statement"

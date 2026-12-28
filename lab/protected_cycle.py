@@ -19,7 +19,10 @@ from lineage import (
     COVERED, Observation, TokenError, ancestry_digest, coverage, eligibility, parse_exact_token, release,
 )
 from negotiation import PROCEED, decide, ends_kept_result
-from outcomes import Refusal, WriteProgress, active_profile, error_reason, failed_statement, failed_write, split
+from outcomes import (
+    READ_OUTCOMES, Refusal, WriteProgress, active_profile, error_reason, failed_statement, failed_write, is_word,
+    split,
+)
 
 # The refusals of validate, arm and take that the server can give; any other answer is unknown.
 VALIDATE_REFUSALS = frozenset({
@@ -45,6 +48,9 @@ NODE_EVIDENCE = frozenset({"authenticated-target"})
 # With an authenticated session the proof is that session, on which the incarnation was read and
 # which ends in one backend process, together with the token's request and transaction ID.
 WRITE_EVIDENCE = frozenset({"authenticated-session"})
+# The codes with which a lease or a workload can end a cycle.  The others are for the cycle to find.
+READ_REFUSALS = READ_OUTCOMES - {"SATISFIED", "DIVERGED"}
+WRITE_REFUSALS = READ_REFUSALS | {"WRITE_FAILED"}
 # In place of a lineage: a token that nobody bound to its issuing lineage.  Two branches can agree in
 # everything that such a token carries, so whoever reads one has to check the content of what comes
 # back.  Only the laboratory's conformance suites do that.
@@ -64,15 +70,23 @@ class StatementFailed(Exception):
         return error_reason(self.sqlstate)
 
 
+class Found(Refusal):
+    """A refusal that follows from what this module compared itself."""
+
+
 @dataclass(frozen=True)
 class Designation:
     """What the topology provider says at one moment: the writer, the expected identity, history and
-    readers, the lineage incarnation of each timeline, and the generation that all of it belongs to.
-    How a target is reached is not part of it."""
+    readers, the lineage incarnation of each timeline, the node of the leased target, and the
+    generation that all of it belongs to.
+
+    `node` is opaque.  It differs whenever the target can have moved to another node, and the cycle
+    does nothing but compare it.  How a target is reached is not part of the designation."""
     writer: str
     authority: object
     lineage: object
     revision: object
+    node: object
 
 
 @dataclass(frozen=True)
@@ -96,19 +110,21 @@ class Lease(Protocol):
     """One verified backend for one cycle, and what the cycle asks of it.
 
     The lease supplies evidence and carries statements.  Whether an answer comes from the leased
-    backend, whether a cycle may rest on the negotiation, whether the generation is still the same
-    and whether an adapter may serve an operation is decided in this module, never by an adapter.
-    At its start no transaction is open on the backend.
+    backend, whether its node is still the declared one, whether a cycle may rest on the negotiation,
+    whether the generation is still the same and whether an adapter may serve an operation is decided
+    in this module, never by an adapter.  At its start no transaction is open on the backend.
 
-    Every method raises Refusal when the lease does not hold any more and StatementFailed when a
-    statement ended with an error."""
+    Every method raises Refusal, with a code of READ_REFUSALS, when the lease does not hold any more,
+    and StatementFailed when a statement ended with an error."""
 
     target: str
     incarnation: object
     # The identifiers of the transport adapter and of the topology provider.
     adapter: str
     provider: str
-    # A member of NODE_EVIDENCE.  Without it the backend serves no cycle.
+    # The node that the backend was proved to run on, as the provider named it at that moment, and the
+    # proof, a member of NODE_EVIDENCE.  Without them the backend serves no cycle.
+    node: object
     node_evidence: object
     # A member of WRITE_EVIDENCE, or None from an adapter that has no such proof.
     write_evidence: object
@@ -224,10 +240,14 @@ def _unchanged(lease, designation):
 
 
 def _designated(lease):
-    """The designation that the cycle is bound to, for a backend that is proved to run on its target's node."""
+    """The designation that the cycle is bound to, for a backend that is proved to run on the node that
+    the target has under it."""
     designation = lease.designated()
-    if lease.node_evidence not in NODE_EVIDENCE:
+    if lease.node is None or lease.node_evidence not in NODE_EVIDENCE:
         raise Refusal("AUTHORITY_UNKNOWN", "NODE_EVIDENCE")
+    if designation.node != lease.node:
+        lease.invalidate("DESIGNATION")
+        raise Refusal("TOPOLOGY_CHANGED", "DESIGNATION")
     return designation
 
 
@@ -243,12 +263,19 @@ def _negotiated(lease, operation):
     return negotiation
 
 
-def _broken(lease, error, phase):
-    """A defect of the adapter or of the workload, not an answer of the server.  The cycle ends like
-    any other: with a refusal or with the true write state."""
+def _ended(lease, failure, known, phase):
+    """The code and the reason of what ended the cycle.
+
+    A lease and a workload end it with a Refusal of a code in `known`, and its reason is a word.
+    Anything else is a defect of theirs and not an answer of the server.  It has no code, and the cycle
+    then ends like any other: with a refusal or with the true write state."""
+    if (isinstance(failure, Refusal) and is_word(failure.outcome) and
+            (failure.reason is None or is_word(failure.reason)) and
+            (isinstance(failure, Found) or split(failure.outcome)[0] in known)):
+        return failure.outcome, failure.reason
     lease.invalidate("ERROR")
-    phase("internal_error", error=type(error).__name__)
-    return "INTERNAL_ERROR"
+    phase("internal_error", error=type(failure).__name__)
+    return None, "INTERNAL_ERROR"
 
 
 def _require_role(lease, operation, reason, *, kept=False):
@@ -283,10 +310,10 @@ def read_cycle(lease, operation, anchor, *, lineage, wait_ms=None, phase=_silent
         if verdict != wanted:
             if verdict == "DIVERGED":
                 _unchanged(lease, designation)
-            raise Refusal(verdict)
+            raise Found(verdict)
         if local != COVERED:
             if isinstance(local, str) and local in VALIDATE_REFUSALS:
-                raise Refusal(local)
+                raise Refusal(local, "VALIDATE")
             raise Refusal("HISTORY_UNKNOWN", "UNKNOWN_ANSWER")
 
     def decision(outcome, reason=None, held=None):
@@ -302,7 +329,7 @@ def read_cycle(lease, operation, anchor, *, lineage, wait_ms=None, phase=_silent
             # A dependency of another deployment or database is refused as such, before its lineage is
             # compared.  Neither check uses a position of the token.
             if (anchor.system, anchor.database) != (authority.system, authority.database):
-                raise Refusal("CLUSTER_MISMATCH")
+                raise Refusal("CLUSTER_MISMATCH", "TOKEN")
             # The designation that this cycle holds has to supply the same incarnation for the token's
             # timeline.  Two branches can agree in everything that the token carries, so this is decided
             # before any position of the token is used, and it never yields DIVERGED.
@@ -321,7 +348,7 @@ def read_cycle(lease, operation, anchor, *, lineage, wait_ms=None, phase=_silent
             # origin cannot become eligible by waiting.
             future_origin = local == "HISTORY_UNKNOWN" and before.history.branch(anchor.timeline) is None
             if local != "BEHIND" and not future_origin:
-                raise Refusal("HISTORY_UNKNOWN")
+                raise Refusal("HISTORY_UNKNOWN", "VALIDATE")
             compatible = eligibility(authority, before, before.started)
             if compatible != COVERED:
                 raise Refusal(compatible)
@@ -348,13 +375,12 @@ def read_cycle(lease, operation, anchor, *, lineage, wait_ms=None, phase=_silent
         _unchanged(lease, designation)
         require_covered(release(authority, before, after, anchor, pre_snapshot=verdict), local, wanted="SATISFIED")
         return decision("SATISFIED", held=held)
-    except Refusal as refusal:
-        return decision(refusal.outcome, refusal.reason)
     except StatementFailed as failure:
         phase("read_error", sqlstate=failure.sqlstate)
         return decision(failed_statement(failure.sqlstate, "HISTORY_UNKNOWN"), failure.reason)
-    except Exception as error:
-        return decision("HISTORY_UNKNOWN", _broken(lease, error, phase))
+    except Exception as failure:
+        outcome, reason = _ended(lease, failure, READ_REFUSALS, phase)
+        return decision(outcome or "HISTORY_UNKNOWN", reason)
     except BaseException:
         lease.invalidate("ERROR")
         raise
@@ -388,14 +414,14 @@ def _commit(lease, progress):
     if answer.tag == "ROLLBACK":
         # The server acknowledges COMMIT with a rollback when the transaction was already aborted.
         progress.rolled_back = True
-        raise Refusal("WRITE_FAILED", "ROLLED_BACK")
+        raise Found("WRITE_FAILED", "ROLLED_BACK")
     reason = ("UNKNOWN_ANSWER" if answer.tag != "COMMIT" else
               "NO_TRANSACTION" if NO_TRANSACTION in answer.warnings else
               "WARNING_UNREADABLE" if None in answer.warnings else None)
     if reason is not None:
         # A backend that had no transaction open acknowledges COMMIT as well.
         lease.invalidate("TRANSACTION_STATE")
-        raise Refusal("COMMIT_UNKNOWN", reason)
+        raise Found("COMMIT_UNKNOWN", reason)
     progress.committed = True
     return answer.warnings
 
@@ -407,7 +433,7 @@ def _disown(lease, progress, reason):
     has a transaction of its own or keeps its warnings to itself."""
     progress.disowned = True
     lease.invalidate("TRANSACTION_STATE")
-    raise Refusal("COMMIT_UNKNOWN", reason)
+    raise Found("COMMIT_UNKNOWN", reason)
 
 
 def _deliver(lease, progress, authority, request, xid, sequence, phase):
@@ -415,7 +441,8 @@ def _deliver(lease, progress, authority, request, xid, sequence, phase):
 
     Every other answer is a refusal.  Its reason tells whether the transaction itself has committed.
     Only this answer can show that another backend acknowledged COMMIT, so nothing but the end of the
-    lease keeps the cycle from asking for it; the generation is compared afterwards."""
+    lease keeps the cycle from asking for it, and a report that came with the acknowledgement is judged
+    in any case.  The generation and the backend are compared afterwards."""
     report = sequence is not None
     if report:
         value = lease.reported()
@@ -424,6 +451,7 @@ def _deliver(lease, progress, authority, request, xid, sequence, phase):
         if answer is None:
             _disown(lease, progress, "NO_REPORT")
     else:
+        lease.ready()
         phase("before_take", request=request, xid=xid)
         lease.check()
         answer = lease.take(request)
@@ -433,7 +461,7 @@ def _deliver(lease, progress, authority, request, xid, sequence, phase):
     if code == "UNAVAILABLE":
         phase("report_refused" if report else "take_refused", request=request, outcome=answer)
         if why in COMMITTED_REASONS:
-            raise Refusal("COMMITTED_NO_TOKEN", why)
+            raise Found("COMMITTED_NO_TOKEN", why)
         _disown(lease, progress, why if why in FOREIGN_REASONS else "UNKNOWN_ANSWER")
     try:
         anchor = parse_exact_token(answer)
@@ -444,7 +472,7 @@ def _deliver(lease, progress, authority, request, xid, sequence, phase):
         _disown(lease, progress, "TOKEN_MISMATCH")
     if (anchor.timeline != authority.history.tli or
             anchor.ancestry != ancestry_digest(authority.history.forks)):
-        raise Refusal("COMMITTED_NO_TOKEN", "TOKEN_MISMATCH")
+        raise Found("COMMITTED_NO_TOKEN", "TOKEN_MISMATCH")
     return anchor
 
 
@@ -488,14 +516,14 @@ def write_cycle(lease, operation, request, *, report=False, require_lineage=Fals
             # The write ran on its own and may have committed.
             progress.escaped = True
             lease.invalidate("TRANSACTION_STATE")
-            raise Refusal("COMMIT_UNKNOWN", "OUTSIDE_TRANSACTION")
+            raise Found("COMMIT_UNKNOWN", "OUTSIDE_TRANSACTION")
         operation.accept(row)
         xid = None
         if read_transaction_id:
             xid = lease.transaction_id()
             _inside_transaction(lease)
             if xid is None:
-                raise Refusal("WRITE_FAILED", "NO_TRANSACTION_ID")
+                raise Found("WRITE_FAILED", "NO_TRANSACTION_ID")
             xid = int(xid)
         phase("before_commit", request=request, xid=xid)
         _unchanged(lease, designation)
@@ -505,21 +533,18 @@ def write_cycle(lease, operation, request, *, report=False, require_lineage=Fals
             if progress.rolled_back:
                 phase("commit_rolled_back", request=request)
         phase("committed", request=request, xid=xid)
-        lease.ready()
-
         anchor = _deliver(lease, progress, designation.authority, request, xid, sequence, phase)
         _unchanged(lease, designation)
         phase("captured", request=request, token=anchor.token, xid=anchor.xid)
         return WriteDecision("EXACT", progress.state, token=anchor.token, lineage=lineage, warnings=warnings,
                              incarnation=lease.incarnation)
-    except Refusal as failure:
-        refusal, reason = failure.outcome, failure.reason
     except StatementFailed as failure:
         reason = failure.reason
         refusal = None if progress.begun else failed_statement(failure.sqlstate, "HISTORY_UNKNOWN")
-    except Exception as error:
-        reason = _broken(lease, error, phase)
-        refusal = None if progress.begun else "HISTORY_UNKNOWN"
+    except Exception as failure:
+        refusal, reason = _ended(lease, failure, WRITE_REFUSALS, phase)
+        if refusal is None and not progress.begun:
+            refusal = "HISTORY_UNKNOWN"
     except BaseException:
         lease.invalidate("ERROR")
         raise

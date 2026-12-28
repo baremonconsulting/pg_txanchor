@@ -11,6 +11,7 @@ import threading
 import time
 import types
 import unittest
+import weakref
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -36,7 +37,7 @@ class AsynchronousConnection:
         self.backend = Backend(answers={statements.CANCEL_SQL: (True,)})
         test.addCleanup(self.backend.dispose)
         self.steps, self.stuck, self.error, self.left = steps, stuck, error, steps
-        self.executed, self.closed, self.polls = [], False, 0
+        self.executed, self.closed, self.polls, self.asked = [], False, 0, None
 
     def poll(self):
         self.polls += 1
@@ -46,20 +47,29 @@ class AsynchronousConnection:
             self.left -= 1
             # A stuck connection waits for data that never comes; the others are ready to write.
             return sb.transport.POLL_READ if self.stuck else 2
+        if self.asked is not None and self.asked() is None:
+            # psycopg2 refers only weakly to the cursor whose answer it reads.
+            raise psycopg2.InterfaceError("the asynchronous cursor has disappeared")
         return sb.transport.POLL_OK
 
     def fileno(self):
         return self.backend.fileno()
 
     def cursor(self):
-        return self
-
-    def execute(self, sql, params):
-        self.executed.append((sql, params, self.polls))
-        self.left = self.steps
+        return AsynchronousCursor(self)
 
     def close(self):
         self.closed = True
+
+
+class AsynchronousCursor:
+    def __init__(self, connection):
+        self.connection = connection
+
+    def execute(self, sql, params):
+        connection = self.connection
+        connection.executed.append((sql, params, connection.polls))
+        connection.left, connection.asked = connection.steps, weakref.ref(self)
 
 
 class CancelTests(unittest.TestCase):
@@ -115,6 +125,14 @@ class CancelTests(unittest.TestCase):
     def test_the_shortest_connect_timeout_that_libpq_keeps(self):
         self.assertEqual([2, 2, 1, 1],
                          [client.connect_minimum(version) for version in (160010, 169999, 170000, 190000)])
+
+    def test_a_cancel_that_was_answered_did_not_fail(self):
+        direct = client.DirectClient(object(), user="u", passfile="/p")
+        with mock.patch.object(direct, "_connect", return_value=AsynchronousConnection(self)):
+            self.assertTrue(direct.cancels.start("reader", lambda: direct._cancel_backend(
+                "endpoint", "declaration", "role", 4242, sb.STARTED)))
+            self.assertTrue(direct.cancels.join(5))
+        self.assertEqual({}, direct.counters.snapshot())
 
     def test_a_failing_cancel_is_only_counted(self):
         direct = client.DirectClient(object(), user="u", passfile="/p")

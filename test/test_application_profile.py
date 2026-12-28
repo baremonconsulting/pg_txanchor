@@ -55,7 +55,7 @@ class ApplicationProfileTests(unittest.TestCase):
                      ("insert", -2 ** 31 - 1, 2), ("delete", "1", None)):
             with self.subTest(args=args), self.assertRaises(sb.Refusal) as refused:
                 p._write_parameters(*args)
-            self.assertEqual("UNSUPPORTED", refused.exception.outcome)
+            self.assertEqual(("UNSUPPORTED", "PARAMETER"), (refused.exception.outcome, refused.exception.reason))
         self.assertEqual(p._write_parameters("insert", -2 ** 31, 2 ** 31 - 1), (-2 ** 31, 2 ** 31 - 1))
         read = p._RowRead(1, "read committed", lambda name, **details: None)
         self.assertEqual(read.parameters, (1, p.ROWS_LIMIT + 1, p.ROWS_LIMIT, p.PAYLOAD_LIMIT))

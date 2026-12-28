@@ -76,7 +76,7 @@ class VerifiedBackend:
         document, *row = self._ask(contract_sql.IDENTITY_SQL)
         identity = system, database, pid, started, recovery = _identity(row)
         if (system, database) != (declaration.authority.system, declaration.authority.database):
-            raise Refusal("CLUSTER_MISMATCH")
+            raise Refusal("CLUSTER_MISMATCH", "BACKEND")
         incarnation = self._kept.incarnation
         if (pid != self.transport.pid or started is None or recovery == self.writer or
                 negotiation.incarnation_of(document) != incarnation or
@@ -95,17 +95,15 @@ class VerifiedBackend:
         return self._kept
 
     def designated(self):
-        """What the provider says now, without how it reaches its targets.
-
-        The label has to name the same endpoint as when this session was opened: the certificate of
-        that endpoint is what proves the node."""
+        """What the provider says now, for the database of this session."""
         declaration = self._provider.load()
         endpoint = declaration.endpoint(self.endpoint.label, writer=self.writer)
-        if (endpoint != self.endpoint or declaration.database != self._database or
+        if (declaration.database != self._database or
                 (declaration.authority.system, declaration.authority.database) != self.identity[:2]):
             self.transport.discard("DESIGNATION")
             raise Refusal("TOPOLOGY_CHANGED", "DESIGNATION")
-        return Designation(declaration.writer, declaration.authority, declaration.lineage, declaration.revision)
+        return Designation(declaration.writer, declaration.authority, declaration.lineage, declaration.revision,
+                           endpoint)
 
     def revision(self):
         return self._provider.load().revision
@@ -162,7 +160,9 @@ class BackendLease:
         self._backend, self._transport = backend, backend.transport
         self.target, self.incarnation = backend.endpoint.label, backend.incarnation
         self.adapter, self.provider = backend.transport.adapter, backend.provider
-        self.node_evidence, self.write_evidence = backend.node_evidence, backend.transport.write_evidence
+        # The certificate of the endpoint proved the node when the session was opened.
+        self.node, self.node_evidence = backend.endpoint, backend.node_evidence
+        self.write_evidence = backend.transport.write_evidence
         self.carries_report = backend.transport.carries_report
         # Why the lease ended before its cycle did, for the counters.
         self.cause = None

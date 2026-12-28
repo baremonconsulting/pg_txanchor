@@ -90,14 +90,11 @@ def _integer(value):
 
 
 def _write_parameters(operation, key, value):
-    if not isinstance(operation, str) or operation not in WRITE_SQL or not _integer(key):
-        raise Refusal("UNSUPPORTED")
+    registered = isinstance(operation, str) and operation in WRITE_SQL
+    if not registered or not _integer(key) or not (value is None if operation == "delete" else _integer(value)):
+        raise Refusal("UNSUPPORTED", "PARAMETER")
     if operation == "delete":
-        if value is not None:
-            raise Refusal("UNSUPPORTED")
         return (key,)
-    if not _integer(value):
-        raise Refusal("UNSUPPORTED")
     return (key, value) if operation == "insert" else (value, key)
 
 
@@ -234,4 +231,4 @@ class _ApplicationSession:
         try:
             return parse_exact_token(dependency.token)
         except TokenError as error:
-            raise Refusal("INVALID_TOKEN") from error
+            raise Refusal("INVALID_TOKEN", "MALFORMED") from error

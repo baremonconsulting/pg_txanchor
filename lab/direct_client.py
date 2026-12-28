@@ -154,7 +154,7 @@ class DirectSession:
             if isinstance(error, NotWatched):
                 raise Refusal("REJECTED", "NOT_WATCHED") from error
             if deadline.expired():
-                raise Refusal("TIMEOUT") from error
+                raise Refusal("TIMEOUT", "DEADLINE") from error
             if isinstance(error, Refusal):
                 raise
             # A defect of the client, or an answer that the driver cannot decode.
@@ -251,7 +251,7 @@ class DirectSession:
                 lambda decided: self._report_timeout(decided, request, read.anchor))
             in_time = not deadline.expired()
             if not in_time:
-                raise Refusal("TIMEOUT", decision.reason or "LATE")
+                raise Refusal("TIMEOUT", decision.reason or "DEADLINE")
             if decision.outcome == "SATISFIED":
                 _checked(read.operation, decision.held)
                 held = decision.held
@@ -363,7 +363,7 @@ class DirectSession:
         try:
             anchor = parse_exact_token(token)
         except TokenError as error:
-            raise Refusal("INVALID_TOKEN") from error
+            raise Refusal("INVALID_TOKEN", "MALFORMED") from error
         if anchor.request != request:
             raise Refusal("INVALID_TOKEN", "REQUEST_MISMATCH")
         return anchor
@@ -482,7 +482,9 @@ class DirectClient:
         limit = time.monotonic() + CANCEL_LIMIT_S
         with closing(self._connect(endpoint, declaration, user=user, cancel=True)) as connection:
             finish(connection, limit)
-            connection.cursor().execute(CANCEL_SQL, (pid, started.isoformat()))
+            # The connection itself refers only weakly to the cursor whose answer it waits for.
+            cursor = connection.cursor()
+            cursor.execute(CANCEL_SQL, (pid, started.isoformat()))
             finish(connection, limit)
 
     @contextmanager
@@ -518,7 +520,7 @@ class DirectClient:
     @contextmanager
     def _session(self, endpoint, declaration, writer, deadline):
         if deadline.expired() or deadline.remaining(HARD_GRACE_S) < CONNECT_MINIMUM_S:
-            raise Refusal("TIMEOUT")
+            raise Refusal("TIMEOUT", "DEADLINE")
         if not self.connections.take(endpoint.label):
             self.counters.add("admission", "connection_limit")
             raise Refusal("REJECTED:CONNECTION_LIMIT")

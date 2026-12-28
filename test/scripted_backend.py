@@ -36,7 +36,14 @@ def stand_in_psycopg2():
         stub = types.ModuleType(name)
         stub.__path__ = []
         stub.__dict__.update(attributes)
-        stub.__getattr__ = lambda attr: type(attr, (Error,), {}) if attr[:1].isupper() and not attr.isupper() else 0
+
+        def missing(attr):
+            if not attr[:1].isupper() or attr.isupper():
+                return 0
+            # Each error class once, so that an error is an instance of the class with its name.
+            return stub.__dict__.setdefault(attr, type(attr, (Error,), {}))
+
+        stub.__getattr__ = missing
         return stub
 
     extensions = module("psycopg2.extensions", cursor=type("cursor", (), {}),
@@ -119,6 +126,9 @@ def exact_token(request, *, system=SYSTEM, database=DATABASE, timeline=2, xid=XI
 
 
 def sql_error(code, message="scripted"):
+    """The error that psycopg2 raises for this SQLSTATE, or with None for a connection that is gone."""
+    if code is None:
+        return psycopg2.OperationalError(message)
     # psycopg2.Error.pgcode is read-only; a subclass supplies the code.
     return type("ScriptedError", (psycopg2.Error,), {"pgcode": code})(message)
 
@@ -147,7 +157,7 @@ class Declarations:
         self.issued = dict(LINEAGE if issued is None else issued)
         # Where each target is; a test moves one to another node.
         self.addresses = dict(writer="127.0.0.1", reader="127.0.0.1")
-        self.loads = 0
+        self.route, self.loads = "direct", 0
 
     def revision(self):
         return 64768, 131, 640, self.generation, self.generation, "ab" * 32
@@ -155,8 +165,8 @@ class Declarations:
     def load(self):
         self.loads += 1
         if self.unreadable:
-            raise Refusal("AUTHORITY_UNKNOWN")
-        endpoints = {label: declared.Endpoint(label, "direct", f"{label}.invalid", address, 27001, Path("/ca"), None)
+            raise Refusal("AUTHORITY_UNKNOWN", "DECLARATION")
+        endpoints = {label: declared.Endpoint(label, self.route, f"{label}.invalid", address, 27001, Path("/ca"), None)
                      for label, address in self.addresses.items()}
         return declared.Declaration("writer", "postgres", self.authority, MappingProxyType(endpoints), self.revision(),
                                     MappingProxyType(dict(self.issued)))

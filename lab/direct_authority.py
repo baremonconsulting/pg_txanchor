@@ -45,11 +45,11 @@ class Declaration:
     def endpoint(self, label, *, writer=False):
         endpoint = self.endpoints.get(label)
         if endpoint is None:
-            raise Refusal("AUTHORITY_UNKNOWN")
+            raise Refusal("AUTHORITY_UNKNOWN", "DESIGNATION")
         if endpoint.route != "direct":
-            raise Refusal("UNSUPPORTED")
+            raise Refusal("UNSUPPORTED", "ROUTE")
         if writer and label != self.writer or not writer and label not in self.authority.endpoints:
-            raise Refusal("AUTHORITY_UNKNOWN")
+            raise Refusal("AUTHORITY_UNKNOWN", "DESIGNATION")
         return endpoint
 
 
@@ -161,5 +161,5 @@ class AuthorityFile:
             lineage = _lineage(document.get("lineage", {}), history)
             return Declaration(writer, database, authority, MappingProxyType(endpoints), revision, lineage)
         except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
-            raise Refusal("AUTHORITY_UNKNOWN") from error
+            raise Refusal("AUTHORITY_UNKNOWN", "DECLARATION") from error
 

@@ -286,6 +286,62 @@ class ArgumentTests(unittest.TestCase):
                   caller.facade(session).capture("two words", "insert", sb.KEY, 7))
         self.assertEqual(("INVALID_TOKEN", "REQUEST_ID"), (result.outcome, result.reason))
 
+    @both
+    def test_a_value_that_the_driver_cannot_send_is_no_lost_connection(self, caller):
+        """The connection is as good as before, and no server had a part in it: it is a defect."""
+        errors = {sb.psycopg2.ProgrammingError("can't adapt type 'object'"): "INTERNAL_ERROR",
+                  sb.psycopg2.DataError("a value that the driver cannot read"): "INTERNAL_ERROR",
+                  ValueError("A string literal cannot contain NUL (0x00) characters."): "INTERNAL_ERROR",
+                  sb.psycopg2.OperationalError("server closed the connection unexpectedly"): "CONNECTION_LOST",
+                  sb.sql_error("22P02"): "22P02"}
+        for error, reason in errors.items():
+            for writer in (False, True):
+                with self.subTest(error=error, writer=writer):
+                    backend = Backend(writer=writer)
+                    backend.answers[caller.write_sql if writer else caller.read_sql] = error
+                    session, _ = opened(self, backend)
+                    result = caller.write(session) if writer else caller.read(session)
+                    self.assertEqual((reason, "NOT_COMMITTED" if writer else None),
+                                     (result.reason, result.envelope.state))
+                    self.assertEqual("WRITE_FAILED" if writer else "TOPOLOGY_CHANGED" if reason == "CONNECTION_LOST"
+                                     else "HISTORY_UNKNOWN", result.outcome)
+                    self.assertTrue(backend.closed)
+
+    @both
+    def test_an_error_of_a_connection_that_is_gone_is_a_lost_connection(self, caller):
+        """Whatever class of error the driver gives it."""
+        backend = Backend(writer=True)
+
+        def gone(params):
+            backend.closed = 2
+            return sb.psycopg2.DatabaseError("error with status PGRES_FATAL_ERROR and no message from the libpq")
+
+        backend.answers[caller.write_sql] = gone
+        session, _ = opened(self, backend)
+        result = caller.write(session)
+        self.assertEqual(("WRITE_FAILED", "CONNECTION_LOST"), (result.outcome, result.reason))
+
+    @both
+    def test_a_connection_whose_descriptor_somebody_else_closed(self, caller):
+        """libpq does not notice it, and its number can belong to another file by then."""
+        def close(backend):
+            os.close(backend.local.detach())
+
+        for writer in (False, True):
+            for step in (None, "before_arm" if writer else "before_history"):
+                with self.subTest(writer=writer, step=step):
+                    backend = Backend(writer=writer)
+                    session, _ = opened(self, backend)
+                    if step is None:
+                        close(backend)
+                    else:
+                        session.handler = lambda session, name, details: name == step and close(backend)
+                    backend.statements()
+                    result = caller.write(session) if writer else caller.read(session)
+                    self.assertEqual(("TOPOLOGY_CHANGED", "CONNECTION"), (result.outcome, result.reason))
+                    self.assertTrue(backend.closed)
+                    self.assertNotIn(caller.write_sql if writer else caller.read_sql, backend.statements())
+
     def test_the_identifier_of_a_write_comes_before_its_parameters(self):
         session, _ = opened(self, Backend(writer=True))
         result = CALLERS[1].facade(session).capture("two words", "drop", "key")
@@ -315,13 +371,13 @@ class ArgumentTests(unittest.TestCase):
         self.nothing_sent(False, [
             (lambda session: session.protected_read("another", DEPENDENCY), "INVALID_TOKEN", "REQUEST_MISMATCH"),
             (lambda session: session.protected_read("dependency", older), "UNSUPPORTED", "TOKEN_VERSION"),
-            *((lambda session, token=token: session.protected_read("dependency", token), "INVALID_TOKEN", None)
+            *((lambda session, token=token: session.protected_read("dependency", token), "INVALID_TOKEN", "MALFORMED")
               for token in (None, 7, "", "TXA1:v3:exact", older + "\0", older + "x" * 4096, older + "\u017e"))])
         # The older version is named up to the length that a token can have.
         longest = older.ljust(sb.client.TOKEN_LIMIT, "x")
         self.nothing_sent(False, [
             (lambda session: session.protected_read("dependency", longest), "UNSUPPORTED", "TOKEN_VERSION"),
-            (lambda session: session.protected_read("dependency", longest + "x"), "INVALID_TOKEN", None)])
+            (lambda session: session.protected_read("dependency", longest + "x"), "INVALID_TOKEN", "MALFORMED")])
 
     @both
     def test_the_identifier_of_a_write(self, caller):
@@ -634,7 +690,7 @@ class DeadlineTests(unittest.TestCase):
         session, _ = opened(self, backend, deadline=Deadline(5, clock=clock))
         backend.answers[statements.OBSERVE_SQL] = Script(None, late)
         result = caller.read(session)
-        self.assertEqual(("TIMEOUT", "LATE", None, False),
+        self.assertEqual(("TIMEOUT", "DEADLINE", None, False),
                          (result.outcome, result.reason, caller.rows(result), result.envelope.in_time))
         self.assertEqual("TIMEOUT", result.envelope.core)
 
@@ -648,7 +704,7 @@ class DeadlineTests(unittest.TestCase):
 
         with mock.patch.object(session, "_report_timeout", side_effect=pause):
             result = caller.read(session)
-        self.assertEqual(("TIMEOUT", "LATE", None, "SATISFIED"),
+        self.assertEqual(("TIMEOUT", "DEADLINE", None, "SATISFIED"),
                          (result.outcome, result.reason, caller.rows(result), result.envelope.core))
 
     @both
@@ -921,6 +977,95 @@ class BoundTests(unittest.TestCase):
                 except sb.Refusal as refusal:
                     got = refusal.outcome
                 self.assertEqual((outcome, 0 if outcome else 1), (got, len(direct.connects)))
+
+
+class ReasonTests(unittest.TestCase):
+    """A refusal without a reason is what the comparison of the token with an observation found.  Every
+    other one says what stood in its way."""
+
+    def test_a_request_that_gets_no_session(self):
+        clock = Clock()
+        passed = Deadline(5, clock=clock)
+        clock.now += 10
+        withdrawn, pooled = sb.Declarations(), sb.Declarations()
+        withdrawn.withdraw()
+        pooled.route = "transaction-pool"
+        another_cluster = Backend()
+        another_cluster.system += 1
+        cases = (
+            (dict(declarations=withdrawn), "reader", Deadline(5), ("AUTHORITY_UNKNOWN", "DECLARATION")),
+            ({}, "nowhere", Deadline(5), ("AUTHORITY_UNKNOWN", "DESIGNATION")),
+            ({}, "writer", Deadline(5), ("AUTHORITY_UNKNOWN", "DESIGNATION")),
+            (dict(declarations=pooled), "reader", Deadline(5), ("UNSUPPORTED", "ROUTE")),
+            ({}, "reader", passed, ("TIMEOUT", "DEADLINE")),
+            (dict(backend=another_cluster), "reader", Deadline(5), ("CLUSTER_MISMATCH", "BACKEND")))
+        for options, label, deadline, expected in cases:
+            with self.subTest(expected=expected, label=label):
+                backend = options.pop("backend", None) or Backend()
+                self.addCleanup(backend.dispose)
+                direct = Client(backend, **options)
+                result = direct.read_once(label, "dependency", DEPENDENCY, deadline=deadline)
+                self.assertEqual(expected, (result.outcome, result.reason))
+
+    def test_a_writer_whose_deadline_passes_while_it_opens(self):
+        clock, backend = Clock(), Backend(writer=True)
+        self.addCleanup(backend.dispose)
+        passed = Deadline(5, clock=clock)
+        clock.now += 10
+        result = Client(backend).capture_once("request", "op", deadline=passed)
+        self.assertEqual(("TIMEOUT", "DEADLINE", "NOT_STARTED"), (result.outcome, result.reason, result.state))
+        clock = Clock()
+
+        def slow(params):
+            clock.now += 10
+
+        backend.answers[statements.NEGOTIATE_SQL] = slow
+        result = Client(backend).capture_once("request", "op", deadline=Deadline(5, clock=clock))
+        self.assertEqual(("TIMEOUT", "DEADLINE", "NOT_STARTED"), (result.outcome, result.reason, result.state))
+
+    @both
+    def test_a_request_whose_deadline_has_passed(self, caller):
+        clock = Clock()
+        for writer in (False, True):
+            session, _ = opened(self, Backend(writer=writer))
+            deadline = Deadline(5, clock=clock)
+            clock.now += 10
+            call = caller.write if writer else caller.read
+            result = call(session, deadline=deadline)
+            self.assertEqual(("TIMEOUT", "DEADLINE"), (result.outcome, result.reason))
+
+    @both
+    def test_a_token_that_is_none(self, caller):
+        session, _ = opened(self, Backend())
+        result = (session.protected_read("dependency", "a text") if caller.name == "receipt" else
+                  caller.facade(session).read(caller.dependency(token="a text"), sb.KEY))
+        self.assertEqual(("INVALID_TOKEN", "MALFORMED"), (result.outcome, result.reason))
+
+    def test_an_operation_that_is_not_registered(self):
+        session, _ = opened(self, Backend(writer=True))
+        facade = CALLERS[1].facade(session)
+        for operation, key, value in (("drop", sb.KEY, 7), ("insert", "key", 7), ("insert", sb.KEY, None),
+                                      ("delete", sb.KEY, 7)):
+            with self.subTest(operation=operation, key=key, value=value):
+                result = facade.capture("request", operation, key, value)
+                self.assertEqual(("UNSUPPORTED", "PARAMETER", "NOT_STARTED"),
+                                 (result.outcome, result.reason, result.state))
+
+    @both
+    def test_what_the_comparison_found_has_no_reason(self, caller):
+        session, _ = opened(self, Backend(validations=[sb.BEHIND]))
+        result = caller.read(session)
+        self.assertEqual(("BEHIND", None), (result.outcome, result.reason))
+
+    @both
+    def test_the_server_that_does_not_find_a_covered_token_covered(self, caller):
+        for wait_ms, validation, expected in ((None, ("HISTORY_UNKNOWN", sb.REPLAYED), "HISTORY_UNKNOWN"),
+                                              (None, ("BEHIND", sb.REPLAYED), "BEHIND"),
+                                              (100, ("INVALID_TOKEN", sb.END - 8), "HISTORY_UNKNOWN")):
+            with self.subTest(wait_ms=wait_ms, validation=validation):
+                session, _ = opened(self, Backend(validations=[validation]))
+                result = caller.read(session, wait_ms=wait_ms)
+                self.assertEqual((expected, "VALIDATE"), (result.outcome, result.reason))
 
 
 class CounterTests(unittest.TestCase):

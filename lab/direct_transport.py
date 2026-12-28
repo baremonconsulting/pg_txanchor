@@ -138,10 +138,15 @@ class DirectTransport:
     def check(self):
         """The connection, still the one that the lease was verified on, with time left."""
         if not self._late and self._deadline.expired():
-            raise Refusal("TIMEOUT")
+            raise Refusal("TIMEOUT", "DEADLINE")
         connection = self.connection
-        if (connection is not self._original or connection.closed or not self._authenticated(connection) or
-                _socket_identity(connection) != self._socket or connection.get_backend_pid() != self.pid):
+        try:
+            same = (connection is self._original and not connection.closed and self._authenticated(connection) and
+                    _socket_identity(connection) == self._socket and connection.get_backend_pid() == self.pid)
+        except DRIVER_ERRORS:
+            # Other code of this process has closed the descriptor, and libpq does not know it.
+            same = False
+        if not same:
             self.discard("CONNECTION")
             raise Refusal("TOPOLOGY_CHANGED", "CONNECTION")
         return connection
@@ -158,8 +163,17 @@ class DirectTransport:
             raise Refusal("UNSUPPORTED", "SESSION_BUSY")
 
     def failed(self, error):
+        """The end of a statement as the cycle knows it: with the SQLSTATE of the server, or with none when
+        the connection is gone.
+
+        Any other error of the driver is about a value that it could not send or read.  The server has
+        not said so, and it goes on as the defect that it is."""
+        code = getattr(error, "pgcode", None)
+        lost = self._original.closed or isinstance(error, (psycopg2.OperationalError, OSError))
         self.discard("ERROR")
-        return StatementFailed(getattr(error, "pgcode", None))
+        if code is None and not lost:
+            raise error
+        return StatementFailed(code)
 
     def send(self, sql, *params):
         """Send one statement and return its first row, or None when it returns none."""

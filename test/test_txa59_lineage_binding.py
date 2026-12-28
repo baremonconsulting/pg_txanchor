@@ -68,7 +68,8 @@ class DeclarationTests(unittest.TestCase):
         for name, lineage in malformed.items():
             with self.subTest(name), self.assertRaises(Refusal) as refused:
                 self.load(lineage=lineage)
-            self.assertEqual(refused.exception.outcome, "AUTHORITY_UNKNOWN")
+            self.assertEqual((refused.exception.outcome, refused.exception.reason),
+                             ("AUTHORITY_UNKNOWN", "DECLARATION"))
 
 
 class CaptureCycleTests(unittest.TestCase):

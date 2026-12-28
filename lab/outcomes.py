@@ -17,6 +17,8 @@ WRITE_STATES = frozenset({NOT_STARTED, NOT_COMMITTED, UNKNOWN, COMMITTED})
 
 PROVENANCE = "trusted-origin"
 SQLSTATE = re.compile(r"[0-9A-Z]{5}")
+# An outcome and a reason are one word each: they label a counter, and no text of a server fits in one.
+WORD = re.compile(r"[A-Za-z0-9_:]{1,64}")
 
 
 def split(outcome):
@@ -34,6 +36,10 @@ class Refusal(Exception):
         self.reason = reason or split(outcome)[1]
 
 
+def is_word(value):
+    return isinstance(value, str) and WORD.fullmatch(value) is not None
+
+
 def error_reason(sqlstate):
     """The reason of a result whose statement ended with this SQLSTATE, or with none because its
     connection was lost.  Only a value that is an SQLSTATE is passed on."""
@@ -48,7 +54,7 @@ def failed_statement(sqlstate, otherwise):
     error."""
     if sqlstate == "57014":
         return "CANCELLED"
-    if sqlstate is None or sqlstate.startswith("08") or sqlstate in {"57P01", "57P02", "40001"}:
+    if sqlstate is None or str(sqlstate).startswith("08") or sqlstate in ("57P01", "57P02", "40001"):
         return "TOPOLOGY_CHANGED"
     return otherwise
 

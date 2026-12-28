@@ -900,7 +900,7 @@ class SeparationTests(unittest.TestCase):
         "protected_cycle": {"dataclasses", "typing", "lineage", "negotiation", "outcomes", "token_report"},
         "backend_lease": {"contextlib", "datetime", "threading", "contract_sql", "lineage", "negotiation",
                           "outcomes", "protected_cycle"},
-        "registered_read": {"json", "outcomes"},
+        "registered_read": {"decimal", "json", "outcomes"},
         "request_bounds": {"math", "os", "threading", "time", "contextlib"},
         "cycle_counters": {"re", "threading"},
     }

@@ -13,6 +13,7 @@ import threading
 import time
 import types
 import unittest
+from decimal import Decimal
 from pathlib import Path
 from unittest import mock
 
@@ -420,6 +421,22 @@ class WorkloadCheckTests(unittest.TestCase):
         self.assertEqual((2, 1), parameters[1:3])
         self.assertGreater(parameters[3], 0)
         self.assertIn("LIMIT %s", caller.read_sql)
+
+    def test_a_number_keeps_its_value(self):
+        """A numeric or a bigint of the server has more digits than a float."""
+        held = '[[123456789012345678901234567890.5, 0.1, 9223372036854775807, -7]]'
+        *_, rows = sb.receipts.decode(("1:1:", sb.STARTED, 1, held), rows=1, octets=100)
+        self.assertEqual([[Decimal("123456789012345678901234567890.5"), Decimal("0.1"), 9223372036854775807, -7]], rows)
+
+    def test_the_limit_counts_the_bytes_of_the_text_in_utf_8(self):
+        """The server may keep the text in another encoding, in which it is shorter."""
+        decode, held = sb.receipts.decode, sb.json.dumps([["\u00e9" * 10]], ensure_ascii=False)
+        decode(("1:1:", sb.STARTED, 1, held), rows=1, octets=len(held) + 10)
+        with self.assertRaisesRegex(sb.Refusal, "RESULT_LIMIT"):
+            decode(("1:1:", sb.STARTED, 1, held), rows=1, octets=len(held) + 9)
+        for statement in (sb.receipts.ReceiptRead.statement, sb.application.APPLICATION_SQL):
+            self.assertIn("pg_catalog.octet_length(pg_catalog.convert_to(payload, 'UTF8')) OPERATOR(pg_catalog.<=) %s",
+                          statement)
 
     @both
     def test_an_answer_of_another_shape_is_refused(self, caller):

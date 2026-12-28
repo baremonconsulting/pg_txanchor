@@ -7,10 +7,12 @@ result row starts with the document of txanchor.negotiate(), which names the bac
 statement."""
 
 import json
+from decimal import Decimal
 
 from outcomes import Refusal
 
-# The snapshot is evidence for the conformance suites.  Its text grows with the running transactions.
+# The snapshot is evidence for the conformance suites.  On a writer its text grows with the running
+# transactions.
 SNAPSHOT_LIMIT = 8192
 
 
@@ -33,14 +35,16 @@ def registered_sql(selection, row, order):
     SELECT txanchor.negotiate(),
            CASE WHEN pg_catalog.octet_length(snapshot) OPERATOR(pg_catalog.<=) {SNAPSHOT_LIMIT} THEN snapshot END,
            stamp, n,
-           CASE WHEN n OPERATOR(pg_catalog.<=) %s AND pg_catalog.octet_length(payload) OPERATOR(pg_catalog.<=) %s
+           CASE WHEN n OPERATOR(pg_catalog.<=) %s
+                 AND pg_catalog.octet_length(pg_catalog.convert_to(payload, 'UTF8')) OPERATOR(pg_catalog.<=) %s
                 THEN payload END
     FROM bounded CROSS JOIN evidence
 """
 
 
 def limits(rows, octets):
-    """The last parameters of a registered statement that may return `rows` rows in `octets` bytes."""
+    """The last parameters of a registered statement that may return `rows` rows in `octets` bytes of
+    UTF-8, whatever encoding the database has."""
     return rows + 1, rows, octets
 
 
@@ -56,7 +60,7 @@ def decode(columns, *, rows, octets):
     if count > rows or payload is None or isinstance(payload, str) and len(payload.encode("utf-8", "replace")) > octets:
         raise Refusal("UNSUPPORTED:RESULT_LIMIT")
     try:
-        held = json.loads(payload)
+        held = json.loads(payload, parse_float=Decimal)
     except (TypeError, ValueError, RecursionError):
         raise malformed from None
     if not isinstance(held, list) or len(held) != count or not all(isinstance(row, list) for row in held):

@@ -298,6 +298,39 @@ def audit_runtime(root, source_hash, results):
     return schedule["seed"], build["postgres_sha256"], build["extension_sha256"]
 
 
+def ownership_case(results, seed, kind, row, common, child):
+    """Two requests of the receipt client that wanted one session, and a third one after them."""
+    overlap = one(row["overlaps"], "overlapping logical request")
+    need(row["start_ns"] < overlap["start_ns"] <= overlap["end_ns"] < row["finished_ns"], "requests did not overlap")
+    check(overlap["traces_before"] == overlap["traces_after"], "contender entered the protocol")
+    answers = dict(first=row["first"], sequential=row["sequential"], contender=overlap["response"])
+    if kind == "read":
+        check([(answer["outcome"], answer["receipt"]) for answer in (row["first"], row["sequential"])] ==
+              [("SATISFIED", snapshot_receipt(common)), ("SATISFIED", snapshot_receipt(child))],
+              "sequential read controls disagreed")
+        check(overlap["response"]["receipt"] is None, "contender returned a receipt")
+        for name, answer in answers.items():
+            results.answered(f"{seed}-ownership-read-{name}", answer, answer["receipt"],
+                             common if name == "first" else child, CONTENDED.get(name, ()))
+        baseline = numeric_baseline(overlap["target"], child)
+    else:
+        check(not row["inner_rows"] and overlap["response"]["token"] is None and
+              row["first"]["token"] == genuine(row["outer"]).token and
+              row["sequential"]["token"] == genuine(row["next"]).token,
+              "capture ownership controls disagreed")
+        written = dict(first=("overlap-outer", row["outer"]["rows"]),
+                       contender=("overlap-inner", row["inner_rows"]),
+                       sequential=("sequential", row["next"]["rows"]))
+        for name, answer in answers.items():
+            request, receipts = written[name]
+            results.wrote(f"{seed}-ownership-capture-{name}", answer, request,
+                          "NOT_STARTED" if name == "contender" else "COMMITTED", held(receipts),
+                          answer["trace"], answer["backend"], CONTENDED.get(name, ()))
+        baseline = "NOT_APPLICABLE"
+    results.compare(f"{seed}-ownership-{kind}", overlap["response"]["outcome"], "UNSUPPORTED",
+                    baseline, baseline_at_ns=overlap.get("target", {}).get("at_ns"))
+
+
 def audit_fork(root, results, seed):
     fork = one(rows(root, "fork-observations"), "fork witnesses")
     common, excluded, child, sibling = (genuine(fork[key]) for key in ("common", "excluded", "designated", "other"))
@@ -358,35 +391,7 @@ def audit_fork(root, results, seed):
     ownership = keyed(rows(root, "ownership"), "kind")
     need(set(ownership) == {"read", "capture"}, "session ownership cases missing")
     for kind, row in ownership.items():
-        overlap = one(row["overlaps"], "overlapping logical request")
-        need(row["start_ns"] < overlap["start_ns"] <= overlap["end_ns"] < row["finished_ns"], "requests did not overlap")
-        check(overlap["traces_before"] == overlap["traces_after"], "contender entered the protocol")
-        answers = dict(first=row["first"], sequential=row["sequential"], contender=overlap["response"])
-        if kind == "read":
-            check([(answer["outcome"], answer["receipt"]) for answer in (row["first"], row["sequential"])] ==
-                  [("SATISFIED", snapshot_receipt(common)), ("SATISFIED", snapshot_receipt(child))],
-                  "sequential read controls disagreed")
-            check(overlap["response"]["receipt"] is None, "contender returned a receipt")
-            for name, answer in answers.items():
-                results.answered(f"{seed}-ownership-read-{name}", answer, answer["receipt"],
-                                 common if name == "first" else child, CONTENDED.get(name, ()))
-            baseline = numeric_baseline(overlap["target"], child)
-        else:
-            check(not row["inner_rows"] and overlap["response"]["token"] is None and
-                  row["first"]["token"] == genuine(row["outer"]).token and
-                  row["sequential"]["token"] == genuine(row["next"]).token,
-                  "capture ownership controls disagreed")
-            written = dict(first=("overlap-outer", row["outer"]["rows"]),
-                           contender=("overlap-inner", row["inner_rows"]),
-                           sequential=("sequential", row["next"]["rows"]))
-            for name, answer in answers.items():
-                request, receipts = written[name]
-                results.wrote(f"{seed}-ownership-capture-{name}", answer, request,
-                              "NOT_STARTED" if name == "contender" else "COMMITTED", held(receipts),
-                              answer["trace"], answer["backend"], CONTENDED.get(name, ()))
-            baseline = "NOT_APPLICABLE"
-        results.compare(f"{seed}-ownership-{kind}", overlap["response"]["outcome"], "UNSUPPORTED",
-                        baseline, baseline_at_ns=overlap.get("target", {}).get("at_ns"))
+        ownership_case(results, seed, kind, row, common, child)
 
 
 def audit_cancellation(root, results, seed):
@@ -492,6 +497,80 @@ def client_steps(events):
     return [event for event in events if event["phase"] not in DRIVER_EVENTS]
 
 
+def commit_case(results, seed, phase, row):
+    """One capture that the fixture interrupted at this boundary of its transaction."""
+    phases = {e["phase"] for e in row["events"]}
+    begun = one(phase_events(row["events"], "capture-started"), "capture start")["at_ns"]
+    returned = one(phase_events(row["events"], "capture-returned"), "capture return")["at_ns"]
+    check(begun < returned, "capture event order disagrees")
+    def stamp(phase):
+        return one(phase_events(row["events"], phase), phase)["at_ns"]
+
+    check(phase == "during-cancel" or not row["response"]["token"], "interrupted capture exposed a token")
+    baseline = "NOT_APPLICABLE"
+    baseline_at = None
+    if phase in {"during", "during-cancel", "after", "before_take-timeout"}:
+        record = completed(row["proof"], "committed")
+        if phase in {"during", "during-cancel"}:
+            witness = one(row["witnesses"], "active synchronous COMMIT")
+            need(witness["active"] == [["active", "COMMIT", "SyncRep"]] and
+                 any(r["kind"] == "COMMIT" and r["end"] == record["end"] for r in witness["durable"]["records"]),
+                 "missing durable COMMIT with unacknowledged client result")
+            position = witness["standby"]["replay"]
+            baseline = "SATISFIED" if position >= record["end"] else "BEHIND"
+            baseline_at = witness["standby"]["at_ns"]
+            if phase == "during":
+                check("committed" not in phases and stamp("before_commit") <= witness["at_ns"] <
+                      stamp("disconnect-requested") < returned, "transport loss did not interrupt COMMIT")
+                outcome = "COMMIT_UNKNOWN"
+            else:
+                need(witness["cancel_delivered"] and "committed" in phases, "synchronous cancellation was not acknowledged")
+                anchor = genuine(row["exact"])
+                check(row["response"]["token"] == anchor.token and anchor.end == record["end"],
+                      "acknowledged COMMIT after cancellation had a different token")
+                outcome = "EXACT"
+        else:
+            need("committed" in phases, "COMMIT acknowledgement missing")
+            if phase == "after":
+                check(stamp("committed") < stamp("disconnect-requested") < returned,
+                      "transport loss preceded COMMIT acknowledgement")
+            else:
+                witness = one(row["witnesses"], "token-retrieval deadline")
+                need(stamp("committed") <= stamp("before_take") < witness["at_ns"] < returned and
+                     witness["elapsed_ms"] >= row["delay_ms"]-2 and "captured" not in phases,
+                     "post-COMMIT deadline did not precede token retrieval")
+            position = row["standby"]["replay"]
+            baseline = "SATISFIED" if position >= record["end"] else "BEHIND"
+            baseline_at = row["standby"]["at_ns"]
+            outcome = "COMMITTED_NO_TOKEN"
+    elif phase in {"before", "rollback-ack", "before_commit"}:
+        completed(row["proof"], "aborted")
+        check("committed" not in phases and not row["rows"], "pre-commit cancellation left a committed effect")
+        if phase == "before":
+            check(stamp("before_commit") < stamp("disconnect-requested") <= stamp("disconnect-completed") < returned,
+                  "connection did not close before sending COMMIT")
+        elif phase == "rollback-ack":
+            witness = one(row["witnesses"], "failed transaction statement")
+            need(witness["sqlstate"] == "22012" and stamp("before_commit") < witness["at_ns"] <
+                 stamp("commit_rolled_back") < returned, "acknowledged rollback was not witnessed")
+        outcome = "TOPOLOGY_CHANGED" if phase == "before" else "WRITE_FAILED"
+    else:
+        check(row["proof"] is None and not row["rows"] and "before_commit" not in phases,
+              "earlier interrupted capture reached COMMIT")
+        outcome = "WRITE_FAILED"
+    if phase in WRITE_BOUNDARIES:
+        witness = one(row["witnesses"], "write boundary SQLSTATE")
+        need(witness["sqlstate"] == "57014" and witness["elapsed_ms"] >= row["delay_ms"] - 2,
+             "write boundary timeout was not witnessed")
+    results.compare(f"{seed}-commit-{phase}", row["response"]["outcome"], outcome, baseline, baseline_at_ns=baseline_at)
+    state = ("UNKNOWN" if outcome == "COMMIT_UNKNOWN" else
+             "COMMITTED" if outcome in {"EXACT", "COMMITTED_NO_TOKEN"} else "NOT_COMMITTED")
+    # A cancelled wait for the synchronous standby ends with COMMIT, and with a warning.
+    results.wrote(f"{seed}-commit-{phase}", row["response"], row["request"], state, held(row["rows"]),
+                  client_steps(row["events"]), row["backend"], warnings=("01000",) * (phase == "during-cancel"),
+                  reason=INTERRUPTED.get(phase))
+
+
 def audit_commit(root, results, seed):
     boundaries = rows(root, "commit-boundaries")
     cases = keyed(boundaries, "phase")
@@ -499,80 +578,35 @@ def audit_commit(root, results, seed):
          [(entry["phase"], entry["delay_ms"]) for entry in plan("commit", seed)] and set(cases) == set(COMMIT_CASES),
          "write boundaries differ from the seeded schedule")
     for phase, row in cases.items():
-        phases = {e["phase"] for e in row["events"]}
-        begun = one(phase_events(row["events"], "capture-started"), "capture start")["at_ns"]
-        returned = one(phase_events(row["events"], "capture-returned"), "capture return")["at_ns"]
-        check(begun < returned, "capture event order disagrees")
-        def stamp(phase):
-            return one(phase_events(row["events"], phase), phase)["at_ns"]
-
-        check(phase == "during-cancel" or not row["response"]["token"], "interrupted capture exposed a token")
-        baseline = "NOT_APPLICABLE"
-        baseline_at = None
-        if phase in {"during", "during-cancel", "after", "before_take-timeout"}:
-            record = completed(row["proof"], "committed")
-            if phase in {"during", "during-cancel"}:
-                witness = one(row["witnesses"], "active synchronous COMMIT")
-                need(witness["active"] == [["active", "COMMIT", "SyncRep"]] and
-                     any(r["kind"] == "COMMIT" and r["end"] == record["end"] for r in witness["durable"]["records"]),
-                     "missing durable COMMIT with unacknowledged client result")
-                position = witness["standby"]["replay"]
-                baseline = "SATISFIED" if position >= record["end"] else "BEHIND"
-                baseline_at = witness["standby"]["at_ns"]
-                if phase == "during":
-                    check("committed" not in phases and stamp("before_commit") <= witness["at_ns"] <
-                          stamp("disconnect-requested") < returned, "transport loss did not interrupt COMMIT")
-                    outcome = "COMMIT_UNKNOWN"
-                else:
-                    need(witness["cancel_delivered"] and "committed" in phases, "synchronous cancellation was not acknowledged")
-                    anchor = genuine(row["exact"])
-                    check(row["response"]["token"] == anchor.token and anchor.end == record["end"],
-                          "acknowledged COMMIT after cancellation had a different token")
-                    outcome = "EXACT"
-            else:
-                need("committed" in phases, "COMMIT acknowledgement missing")
-                if phase == "after":
-                    check(stamp("committed") < stamp("disconnect-requested") < returned,
-                          "transport loss preceded COMMIT acknowledgement")
-                else:
-                    witness = one(row["witnesses"], "token-retrieval deadline")
-                    need(stamp("committed") <= stamp("before_take") < witness["at_ns"] < returned and
-                         witness["elapsed_ms"] >= row["delay_ms"]-2 and "captured" not in phases,
-                         "post-COMMIT deadline did not precede token retrieval")
-                position = row["standby"]["replay"]
-                baseline = "SATISFIED" if position >= record["end"] else "BEHIND"
-                baseline_at = row["standby"]["at_ns"]
-                outcome = "COMMITTED_NO_TOKEN"
-        elif phase in {"before", "rollback-ack", "before_commit"}:
-            completed(row["proof"], "aborted")
-            check("committed" not in phases and not row["rows"], "pre-commit cancellation left a committed effect")
-            if phase == "before":
-                check(stamp("before_commit") < stamp("disconnect-requested") <= stamp("disconnect-completed") < returned,
-                      "connection did not close before sending COMMIT")
-            elif phase == "rollback-ack":
-                witness = one(row["witnesses"], "failed transaction statement")
-                need(witness["sqlstate"] == "22012" and stamp("before_commit") < witness["at_ns"] <
-                     stamp("commit_rolled_back") < returned, "acknowledged rollback was not witnessed")
-            outcome = "TOPOLOGY_CHANGED" if phase == "before" else "WRITE_FAILED"
-        else:
-            check(row["proof"] is None and not row["rows"] and "before_commit" not in phases,
-                  "earlier interrupted capture reached COMMIT")
-            outcome = "WRITE_FAILED"
-        if phase in WRITE_BOUNDARIES:
-            witness = one(row["witnesses"], "write boundary SQLSTATE")
-            need(witness["sqlstate"] == "57014" and witness["elapsed_ms"] >= row["delay_ms"] - 2,
-                 "write boundary timeout was not witnessed")
-        results.compare(f"{seed}-commit-{phase}", row["response"]["outcome"], outcome, baseline, baseline_at_ns=baseline_at)
-        state = ("UNKNOWN" if outcome == "COMMIT_UNKNOWN" else
-                 "COMMITTED" if outcome in {"EXACT", "COMMITTED_NO_TOKEN"} else "NOT_COMMITTED")
-        # A cancelled wait for the synchronous standby ends with COMMIT, and with a warning.
-        results.wrote(f"{seed}-commit-{phase}", row["response"], row["request"], state, held(row["rows"]),
-                      client_steps(row["events"]), row["backend"], warnings=("01000",) * (phase == "during-cancel"),
-                      reason=INTERRUPTED.get(phase))
+        commit_case(results, seed, phase, row)
     retry = one(rows(root, "commit-retry"), "fresh write/read control")
     anchor = genuine(retry["proof"])
     covered_read(retry["read"], anchor)
     results.read(f"{seed}-commit-retry", retry["read"], anchor, "SATISFIED")
+
+
+def concurrent_case(results, seed, name, request, changed_ns):
+    """One capture that was at work when the authority moved to another primary."""
+    need(request["at_ns"] < changed_ns and request["activity"], "session was not active before promotion")
+    if request["phase"] == "before_commit":
+        need(request["before"]["status"] == "in progress", "pre-commit XID was not active")
+        completed(request["after"], "aborted")
+        expected = "TOPOLOGY_CHANGED"
+        baseline, lost = "NOT_APPLICABLE", None
+    else:
+        completed(request["before"], "committed")
+        record = completed(request["after"], "committed")
+        expected = "COMMITTED_NO_TOKEN"
+        target = request["target"]
+        baseline = "SATISFIED" if target["replay"] >= record["end"] else "BEHIND"
+        lost = (seed, name)
+    check(not request["promoted_rows"] and request["response"]["token"] is None, "old authority disclosed a token")
+    check(not request["target"]["rows"], "discarded branch receipt survived on the new authority")
+    results.compare(f"{seed}-{name}", request["response"]["outcome"], expected, baseline, lost=lost,
+                    baseline_at_ns=request["target"]["at_ns"] if lost else None)
+    results.wrote(f"{seed}-{name}", request["response"], name,
+                  "COMMITTED" if expected == "COMMITTED_NO_TOKEN" else "NOT_COMMITTED",
+                  held(request["after"]["rows"]), request["trace"], request["backend"], reason="GENERATION")
 
 
 def audit_concurrent(root, results, seed):
@@ -587,29 +621,46 @@ def audit_concurrent(root, results, seed):
          Counter(r["phase"] for r in requests.values()) == {"before_commit": 2, "committed": 2},
          "capture concurrency did not cover four independent active sessions")
     for name, request in requests.items():
-        need(request["at_ns"] < row["changed_ns"] and request["activity"], "session was not active before promotion")
-        if request["phase"] == "before_commit":
-            need(request["before"]["status"] == "in progress", "pre-commit XID was not active")
-            completed(request["after"], "aborted")
-            expected = "TOPOLOGY_CHANGED"
-            baseline, lost = "NOT_APPLICABLE", None
-        else:
-            completed(request["before"], "committed")
-            record = completed(request["after"], "committed")
-            expected = "COMMITTED_NO_TOKEN"
-            target = request["target"]
-            baseline = "SATISFIED" if target["replay"] >= record["end"] else "BEHIND"
-            lost = (seed, name)
-        check(not request["promoted_rows"] and request["response"]["token"] is None, "old authority disclosed a token")
-        check(not request["target"]["rows"], "discarded branch receipt survived on the new authority")
-        results.compare(f"{seed}-{name}", request["response"]["outcome"], expected, baseline, lost=lost,
-                        baseline_at_ns=request["target"]["at_ns"] if lost else None)
-        results.wrote(f"{seed}-{name}", request["response"], name,
-                      "COMMITTED" if expected == "COMMITTED_NO_TOKEN" else "NOT_COMMITTED",
-                      held(request["after"]["rows"]), request["trace"], request["backend"], reason="GENERATION")
+        concurrent_case(results, seed, name, request, row["changed_ns"])
     anchor = genuine(row["positive"])
     covered_read(row["read"], anchor)
     results.read(f"{seed}-new-authority", row["read"], anchor, "SATISFIED")
+
+
+def application_ownership_case(results, seed, kind, row, anchors):
+    """The same for two requests of the application."""
+    overlap = one(row["overlaps"], "overlapping application operation")
+    need(row["start_ns"] < overlap["start_ns"] <= overlap["end_ns"] < row["finished_ns"],
+         "application requests did not overlap")
+    check(overlap["traces_before"] == overlap["traces_after"], "application contender entered the protocol")
+    if kind == "read":
+        check(row["first"]["outcome"] == row["sequential"]["outcome"] == "SATISFIED" and
+              row["first"]["rows"] == [[400, 50]] and row["sequential"]["rows"] == [[1400, 60]] and
+              overlap["response"]["rows"] is None, "application read ownership disagreed")
+        for name, answer, request in (("first", row["first"], "common"),
+                                      ("sequential", row["sequential"], "horizon"),
+                                      ("contender", overlap["response"], "horizon")):
+            results.answered(f"{seed}-app-ownership-read-{name}", answer, answer["rows"], anchors[request],
+                             CONTENDED.get(name, ()))
+        outcome = overlap["response"]["outcome"]
+        baseline = "SATISFIED" if overlap["target"]["completed"]["end"] >= anchors["horizon"].end else "BEHIND"
+    else:
+        anchor = parse_exact_token(row["token"])
+        record = row["record"]
+        check(row["outcome"] == "EXACT" and row["outer"] == [[1500, 70]] and not row["inner"] and
+              not overlap["has_dependency"] and record["outcome"] == "VERIFIED" and
+              record["observed"]["end"] == anchor.end,
+              "application capture ownership disagreed")
+        # These rows do not name their transaction.  The COMMIT record at the token's place does.
+        written = [dict(value=value, xid=record["observed"]["xid"]) for value in row["outer"]]
+        results.wrote(f"{seed}-app-ownership-capture-first", row, "app-outer", "COMMITTED", written, row["trace"],
+                      row["backend"])
+        results.wrote(f"{seed}-app-ownership-capture-contender", overlap, "app-inner", "NOT_STARTED", row["inner"],
+                      overlap["trace"], overlap["backend"], CONTENDED["contender"])
+        outcome = overlap["outcome"]
+        baseline = "NOT_APPLICABLE"
+    results.compare(f"{seed}-app-ownership-{kind}", outcome, "UNSUPPORTED", baseline,
+                    baseline_at_ns=overlap.get("sampled_ns"))
 
 
 def audit_application(root, results, seed):
@@ -656,38 +707,7 @@ def audit_application(root, results, seed):
     ownership = keyed(rows(root, "app-ownership"), "kind")
     need(set(ownership) == {"read", "capture"}, "application session ownership cases missing")
     for kind, row in ownership.items():
-        overlap = one(row["overlaps"], "overlapping application operation")
-        need(row["start_ns"] < overlap["start_ns"] <= overlap["end_ns"] < row["finished_ns"],
-             "application requests did not overlap")
-        check(overlap["traces_before"] == overlap["traces_after"], "application contender entered the protocol")
-        if kind == "read":
-            check(row["first"]["outcome"] == row["sequential"]["outcome"] == "SATISFIED" and
-                  row["first"]["rows"] == [[400, 50]] and row["sequential"]["rows"] == [[1400, 60]] and
-                  overlap["response"]["rows"] is None, "application read ownership disagreed")
-            for name, answer, request in (("first", row["first"], "common"),
-                                          ("sequential", row["sequential"], "horizon"),
-                                          ("contender", overlap["response"], "horizon")):
-                results.answered(f"{seed}-app-ownership-read-{name}", answer, answer["rows"], anchors[request],
-                                 CONTENDED.get(name, ()))
-            outcome = overlap["response"]["outcome"]
-            baseline = "SATISFIED" if overlap["target"]["completed"]["end"] >= anchors["horizon"].end else "BEHIND"
-        else:
-            anchor = parse_exact_token(row["token"])
-            record = row["record"]
-            check(row["outcome"] == "EXACT" and row["outer"] == [[1500, 70]] and not row["inner"] and
-                  not overlap["has_dependency"] and record["outcome"] == "VERIFIED" and
-                  record["observed"]["end"] == anchor.end,
-                  "application capture ownership disagreed")
-            # These rows do not name their transaction.  The COMMIT record at the token's place does.
-            written = [dict(value=value, xid=record["observed"]["xid"]) for value in row["outer"]]
-            results.wrote(f"{seed}-app-ownership-capture-first", row, "app-outer", "COMMITTED", written, row["trace"],
-                          row["backend"])
-            results.wrote(f"{seed}-app-ownership-capture-contender", overlap, "app-inner", "NOT_STARTED", row["inner"],
-                          overlap["trace"], overlap["backend"], CONTENDED["contender"])
-            outcome = overlap["outcome"]
-            baseline = "NOT_APPLICABLE"
-        results.compare(f"{seed}-app-ownership-{kind}", outcome, "UNSUPPORTED", baseline,
-                        baseline_at_ns=overlap.get("sampled_ns"))
+        application_ownership_case(results, seed, kind, row, anchors)
 
 
 def audit(root, runtime_roots, manifest):

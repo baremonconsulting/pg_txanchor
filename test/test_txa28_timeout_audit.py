@@ -328,6 +328,13 @@ class AuditTests(unittest.TestCase):
                 (pathlib.Path(root) / name).unlink()
                 self.assertCheck(audit_module.audit(root), "evidence", "BLOCKED")
 
+    def test_a_second_declaration_is_blocked(self):
+        with tempfile.TemporaryDirectory() as root:
+            Evidence().write(root)
+            path = pathlib.Path(root) / "authority.jsonl"
+            path.write_text(path.read_text() * 2)
+            self.assertCheck(audit_module.audit(root), "evidence", "BLOCKED")
+
     def test_a_missing_run_is_blocked(self):
         evidence = Evidence()
         evidence.runs = [run for run in evidence.runs if run["request"] != "o3-c3b-apply-delay-off-1"]

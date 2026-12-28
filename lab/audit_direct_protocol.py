@@ -194,6 +194,7 @@ def audit_reads(directory, expected, cases):
         if case == "T24-cross-request":
             check(row["request"] != anchor.request and not traces[case]["events"],
                   "cross-request token reached the protocol")
+    check_answers(cases, records)
     verdicts = dict(false_satisfied=false_satisfied, false_diverged=false_diverged,
                     eligible_refusals=sum(expected[row["case"]] == "SATISFIED" and row["outcome"] != "SATISFIED"
                                           for row in records), outcome_mismatches=len(errors),
@@ -330,9 +331,6 @@ def audit(stock_root, barrier_root, source_manifest):
         promotions, PROMOTION_READS, promotion_cases)
     barrier_reads, barrier_counts, barrier_verdicts = audit_reads(
         barrier, BARRIER_READS, barrier_cases)
-    for cases, records in ((stock_cases, stock_reads), (promotion_cases, promotion_reads),
-                           (barrier_cases, barrier_reads)):
-        check_answers(cases, records)
     verdicts = {key: stock_verdicts[key] + promotion_verdicts[key] + barrier_verdicts[key] for key in stock_verdicts}
     counts = Counter(row["outcome"] for row in stock_reads + promotion_reads + barrier_reads)
     case_counts = {"stock": stock_counts, "promotions": promotion_counts, "replay-barrier": barrier_counts}

@@ -63,6 +63,13 @@ class CoveredReadTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "does not fit the authoritative branch"):
             covered_read(row, anchor)
 
+    def test_a_commit_that_does_not_fit_the_branch_of_its_token_fails(self):
+        for name, value in (("start", 0x1F00), ("end", 0x3000), ("timeline", 3)):
+            row, anchor = positive_read()
+            setattr(anchor, name, value)
+            with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, "does not fit the authoritative branch"):
+                covered_read(row, anchor)
+
     def test_release_from_an_undeclared_reader_fails(self):
         row, anchor = positive_read()
         row["authority"]["readers"] = ["other"]
@@ -209,6 +216,132 @@ class CycleTests(unittest.TestCase):
         row = [["r1", "op-r1", "700"]]
         self.assertEqual(["state-untrue"], self.written("NOT_COMMITTED", "NOT_COMMITTED", row, outcome="WRITE_FAILED"))
         self.assertEqual(["state-untrue"], self.written("COMMITTED", "COMMITTED", [], outcome="COMMITTED_NO_TOKEN"))
+
+
+class RecordedCaseTests(unittest.TestCase):
+    """Each record of the suite is judged together with what the client said about its request."""
+
+    OTHER = dict(incarnation=dict(whole.home(4242), pid=4243))
+
+    def judged(self, judge, record, **changes):
+        results = Results()
+        record["response"].update(changes)
+        judge(results, record)
+        self.assertEqual("PASS" if not results.disagreements else "FAIL", results.summary()["result"])
+        return {found["finding"] for found in results.disagreements}
+
+    def test_a_read_that_its_cycle_does_not_explain_fails(self):
+        anchor = SimpleNamespace(token=whole.token("r1", 700), request="r1", xid=700, end=whole.RECORD[1])
+        for changes, found in (({}, set()), (dict(reason="WHY"), {"reason-differs"}),
+                               (self.OTHER, {"other-backend", "foreign-observation"})):
+            with self.subTest(**changes):
+                self.assertEqual(found, self.judged(
+                    lambda results, row: results.read("fork", row, anchor, "DIVERGED"),
+                    dict(response=dict(whole.envelope("DIVERGED", 4242), receipt=None), backend=4242, finished_ns=1,
+                         trace=whole.compared(4242, "HISTORY_UNKNOWN", "DIVERGED"), final=dict(at_ns=2, replay=None)),
+                    **changes))
+
+    def test_an_interrupted_capture_that_its_cycle_does_not_explain_fails(self):
+        for changes, found in (({}, set()), (dict(reason="57P01"), {"reason-differs"}),
+                               (self.OTHER, {"other-backend"}), (dict(state="UNKNOWN"), {"state-differs"})):
+            steps = [dict(phase="capture-started"), *whole.write_steps("r1", 700, 1), dict(phase="capture-returned")]
+            with self.subTest(**changes):
+                self.assertEqual(found, self.judged(
+                    lambda results, row: audit.commit_case(results, 19001, "before_arm", row),
+                    dict(response=dict(whole.envelope("WRITE_FAILED", 4242, state="NOT_COMMITTED", reason="57014"),
+                                       token=None), request="r1", backend=4242, delay_ms=50, proof=None, rows=[],
+                         events=[dict(step, at_ns=at) for at, step in enumerate(steps)],
+                         witnesses=[dict(sqlstate="57014", elapsed_ms=50)]), **changes))
+
+    def test_a_capture_under_a_moved_authority_that_its_cycle_does_not_explain_fails(self):
+        aborted = dict(status="aborted", request="r1", xid=700, rows=[], flush=9,
+                       records=[dict(kind="ABORT", xid=700, end=8)])
+        for changes, found in (({}, set()), (dict(reason="LINEAGE"), {"reason-differs"}),
+                               (self.OTHER, {"other-backend"}), (dict(state="UNKNOWN"), {"state-differs"})):
+            with self.subTest(**changes):
+                self.assertEqual(found, self.judged(
+                    lambda results, request: audit.concurrent_case(results, 19001, "r1", request, 2),
+                    dict(response=dict(whole.envelope("TOPOLOGY_CHANGED", 4242, state="NOT_COMMITTED",
+                                                      reason="GENERATION"), token=None), phase="before_commit", at_ns=1,
+                         activity=[["active"]], before=dict(status="in progress"), after=aborted, promoted_rows=[],
+                         target=dict(rows=[]), trace=whole.write_steps("r1", 700, 3), backend=4242), **changes))
+
+
+class OwnershipTests(unittest.TestCase):
+    """Two requests that wanted one session at a time, and the next one: the answer of each is judged."""
+
+    BUSY = dict(whole.unopened("UNSUPPORTED", reason="LEASE_BUSY"), trace=[], backend=None, token=None)
+    STATES = dict(read=None, capture="NOT_STARTED")
+    COMMON, CHILD = (SimpleNamespace(request=name, xid=700, token=whole.token(name, 700), end=whole.RECORD[1])
+                     for name in ("common", "child"))
+    # The one change in each answer that shows whether anything has judged it.
+    CHANGES = dict(first=(dict(incarnation=dict(whole.home(4242), pid=4243)), "other-backend"),
+                   contender=(dict(reason="SESSION_BUSY"), "no-cycle"))
+    CHANGES["sequential"] = CHANGES["first"]
+
+    def proof(self, request):
+        """What the writer shows of a committed write."""
+        start, end = whole.RECORD
+        return dict(token=whole.token(request, 700), status="committed", flush=end, history=dict(tli=1, forks=[]),
+                    rows=[[request, f"op-{request}", "700"]], system=whole.SYSTEM, database=whole.DATABASE,
+                    record=dict(outcome="VERIFIED", observed=dict(
+                        start=start, end=end, xid=700, kind="COMMIT", manager="Transaction",
+                        commit_time_us=whole.COMMIT_TIME_US)))
+
+    def answer(self, request, snapshot=None, **answered):
+        """The answer of a write, or of a read with this snapshot."""
+        steps, state = ((whole.write_steps(request, 700), "COMMITTED") if snapshot is None else
+                        (whole.compared(4242) + whole.released(4242, snapshot), None))
+        return dict(whole.envelope("EXACT" if snapshot is None else "SATISFIED", 4242, state=state), backend=4242,
+                    trace=steps, **answered)
+
+    def receipts(self, kind):
+        if kind == "capture":
+            answers = {name: self.answer(request, token=whole.token(request, 700))
+                       for name, request in (("first", "overlap-outer"), ("sequential", "sequential"))}
+            shown = dict(outer=self.proof("overlap-outer"), next=self.proof("sequential"), inner_rows=[])
+        else:
+            answers = {name: self.answer(anchor.request, dict(phase="snapshot", receipts={}),
+                                         receipt=audit.snapshot_receipt(anchor))
+                       for name, anchor in (("first", self.COMMON), ("sequential", self.CHILD))}
+            shown = {}
+        answers["contender"] = dict(self.BUSY, receipt=None, state=self.STATES[kind])
+        return answers, lambda results: audit.ownership_case(results, 19001, kind, dict(
+            shown, start_ns=1, finished_ns=9, first=answers["first"], sequential=answers["sequential"], overlaps=[dict(
+                start_ns=2, end_ns=3, traces_before=0, traces_after=0, response=answers["contender"],
+                target=dict(replay=whole.RECORD[1], at_ns=4))]), self.COMMON, self.CHILD)
+
+    def rows(self, kind):
+        overlap = dict(start_ns=2, end_ns=3, traces_before=0, traces_after=0)
+        contender = dict(self.BUSY, rows=None, has_dependency=False, state=self.STATES[kind])
+        if kind == "capture":
+            answers = dict(first=self.answer("app-outer", token=whole.token("app-outer", 700)), contender=contender)
+            contender.update(overlap)
+            answers["first"].update(start_ns=1, finished_ns=9, overlaps=[contender], outer=[[1500, 70]], inner=[],
+                                    record=self.proof("app-outer")["record"])
+            recorded = answers["first"]
+        else:
+            answers = {name: self.answer("r", dict(phase="application_snapshot", rows=[]), rows=rows)
+                       for name, rows in (("first", [[400, 50]]), ("sequential", [[1400, 60]]))}
+            answers["contender"] = contender
+            recorded = dict(answers, start_ns=1, finished_ns=9, overlaps=[dict(
+                overlap, response=contender, target=dict(completed=dict(end=whole.RECORD[1])))])
+        return answers, lambda results: audit.application_ownership_case(
+            results, 19001, kind, recorded, dict(common=self.COMMON, horizon=self.CHILD))
+
+    def test_each_answer_is_judged(self):
+        for build in (self.receipts, self.rows):
+            for kind in ("read", "capture"):
+                for name in (None, *build(kind)[0]):
+                    answers, judge = build(kind)
+                    changes, finding = self.CHANGES.get(name, ({}, None))
+                    answers.get(name, {}).update(changes)
+                    results = Results()
+                    judge(results)
+                    with self.subTest(caller=build.__name__, kind=kind, changed=name):
+                        found = {(one["case"].rpartition("-")[2], one["finding"]) for one in results.disagreements}
+                        self.assertIn((name, finding), found) if name else self.assertEqual(set(), found)
+                        self.assertEqual({"UNSUPPORTED": 1}, dict(results.outcomes))
 
 
 class FaultTimingAuditTests(unittest.TestCase):

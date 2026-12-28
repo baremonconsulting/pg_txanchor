@@ -66,6 +66,11 @@ def not_written(outcome, state, **changes):
     return written(outcome, state, 0, **dict(dict(core=None, binding=None, incarnation=None), **changes))
 
 
+def moved_token(by):
+    """The token of the same write with a COMMIT record that lies `by` bytes further on."""
+    return whole.token("r-1", XID, [position + by for position in whole.RECORD])
+
+
 def step(name, **changes):
     return whole.write_step(name, "r-1", XID, **changes)
 
@@ -203,6 +208,11 @@ class ReadTests(unittest.TestCase):
                     with self.subTest(outcome=row["outcome"], ending=ending["phase"], at=at):
                         self.assertEqual(["steps-differ"], codes(of_read(
                             dict(row, trace=whole[:at] + [ending] + whole[at:]))))
+        error, defect = dict(phase="read_error", sqlstate="XX000"), dict(phase="internal_error", error="ValueError")
+        for endings, expected in (([error], []), ([defect], []), ([error, defect], ["steps-differ"]),
+                                  ([defect, error], ["steps-differ"]), ([defect, defect], ["steps-differ"])):
+            with self.subTest(endings=[ending["phase"] for ending in endings]):
+                self.assertEqual(expected, codes(of_read(refused(UNKNOWN, trace=compared() + endings))))
 
     def test_a_cycle_goes_on_only_from_an_answer_that_lets_it(self):
         """Each step that compares something was the last one unless it found what the next step needs."""
@@ -487,6 +497,7 @@ class OwnWriteTests(unittest.TestCase):
                     ("two rows on the writer", read(caller), [effect(caller)] * 2, 700),
                     ("another value on the writer", read(caller), [dict(effect(caller), value=other)], 700),
                     ("another transaction", read(caller), [effect(caller)], 701),
+                    ("a row of another transaction", read(caller), [effect(caller, "701")], 700),
                     ("a dependency on another transaction", read(caller, token=TOKEN.replace(":700:", ":701:")),
                      [effect(caller)], 700),
                     ("a dependency of another request", read(caller, token=TOKEN[:-1] + "2"), [effect(caller)], 700),
@@ -670,7 +681,7 @@ class WriteTests(unittest.TestCase):
                                ("COMMIT_UNKNOWN", "UNKNOWN")):
             whole = written(outcome, state)
             for at, item in enumerate(whole["trace"]):
-                for changes in (dict(request="r-2"), dict(xid=701), dict(token=TOKEN.replace(":9:", ":8:"))):
+                for changes in (dict(request="r-2"), dict(xid=701), dict(token=moved_token(8))):
                     trace = list(whole["trace"])
                     trace[at] = dict(item, **{key: value for key, value in changes.items() if key in item})
                     with self.subTest(outcome=outcome, step=item["phase"], **changes):
@@ -723,6 +734,8 @@ class WriteTests(unittest.TestCase):
                 with self.subTest(ending=ending["phase"], after=taken):
                     self.assertEqual([], found) if taken == steps else None
                     self.assertTrue(taken == steps or found or ending is endings[0])
+        row = written("WRITE_FAILED", "NOT_COMMITTED")
+        self.assertEqual(["steps-differ"], codes(of_write(dict(row, trace=[*row["trace"], *endings[:1] * 2]), [])))
 
     def test_only_a_delivered_token_is_exact(self):
         self.assertIn("no-delivery", codes(of_write(written("EXACT", "COMMITTED", 5), [effect()])))

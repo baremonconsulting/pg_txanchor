@@ -233,6 +233,11 @@ class AuditTests(unittest.TestCase):
                 self.assertEqual(outcome, find(ev, case)["capture"]["outcome"])
                 self.assertFinding(ev, "state-untrue", case)
 
+    def test_a_run_that_recorded_no_effects_of_its_write(self):
+        ev = evidence()
+        find(ev, "e-wait-timeout")["server"]["effects"] = None
+        self.assertFinding(ev, "state-untrue", "e-wait-timeout")
+
     def test_a_blocked_write_that_says_it_never_started(self):
         ev = evidence()
         find(ev, "b-write-blocked")["capture"]["state"] = "NOT_STARTED"

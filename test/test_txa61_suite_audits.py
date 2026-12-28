@@ -25,8 +25,8 @@ class DirectAuditTests(unittest.TestCase):
 
     HOME = whole.home(4242)
 
-    def verdicts(self, case="T36-replace-snapshot", outcome="TOPOLOGY_CHANGED", **changes):
-        """The session was replaced once the row had been read."""
+    def verdicts(self, case="T36-replace-snapshot", outcome="TOPOLOGY_CHANGED", recorded=None, **changes):
+        """The session was replaced once the row had been read.  `recorded` is what the case says about it."""
         row = whole.envelope(outcome, 4242, case=case, request="dependency", token=TOKEN, expected=outcome,
                              expected_receipt=None, isolation="read committed", policy_before=[1], policy_after=[1],
                              receipt=None, reason="CONNECTION")
@@ -39,11 +39,16 @@ class DirectAuditTests(unittest.TestCase):
             traces = dict(case=case, backend=4242, events=events[1:] if unbound else events)
             for name, record in (("reads", row), ("traces", traces)):
                 (Path(path) / f"{name}.jsonl").write_text(json.dumps(record) + "\n")
-            _, _, verdicts = direct.audit_reads(Path(path), {case: outcome}, {case: {}})
+            _, _, verdicts = direct.audit_reads(Path(path), {case: outcome}, {
+                case: recorded or dict(outcome=outcome, request="dependency")})
         return {name: count for name, count in verdicts.items() if count}
 
     def test_a_refusal_of_the_cycle_has_no_finding(self):
         self.assertEqual({}, self.verdicts())
+
+    def test_a_case_that_names_another_answer_than_its_read_got_fails(self):
+        with self.assertRaisesRegex(RuntimeError, "T36-replace-snapshot: recorded"):
+            self.verdicts(recorded=dict(outcome="SATISFIED", request="dependency"))
 
     def test_a_refusal_by_the_check_of_the_receipt_alone_is_counted(self):
         # Without this counter the case would pass: its outcome is the required one.

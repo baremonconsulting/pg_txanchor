@@ -302,12 +302,20 @@ class DeadlineAuditTests(unittest.TestCase):
 
     def test_a_read_that_had_a_session_was_not_turned_away_before_its_cycle(self):
         """Without its decision, its steps and its backend, such a read looks like one that never had any."""
-        for outcome, reason in (("REJECTED", "READ_QUEUE"), ("TIMEOUT", "READ_QUEUE"), ("TIMEOUT", "DEADLINE")):
+        for outcome, reason, found in (("REJECTED", "READ_QUEUE", "no-cycle"), ("TIMEOUT", "READ_QUEUE", "no-cycle"),
+                                       ("TIMEOUT", "CONNECTION", "no-cycle"), ("TIMEOUT", "DEADLINE", "early-timeout")):
             evidence = simulate_deadline(D_PAUSED)
             record = next(r for r in evidence["records"] if r["outcome"] == "SATISFIED")
             record.update(whole.unopened(outcome, reason=reason), value=None, read_trace=[])
             with self.subTest(outcome=outcome, reason=reason):
-                self.assert_finds(evidence, "no-cycle", "check_core")
+                self.assert_finds(evidence, found, "check_core")
+
+    def test_a_deadline_can_pass_between_the_opening_of_a_session_and_its_cycle(self):
+        evidence = simulate_deadline(D_PAUSED)
+        record = next(r for r in evidence["records"] if r["outcome"] == "TIMEOUT" and "reader_pid" in r)
+        record.update(whole.unopened("TIMEOUT", reason="DEADLINE"), value=None, read_trace=[],
+                      finished=record["deadline_at"])
+        self.assertFalse({"no-cycle", "early-timeout"} & set(self.findings(evidence)))
 
     def test_a_wait_that_ignored_the_deadline(self):
         evidence = simulate_deadline(D_PAUSED)

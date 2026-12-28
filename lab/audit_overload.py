@@ -159,11 +159,12 @@ class Arm:
         return self.arm.get("admission") == "client"
 
     def early(self, record):
-        """What a read can get before its cycle.  One that has a session has a cycle.  The client turns a read
-        away when its queue is full or takes too long, and then its gate did not let it in, or when the time
-        that is left is not enough for a cycle.  Without a gate the server may have no connection left for it."""
+        """What a read can get before its cycle.  One that has a session has a cycle, unless its time ends
+        between the two.  The client turns a read away when its queue is full or takes too long, and then its
+        gate did not let it in, or when the time that is left is not enough for a cycle.  Without a gate the
+        server may have no connection left for it."""
         if "reader_pid" in record:
-            return set()
+            return {"TIMEOUT:DEADLINE"} if self.deadline else set()
         if not self.deadline:
             return {"AUTHORITY_UNKNOWN:CONNECTION"} if self.arm["name"] == "no-gate" else set()
         if record.get("gate") in ("rejected", "expired"):

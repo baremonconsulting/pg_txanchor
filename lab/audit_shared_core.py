@@ -416,10 +416,11 @@ def complete(found, expected, kind):
           f"{sorted([item for item in count if item not in expected or count[item] > 1])}")
 
 
-def load(path, source_hash, kinds):
+def load(path, source_hash, kinds, binaries):
     build, = rows(path, "build")
     check(build["version"] == "postgres (PostgreSQL) 19.0" and build["mode"] == "stock", f"{path.name}: other server")
     check(build["source_manifest_sha256"] == source_hash, f"{path.name}: evidence of another source")
+    binaries.add((build["postgres_sha256"], build["extension_sha256"]))
     logs = {file.stem: required_bytes(file) for file in path.glob("*.log")}
     return {kind: [Case(logs, row) for row in rows(path, kind)] for kind in kinds}
 
@@ -437,8 +438,10 @@ def audit(root, manifest):
     result = read_json(root / "result.json")
     need(result["result"] == "COMPLETE" and result["parts"] == ["sessions", "topology"], "the run is not complete")
     check(result["source_manifest_sha256"] == source_hash, "evidence of another source")
-    sessions = load(root / "sessions", source_hash, ("core-writes", "core-reads", "core-sessions", "core-unproved"))
-    topology = load(root / "topology", source_hash, ("core-topology",))["core-topology"]
+    binaries = set()
+    sessions = load(root / "sessions", source_hash,
+                    ("core-writes", "core-reads", "core-sessions", "core-unproved"), binaries)
+    topology = load(root / "topology", source_hash, ("core-topology",), binaries)["core-topology"]
     writes, reads = sessions["core-writes"], sessions["core-reads"]
     witnesses = {(name, caller) for caller in plan.CALLERS for name in plan.witness_cases(caller)}
     planned = {(name, caller) for caller in plan.CALLERS for name in plan.write_cases(caller)}
@@ -479,6 +482,8 @@ def audit(root, manifest):
     unknown = [case.row for case in writes if case.row["state"] == "UNKNOWN"]
     return dict(
         result="FAIL" if findings else "PASS", findings=findings, source_manifest_sha256=source_hash,
+        binaries=[dict(postgres_sha256=postgres, extension_sha256=extension)
+                  for postgres, extension in sorted(binaries)],
         writes=dict(Counter(case.row["outcome"] for case in writes)),
         reads=dict(Counter(case.row["outcome"] for case in reads)),
         topology=dict(Counter(case.row["outcome"] for case in topology)),

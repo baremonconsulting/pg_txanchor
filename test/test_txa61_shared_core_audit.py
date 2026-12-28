@@ -526,6 +526,7 @@ class WholeRun(unittest.TestCase):
             self.add("topology", "core-topology", witness, cascade=reads)
         for name in ("sessions", "topology"):
             self.parts[name]["rows"]["build"] = [dict(version="postgres (PostgreSQL) 19.0", mode="stock",
+                                                      postgres_sha256="a" * 64, extension_sha256="b" * 64,
                                                       source_manifest_sha256=self.hash)]
         self.result = dict(result="COMPLETE", parts=["sessions", "topology"], source_manifest_sha256=self.hash)
 
@@ -560,6 +561,7 @@ class WholeRun(unittest.TestCase):
                          {(name, caller) for caller in plan.CALLERS
                           for name in ("witness-other-commits", plan.EQUAL_HISTORY)})
         self.assertEqual((report["untrue_results"], report["core_disagreements"]), (0, 0))
+        self.assertEqual(report["binaries"], [dict(postgres_sha256="a" * 64, extension_sha256="b" * 64)])
 
     def test_a_missing_case_is_no_proof(self):
         for part, kind in (("sessions", "core-writes"), ("sessions", "core-reads"), ("sessions", "core-sessions"),

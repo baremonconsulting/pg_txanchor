@@ -454,7 +454,7 @@ class NegotiationWorkflowTests(unittest.TestCase):
         runs = int(re.search(r"RUNS=\$\{TXA3_RUNS:-([0-9]+)\}", lineage).group(1))
         others.update(range(txa3, txa3 + runs * per_seed))
         others.update(range(15491, 15491 + 100))
-        self.assertEqual(3, len(re.findall(r"--port ([0-9]+)", self.ci)) - 1)
+        self.assertEqual(4, len(re.findall(r"--port ([0-9]+)", self.ci)) - 1)
         self.assertFalse(block & others, sorted(block & others))
         self.assertTrue(max(block) < 32768)
 

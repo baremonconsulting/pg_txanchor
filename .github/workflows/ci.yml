@@ -58,6 +58,8 @@ jobs:
           echo "TXA60_ROOT=$RUNNER_TEMP/txa60-checks" >> "$GITHUB_ENV"
           echo "TXA60_PREVIOUS_SRC=$RUNNER_TEMP/txa60-previous-source" >> "$GITHUB_ENV"
           echo "TXA60_PREVIOUS_PREFIX=$RUNNER_TEMP/txa60-previous-prefix" >> "$GITHUB_ENV"
+          echo "TXA61_ROOT=$RUNNER_TEMP/txa61-checks" >> "$GITHUB_ENV"
+          echo "TXA61_MANIFEST=$RUNNER_TEMP/txa61-source.sha256" >> "$GITHUB_ENV"
           echo "TXA_REPOSITORY_ROOT=$RUNNER_TEMP/txa-repository-verification" >> "$GITHUB_ENV"
           echo "UNQUALIFIED_SRC=$RUNNER_TEMP/postgresql-19-1" >> "$GITHUB_ENV"
           echo "UNQUALIFIED_BUILD=$RUNNER_TEMP/postgresql-19-1-build" >> "$GITHUB_ENV"
@@ -353,4 +355,31 @@ jobs:
             ${{ env.TXA60_ROOT }}/*.jsonl
             ${{ env.TXA60_ROOT }}/*.log
             ${{ env.TXA60_ROOT }}/result.json
+          if-no-files-found: error
+
+      - name: Check both callers of the protected cycle against replaced sessions and backends
+        id: txa61_checks
+        shell: bash
+        run: |
+          git ls-files -z | xargs -0 sha256sum > "$TXA61_MANIFEST"
+          PG_CONFIG="$PG_PREFIX/bin/pg_config" python3 -B lab/verify_shared_core.py \
+            --root "$TXA61_ROOT" --port 16500 --source-manifest "$TXA61_MANIFEST"
+          python3 -B lab/audit_shared_core.py --root "$TXA61_ROOT" \
+            --source-manifest "$TXA61_MANIFEST" > "$TXA61_ROOT/audit.json"
+
+      - name: Scan server logs after the TXA-61 checks
+        if: always() && steps.txa61_checks.outcome != 'skipped'
+        run: |
+          python3 lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json \
+            --pg-ref "$PG_TAG" --label "TXA-61 checks" "$TXA61_ROOT"
+
+      - name: Upload the TXA-61 check evidence
+        if: always() && steps.txa61_checks.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pg-txanchor-txa61-evidence${{ matrix.artifact_suffix }}
+          path: |
+            ${{ env.TXA61_ROOT }}/*/*.jsonl
+            ${{ env.TXA61_ROOT }}/*/*.log
+            ${{ env.TXA61_ROOT }}/*.json
           if-no-files-found: error

@@ -284,17 +284,31 @@ def qualify_runtime(source, private, public, env, port, source_hash, postgres_ha
     return digest(directory / "runtime-result.jsonl")
 
 
+def audited_inputs(result, source_hash, hashes):
+    """Whether an audit judged evidence of this source and of these binaries, and of no others."""
+    return (result["source_manifest_sha256"] == source_hash and
+            result["binaries"] == [dict(postgres_sha256=hashes["postgres"],
+                                        extension_sha256=hashes["pg_txanchor.so"])])
+
+
 def lineage_summary(result, source_hash, hashes):
     """Check what the issuing-lineage audit proved and return its public summary."""
-    if (result["source_manifest_sha256"] != source_hash or result["step"] != QUALIFICATION or
-            result["seeds"] != list(LINEAGE_SEEDS) or
-            result["binaries"] != [dict(postgres_sha256=hashes["postgres"],
-                                        extension_sha256=hashes["pg_txanchor.so"])] or
+    if (not audited_inputs(result, source_hash, hashes) or result["step"] != QUALIFICATION or
+            result["seeds"] != list(LINEAGE_SEEDS) or set(result["callers"]) != {"application", "receipt"} or
             result["false_satisfied"] or result["false_diverged"] or result["eligible_refusals"] or
             result["not_as_required"] or not result["satisfied"] or not result["refused"]):
         raise RuntimeError("issuing lineage audit did not prove the requested inputs and outcomes")
     # Per-read observations remain with the private qualification.
     return {name: value for name, value in result.items() if name != "groups"}
+
+
+def core_summary(result, source_hash, hashes):
+    """Check what the shared-core audit proved and return its report, which names no input but these."""
+    if (not audited_inputs(result, source_hash, hashes) or result["findings"] or result["untrue_results"] or
+            result["core_disagreements"] or not result["writes"].get("EXACT") or
+            not result["reads"].get("SATISFIED")):
+        raise RuntimeError("shared core audit did not prove the requested inputs and outcomes")
+    return result
 
 
 def qualification(args, private, public, manifest, report):
@@ -563,28 +577,31 @@ def qualification(args, private, public, manifest, report):
 
     phase("fault-timing-audit", fault_audit)
 
-    def issuing_lineage():
+    def observed_suite(name, script, options):
+        """A suite that says itself whether its observations are complete."""
         try:
-            suite("issuing-lineage", "verify_issuing_lineage", [
-                *[option for seed in LINEAGE_SEEDS for option in ("--seed", str(seed))], *source_option])
+            suite(name, script, options)
         except subprocess.CalledProcessError as error:
-            path = tests / "issuing-lineage/result.json"
+            path = tests / name / "result.json"
             if error.returncode == 2 and path.is_file() and json.loads(path.read_text())["result"] == "BLOCKED":
-                raise QualificationBlocked("issuing lineage has incomplete observations") from error
+                raise QualificationBlocked(f"{name} has incomplete observations") from error
             raise
 
-    phase("issuing-lineage", issuing_lineage)
+    def observed_audit(name, script, summary, target):
+        path = private / f"{name}-audit.json"
+        result = run_audit(private / f"{name}-audit.log", [
+            sys.executable, "-B", script, "--root", tests / name, *source_option],
+            cwd=stock, env=stock_env, stdout=path)
+        write_json(target, summary(result, source_hash, manifest["builds"]["stock"]["sha256"]))
+        report["audit_sha256"][name] = digest(path)
 
-    def issuing_lineage_audit():
-        path = private / "issuing-lineage-audit.json"
-        result = run_audit(private / "issuing-lineage-audit.log", [
-            sys.executable, "-B", "lab/audit_issuing_lineage.py", "--root", tests / "issuing-lineage",
-            *source_option], cwd=stock, env=stock_env, stdout=path)
-        write_json(public / "issuing-lineage-audit.json",
-                   lineage_summary(result, source_hash, manifest["builds"]["stock"]["sha256"]))
-        report["audit_sha256"]["issuing-lineage"] = digest(path)
-
-    phase("issuing-lineage-audit", issuing_lineage_audit)
+    phase("issuing-lineage", lambda: observed_suite("issuing-lineage", "verify_issuing_lineage", [
+        *[option for seed in LINEAGE_SEEDS for option in ("--seed", str(seed))], *source_option]))
+    phase("issuing-lineage-audit", lambda: observed_audit(
+        "issuing-lineage", "lab/audit_issuing_lineage.py", lineage_summary, public / "issuing-lineage-audit.json"))
+    phase("shared-core", lambda: observed_suite("shared-core", "verify_shared_core", source_option))
+    phase("shared-core-audit", lambda: observed_audit(
+        "shared-core", "lab/audit_shared_core.py", core_summary, public / "shared-core-audit.json"))
 
     def model(name, script, filename):
         run(private / f"{name}.log", [sys.executable, "-B", f"lab/{script}.py",

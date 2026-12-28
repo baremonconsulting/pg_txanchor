@@ -155,7 +155,8 @@ EXTENDED = {"extended-protocol": ExtendedFirstClient, "shared-preload-extended":
 
 
 class SharedCoreFixture(ApplicationFixture):
-    """Servers that log every statement, and that accept connections without TLS from the relay only."""
+    """Servers that log every statement of the cases, and that accept connections without TLS from the
+    relay only."""
 
     def __init__(self, *args, **options):
         super().__init__(*args, **options)
@@ -166,8 +167,15 @@ class SharedCoreFixture(ApplicationFixture):
         if RELAY_RULE not in rules.read_text():
             with rules.open("a") as stream:
                 stream.write(RELAY_RULE)
-        configure(node.data, log_statement="all", log_connections="on")
+        configure(node.data, log_connections="on")
         super().start(node)
+
+    def init_writer(self, name):
+        node = super().init_writer(name)
+        # The statements that create the logins carry their passwords, so the log begins after them.
+        # The standbys inherit the setting with the base backup.
+        self.reload(node, log_statement="all")
+        return node
 
     def close(self):
         try:

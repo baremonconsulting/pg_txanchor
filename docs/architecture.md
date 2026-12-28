@@ -48,6 +48,17 @@ The reference client opens and authenticates its own connections to operator-pro
 
 For a read that needs to wait, use autocommit for the preliminary checks and the top-level `WAIT`, or end the client-owned preliminary transaction and issue the wait outside a transaction block on the same backend. A driver that starts transactions implicitly must account for this boundary. Choose a positive timeout that remains non-zero after rounding and inspect the returned status. Handle cancellation and errors as failures of that attempt. Recheck role, completed replay, history and operator-declared authority before taking the protected snapshot. Keep the result private until the post-read check confirms that replay through the latest started record still belongs to the authoritative prefix. [PostgreSQL 19 WAIT](https://www.postgresql.org/docs/19/sql-wait.html) · [Consistency contract](consistency-contract.md)
 
+### Shared protected cycle
+
+One module of the reference client holds the write sequence, the read sequence and every decision. Each caller registers its statements and reaches a backend only through that cycle. The parts around it have narrow interfaces, taken from the implementations that exist:
+
+- **Backend lease.** One verified backend for one cycle. It supplies evidence and carries statements. The cycle decides whether the backend is ready, whether its node is proved and is still the declared one, whether an answer comes from the leased backend, whether the generation of the declaration is still the same and whether the adapter may serve the operation.
+- **Transport adapter.** It knows how a statement travels and where it runs. It names how the node of the target was proved before the first statement, and it knows whether the backend can have changed. The cycle accepts only the kinds of proof that it knows. The cycle does not know a driver, an address, a certificate, the text of a statement or the placement of a transaction. Only the direct adapter exists.
+- **Topology provider.** It names the writer, the readers, the node of each target, the history, the lineage incarnations and the generation that all of this belongs to. Only the operator's declaration exists.
+- **Bounds.** The deadline, the queue, the connection bound, the counters and the timeout record are outside the cycle. They can end a request and never decide `SATISFIED` or `EXACT`.
+
+Beside true evidence, an adapter has two duties that the cycle cannot check. It takes the snapshot of the registered read after the cycle has asked for the read, and it hands out a backend with no transaction open except one that belongs to the lease. An adapter also has to name evidence that `arm`, the write, `COMMIT` and the delivery of the token ran on the leased backend; the cycle starts no write without it. For the direct adapter this evidence is the authenticated connection on which the incarnation was read. A comparison of answers alone does not replace it: a write that reaches a backend without a transaction commits on its own, and if its answer is then lost nothing shows it. [Rules, suite and limitation witnesses](../lab/README.md#validate-txa-61)
+
 ## Database privileges
 
 Start with the non-trusted, non-relocatable `pg_txanchor` extension in schema `txanchor`. Revoke PUBLIC execution on restricted functions. Grant the supported client interface to a designated NOLOGIN role and full diagnostics to a separate administrator role. PostgreSQL reserves the `pg_` prefix for schema and role names, so provision the designated roles under another prefix. Keep authority settings privileged, use qualified references and keep the application role independent of `pg_read_all_stats`. If a function needs SECURITY DEFINER, record why, set `search_path` to trusted schemas and keep privileges narrow. Keep sensitive payloads out of tokens and diagnostics. [Technical acceptance cases](validation.md#technical-test-matrix)
@@ -55,11 +66,15 @@ Start with the non-trusted, non-relocatable `pg_txanchor` extension in schema `t
 The 0.5.0 candidate uses caller privileges for the validator and the diagnostics.
 The validator gets paired replay positions from the PG19 recovery APIs and reads
 only the current timeline's bounded, normalized history. Grant the
-`txanchor_client` role EXECUTE on the validator to obtain this evidence.
+`txanchor_client` and `txanchor_reader` roles EXECUTE on the validator to obtain
+this evidence.
 The separate `txanchor_diagnostics` role grants access to `txanchor.history()`.
 
 `txanchor.capture_write` uses SECURITY DEFINER so the reference writer can insert
 one verified synthetic receipt into the extension-owned table. It qualifies the
-target relation and pins `search_path` to `pg_catalog, pg_temp`. The client role
-gets SELECT on the three receipt columns needed for the protected read.
-Grant application DML privileges separately. [Role setup](../lab/README.md#direct-read-candidate)
+target relation and pins `search_path` to `pg_catalog, pg_temp`. The reader role
+gets SELECT on the three receipt columns needed for the protected read, and it
+holds no function of the write protocol: the reference client asks for this in
+every read cycle and refuses a reader that does. The check answers for the
+current role and what it inherits, not for every way in which a login can write.
+Grant application DML privileges separately. [Role setup and the limits of the check](../lab/README.md#direct-read-candidate)

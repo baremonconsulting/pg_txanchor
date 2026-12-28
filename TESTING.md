@@ -110,6 +110,7 @@ Run them in this order, with the environment from the lab guide.
 | Paths of the API call check through its remembered results, and a lock on `pg_depend`, on its own writer | `python3 lab/verify_call_cache.py --root "$LAB_ROOT/call-cache" --port 16340` |
 | History digest of timeline 2 across a promotion and changes of the history file, and when `arm` reads the file, on its own writer and standby | `python3 lab/verify_history_cache.py --root "$LAB_ROOT/history-cache" --port 16300` |
 | Contract negotiation on mixed upgrade states, library loads, backend incarnations and the durability case, on its own clusters. `--old-pg-config` names the `pg_config` of an installation with the previous version of the extension; without it the two cases with the previous library are reported as not run | `python3 -B lab/verify_negotiation.py --root "$LAB_ROOT/negotiation" --port 16400 --old-pg-config "$PREVIOUS_PG_CONFIG"` |
+| Both workloads of the reference client against replaced sessions and backends, library loads and promotions of a cascading standby's upstream, on their own clusters, and the audit of the run. `$MANIFEST` is the output of `git ls-files -z \| xargs -0 sha256sum` | `python3 -B lab/verify_shared_core.py --root "$LAB_ROOT/shared-core" --port 16500 --source-manifest "$MANIFEST"`, then `python3 -B lab/audit_shared_core.py --root "$LAB_ROOT/shared-core" --source-manifest "$MANIFEST"` |
 | Server log scan, after each matrix | `python3 lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json --pg-ref REL_19_0 "$LAB_ROOT"` |
 
 CI runs both capture checks with `CLIENTS=32 TRANSACTIONS_PER_CLIENT=313`. The lineage matrix attaches GDB to the lab's own server processes, and the minor-release check can do so. For the negotiation check, CI installs the previous version of the extension into a copy of the PostgreSQL installation. The case of that check with a failed random draw needs a server and a library built with injection points and does not run in CI. The lab guide and the [lineage lab](lab/TXA-3.md) describe the environment variables.
@@ -143,7 +144,8 @@ The [same entry point](lab/verify_direct_profile.py)
 runs the qualification locally, including an assertion-free production build,
 the separate replay-barrier build, the direct-protocol and candidate suites,
 the bounded application-table proof, the audited 20-seed matrix, the runtime
-suite, the issuing-lineage suite with its audit and both TLC models. It records the exact
+suite, the issuing-lineage and the shared-cycle suite with their audits, and
+both TLC models. It records the exact
 source and binary identities and produces a checksummed evidence report.
 Run the complete qualification on technical publication candidates.
 See the [qualification command](lab/README.md#qualify-the-direct-profile).
@@ -159,15 +161,17 @@ The individual suites used by the entry point remain available:
 | Application-table proof (TXA-23), stock and replay barrier | `lab/verify_application_profile.py` | The same pinned stock and replay-barrier builds |
 | Independent audit of the application-table proof | `lab/audit_application_profile.py` | — |
 | Bounded application-table TLA+ model | `lab/verify_application_model.py` | TLA+ tools v1.7.4 and Java 17 |
-| Issuing lineage of an application dependency (TXA-59), then its independent audit | `lab/verify_issuing_lineage.py`, then `lab/audit_issuing_lineage.py` | The pinned stock build |
+| Issuing lineage of a dependency of either workload (TXA-59), then its independent audit | `lab/verify_issuing_lineage.py`, then `lab/audit_issuing_lineage.py` | The pinned stock build |
+| Shared protected cycle of both workloads (TXA-61), then its independent audit | `lab/verify_shared_core.py`, then `lab/audit_shared_core.py` | The pinned stock build |
 | Seeded candidate matrix | `lab/verify_candidate_matrix.py`, then `lab/audit_candidate_matrix.py` | GDB |
 | Runtime under load | `lab/verify_candidate_runtime.py` | A build without assertions, with `pg_walinspect` and `pgbench` |
 | Bounded TLA+ model | `lab/verify_model.py` | TLA+ tools v1.7.4 and Java 17 |
 | Optional target WAL verification | `lab/verify_record_verification.py` | — |
 
 The lab guide gives the commands, including the scope and limitations of the
-[application-table proof](lab/README.md#validate-txa-23) and of the
-[issuing-lineage suite](lab/README.md#validate-txa-59). The exact commands of
+[application-table proof](lab/README.md#validate-txa-23), of the
+[issuing-lineage suite](lab/README.md#validate-txa-59) and of the
+[shared-cycle suite](lab/README.md#validate-txa-61). The exact commands of
 the earlier recorded runs are in the evidence [TXA-4](evidence/TXA-4/result.md)
 and [TXA-7](evidence/TXA-7/result.md).
 

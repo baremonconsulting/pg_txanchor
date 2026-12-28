@@ -4,10 +4,10 @@ A group builds two writers with one history: two promotions from one base
 at the same record, or a writer and its copy restored on the same timeline.
 One group has a single history instead, which a planned switchover continues.
 The group then follows its seeded schedule.  Every read goes through the
-application profile with the fixture's single client object, and its outcome
-is recorded as it comes: the group expects none.  What each node holds for
-the dependency is observed from its WAL and its heap after the read, for the
-audit to decide.
+fixture's single client object, of the application profile or of the receipt
+client, and its outcome is recorded as it comes: the group expects none.  What
+each node holds for the dependency is observed from its WAL and its heap after
+the read, for the audit to decide.
 
 The fixture is the operator: it gives every branch the lineage incarnation
 that the declaration carries.  Three groups run with an operator who breaks
@@ -24,10 +24,11 @@ from threading import Event
 import psycopg2
 
 from capture_oracle import FLUSH_SQL, lsn, need_oracle, query, value
-from direct_authority import Refusal
-from issuing_lineage_schedule import PRELOADED, derived_incarnation, kept_behind, plan
+from direct_fixture import not_opened
+from issuing_lineage_schedule import APPLICATION, PRELOADED, derived_incarnation, kept_behind, plan
 from lineage import history_bytes, parse_exact_token
 from lineage_lab import SEGMENT, advance, observe
+from outcomes import Refusal
 from record_verification import record_verified
 from verify_application_profile import read_case, sample
 
@@ -161,7 +162,7 @@ def unopened(fixture, writer, reader, entry, dependency, wait_ms):
         with fixture.app_client.open(reader.name):
             raise RuntimeError(f"{entry['case']}: a session was opened on a node that is not designated")
     except Refusal as refusal:
-        outcome = refusal.outcome
+        refused = not_opened(refusal)
     finished = time.monotonic_ns()
     fixture.evidence.save("app-reads", dict(
         case=entry["case"], token=dependency.token, request=entry["request"], key=entry["key"], expected=None,
@@ -169,7 +170,8 @@ def unopened(fixture, writer, reader, entry, dependency, wait_ms):
         authority=dict(writer=writer.name), policy_before=revision,
         policy_after=client.authority_file.load().revision,
         observations=dict(initial=position, final=sample(reader)), record_checks={}, events=[],
-        dials=[dials, len(client.dials)], started_ns=started, finished_ns=finished, outcome=outcome, rows=None))
+        dials=[dials, len(client.dials)], started_ns=started, finished_ns=finished, rows=None, revision=None,
+        validity=None, **refused))
 
 
 @contextmanager
@@ -397,8 +399,8 @@ SCENARIOS = {"siblings": siblings, "siblings-repeated": siblings, "siblings-deri
              "restore": restore, "restore-unchanged": restore, "switchover": switchover}
 
 
-def run(fixture, step, group, seed):
+def run(fixture, step, group, seed, caller=APPLICATION):
     """Record the seeded schedule of a group, then run it."""
-    schedule = plan(step, group, seed)
+    schedule = plan(step, group, seed, caller)
     fixture.evidence.save("schedule", dict(step=step, group=group, seed=seed, plan=schedule))
     SCENARIOS[group](fixture, schedule)

@@ -1,5 +1,8 @@
 """TXA-57, cases O1-D and O3-D: the end-to-end deadline of the reference client.
 
+One run takes every case through one caller of the client, the receipt workload or the
+application profile (callers.py); "the table" below is the table that this caller writes.
+
 Laboratory only.  A writer with one synchronous standby ("sync") and one asynchronous
 standby that serves the protected reads ("reader").  The client reaches the writer
 through a loopback relay (replication_relay.py) that the declaration names as the
@@ -13,7 +16,7 @@ passes it to every session of the request (PLAN in audit_deadline.py):
      wait for it: the server's WARNING, EXACT with expired; the read of the same
      request is TIMEOUT; after the standby returns, a read with a fresh deadline is
      SATISFIED;
-  b  the lab holds a SHARE lock on txanchor.capture_receipts, so the armed write waits;
+  b  the lab holds a SHARE lock on the table, so the armed write waits;
      the deadline cancels it before COMMIT: TIMEOUT, and nothing committed;
   c  the standby's WAL receiver is stopped and the relay cuts the connection while
      COMMIT waits: COMMIT_UNKNOWN before the deadline; the writer committed;
@@ -24,13 +27,13 @@ passes it to every session of the request (PLAN in audit_deadline.py):
      and the server's own timeout ends it: TIMEOUT with its TXA-28 record;
   f  as e with no reserve: the server's timeout and the deadline coincide, so either
      ends the read; TIMEOUT, never CANCELLED; a record only for the server's timeout;
-  g  after the capture the writer holds an ACCESS EXCLUSIVE lock on the receipt table
+  g  after the capture the writer holds an ACCESS EXCLUSIVE lock on the table
      and the standby replays it: the WAIT succeeds, the read's snapshot waits on the
      lock, and the client cancels it at the deadline: TIMEOUT, and no TXA-28 record.
 
 While a capture runs, a sampler on a lab connection keeps each change of the wait of the
 capture's backend.  After each case the lab keeps the COMMIT record of the write
-(pg_walinspect), its receipt on the writer and the client backends left.
+(pg_walinspect), its row on the writer and the client backends left.
 audit_deadline.py judges the evidence alone.
 """
 
@@ -43,15 +46,16 @@ from datetime import datetime, timezone
 import psycopg2.extensions
 
 from audit_deadline import HARD_GRACE_S, PLAN
+from callers import CALLERS, write
 from capture_boundaries import configure
-from capture_oracle import lsn_text, query, require, value
+from capture_oracle import query, require, value
 from direct_authority import Refusal
-from direct_client import HARD_GRACE_S as CLIENT_GRACE_S
-from direct_client import Deadline
-from direct_fixture import PROBE_USER, TracedClient, TracedSession
+from direct_fixture import TracedClient, TracedSession, commit_record, decided, not_opened
 from direct_timeout_cases import DIAG_USER, STREAM, TimeoutFixture
 from lineage import parse_exact_token, parse_lsn
 from replication_relay import Relay
+from request_bounds import HARD_GRACE_S as CLIENT_GRACE_S
+from request_bounds import Deadline
 import timeout_diagnostics
 import timeout_record
 
@@ -79,19 +83,9 @@ CLIENT_BACKENDS_SQL = """
     SELECT count(*) FROM pg_catalog.pg_stat_activity
     WHERE usename = ANY(%s) AND pid <> pg_catalog.pg_backend_pid()
 """
-RECEIPTS_SQL = "SELECT count(*) FROM txanchor.capture_receipts WHERE request_id = %s"
-COMMIT_SQL = """
-    SELECT start_lsn::text, end_lsn::text
-    FROM public.pg_get_wal_records_info(%s, pg_catalog.pg_current_wal_flush_lsn())
-    WHERE resource_manager = 'Transaction' AND record_type = 'COMMIT' AND xid = %s::xid
-"""
-LOCK_SQL = "LOCK TABLE txanchor.capture_receipts IN SHARE MODE"
-# Only an ACCESS EXCLUSIVE lock is written to WAL, and so replayed on the standby.
-EXCLUSIVE_SQL = "LOCK TABLE txanchor.capture_receipts IN ACCESS EXCLUSIVE MODE"
 STANDBY_LOCK_SQL = """
     SELECT EXISTS (SELECT FROM pg_catalog.pg_locks
-                   WHERE relation = 'txanchor.capture_receipts'::pg_catalog.regclass
-                     AND mode = 'AccessExclusiveLock' AND granted)
+                   WHERE relation = %s::pg_catalog.regclass AND mode = 'AccessExclusiveLock' AND granted)
 """
 
 
@@ -107,26 +101,19 @@ class CaseSession(TracedSession):
 
     hooks = None
 
-    def __init__(self, t0, *args, **kwargs):
-        self.t0 = t0
-        super().__init__(*args, **kwargs)
+    def __init__(self, client, *args):
+        self.t0 = client.t0
+        super().__init__(client, *args)
 
     def _phase(self, name, **details):
         if self.hooks and name in self.hooks:
             self.hooks.pop(name)()
         super()._phase(name, t=round(time.monotonic() - self.t0, 6), **details)
 
-    def _wait(self, end, timeout):
-        self._phase("wait_started", target=lsn_text(end), timeout_ms=timeout)
-        super()._wait(end, timeout)
-
 
 class CaseClient(TracedClient):
+    session_class = CaseSession
     t0 = 0.0
-
-    def _new_session(self, connection, endpoint, declaration, writer):
-        return CaseSession(self.t0, self.authority_file, connection, endpoint, declaration, writer,
-                           diagnostics=self.diagnostics)
 
 
 class WaitSampler(threading.Thread):
@@ -195,18 +182,16 @@ def topology(fixture):
     # The client's routes to the writer, the cancel's included, pass through the relay.
     fixture.declare(authority, writer, [reader], other={writer.name: dict(fixture.endpoint(writer), port=relay.port)})
     fixture.evidence.save("nodes", dict(role="client relay", port=relay.port, target=writer.port))
-    # One capture without a deadline proves the route through the relay before the cases.
-    token = fixture.capture("o1d-warmup")
-    fixture.evidence.save("nodes", dict(role="warm-up capture", request="o1d-warmup", token=token))
     return writer, sync, reader, relay
 
 
 class Lab:
-    def __init__(self, fixture, writer, sync, reader, relay):
+    def __init__(self, fixture, writer, sync, reader, relay, caller="receipt"):
         self.fixture = fixture
         self.evidence = fixture.evidence
         self.writer, self.sync, self.reader, self.relay = writer, sync, reader, relay
-        self.client = CaseClient(fixture.client.authority_file, user=PROBE_USER, passfile=fixture.passfile)
+        self.caller = CALLERS[caller](fixture, CaseClient)
+        self.client = self.caller.client
         self.records = (self.evidence.path / "records.jsonl").open("a", encoding="ascii")
         self.diagnostics = timeout_diagnostics.TimeoutDiagnostics(
             fixture.client.authority_file, user=DIAG_USER, passfile=fixture.diag_passfile,
@@ -247,7 +232,8 @@ class Lab:
         """The client backends left on the writer and the standby, after waiting for them to end."""
         stop = time.monotonic() + limit
         while True:
-            left = sum(value(conn, CLIENT_BACKENDS_SQL, [PROBE_USER, DIAG_USER]) for conn in (self.watch, self.control))
+            left = sum(value(conn, CLIENT_BACKENDS_SQL, [self.caller.user, self.caller.reader_user, DIAG_USER])
+                       for conn in (self.watch, self.control))
             if left == 0 or time.monotonic() >= stop:
                 return left
             time.sleep(0.05)
@@ -313,13 +299,15 @@ class Lab:
                 sampler.start()
                 session.hooks = dict(hooks or {})
                 try:
-                    result = session.capture(run["request"], f"op-{run['request']}")
+                    result = self.caller.capture(session, run["request"])
                 finally:
                     entry["finished"] = self.now()
                     entry["trace"] = list(session.trace)
-            entry.update(outcome=result.outcome, expired=result.expired, token=result.token)
+            self.captured = result
+            entry.update(decided(result), outcome=result.outcome, expired=result.expired,
+                         token=self.caller.token(result))
         except Refusal as error:
-            entry.update(outcome=error.outcome, expired=deadline.expired(), token=None)
+            entry.update(not_opened(error), expired=deadline.expired(), token=None)
             entry.setdefault("finished", self.now())
         finally:
             if sampler is not None:
@@ -330,23 +318,21 @@ class Lab:
         return entry
 
     def read(self, run, deadline, *, wait_ms, diagnostics=None):
-        entry = dict(started=self.now(), deadline_at=round(deadline.at - self.t0, 6), pid=None, receipt=None,
+        entry = dict(started=self.now(), deadline_at=round(deadline.at - self.t0, 6), pid=None, value=None,
                      trace=[], outcome=None)
-        token = run["capture"].get("token")
-        require(token is not None, "BLOCKED: no token to read with")
+        require(run["capture"].get("token") is not None, "BLOCKED: no token to read with")
         self.client.diagnostics = diagnostics
         try:
             with self.client.open(self.reader.name, deadline=deadline) as session:
                 entry["pid"] = session._identity[2]
                 try:
-                    result = session.protected_read(run["request"], token, wait_ms=wait_ms)
+                    result = self.caller.read(session, run["request"], self.captured, wait_ms=wait_ms)
                     entry["finished"] = self.now()
-                    entry.update(outcome=result.outcome,
-                                 receipt=list(result.receipt) if result.receipt else None)
+                    entry.update(decided(result), outcome=result.outcome, value=self.caller.returned(result))
                 finally:
                     entry["trace"] = list(session.trace)
         except Refusal as error:
-            entry.update(outcome=error.outcome, finished=self.now())
+            entry.update(not_opened(error), finished=self.now())
         finally:
             self.client.diagnostics = None
         entry["closed"] = self.now()
@@ -365,8 +351,8 @@ class Lab:
     def case_b(self, run, start):
         with self.locking.cursor() as cursor:
             cursor.execute("BEGIN")
-            cursor.execute(LOCK_SQL)
-        run["condition"] = dict(lock="SHARE", table="txanchor.capture_receipts")
+            cursor.execute(f"LOCK TABLE {self.caller.table} IN SHARE MODE")
+        run["condition"] = dict(lock="SHARE", table=self.caller.table)
         try:
             self.capture(run, start())
         finally:
@@ -408,12 +394,14 @@ class Lab:
         require(capture.get("token") is not None, "BLOCKED: no token to read with")
         with self.locking.cursor() as cursor:
             cursor.execute("BEGIN")
-            cursor.execute(EXCLUSIVE_SQL)
+            # Only an ACCESS EXCLUSIVE lock is written to WAL, and so replayed on the standby.
+            cursor.execute(f"LOCK TABLE {self.caller.table} IN ACCESS EXCLUSIVE MODE")
         try:
             # The WAL writer leaves a lone lock record in a partial page; a commit flushes it.
             value(self.watch, "SELECT pg_catalog.pg_current_xact_id()::text")
-            self.await_state(lambda: value(self.control, STANDBY_LOCK_SQL), "the standby replaying the lock", 10)
-            run["condition"] = dict(standby_lock=value(self.control, STANDBY_LOCK_SQL))
+            self.await_state(lambda: value(self.control, STANDBY_LOCK_SQL, self.caller.table),
+                             "the standby replaying the lock", 10)
+            run["condition"] = dict(standby_lock=value(self.control, STANDBY_LOCK_SQL, self.caller.table))
             run["read"] = self.read(run, deadline, wait_ms=PLAN[run["case"]]["wait_ms"],
                                     diagnostics=self.diagnostics)
             require(self.diagnostics.drain(30), "BLOCKED: the diagnostics did not finish")
@@ -427,7 +415,7 @@ class Lab:
         self.settle()
         run = dict(case=case, rep=rep, request=request, budget_s=plan["budget_s"], reserve_s=plan["reserve_s"],
                    wait_ms=plan["wait_ms"], condition={}, read=None, control=None, relay=[],
-                   capture=dict(outcome=None, trace=[]), server=dict(waits=[], commit=None, receipts=None,
+                   capture=dict(outcome=None, trace=[]), server=dict(waits=[], commit=None, effects=None,
                                                                     backends_after=None))
         logs = self.log_sizes()
         start_lsn = self.flush_lsn()
@@ -455,9 +443,9 @@ class Lab:
                 run.setdefault("deadline_at", None)
                 run["server"]["backends_after"] = self.quiet()
                 xid = run["capture"].get("xid")
-                rows = query(self.watch, COMMIT_SQL, start_lsn, str(xid & 0xFFFFFFFF)) if xid is not None else []
-                run["server"]["commit"] = dict(start_lsn=rows[0][0], end_lsn=rows[0][1]) if rows else None
-                run["server"]["receipts"] = value(self.watch, RECEIPTS_SQL, request)
+                if xid is not None:
+                    run["server"]["commit"] = commit_record(self.watch, start_lsn, xid)
+                run["server"]["effects"] = self.caller.effects(self.watch, request)
                 after = self.log_sizes()
                 run["logs"] = {node: [logs[node], after[node]] for node in logs}
         return run
@@ -474,17 +462,21 @@ PROCEDURES = {
 }
 
 
-def deadline_cases(fixture, *, repeat, cases=None):
+def deadline_cases(fixture, *, repeat, cases=None, caller="receipt"):
     """Run the chosen cases repeat times and keep the evidence for audit_deadline.py."""
     cases = list(cases or PLAN)
     require(set(cases) <= set(PLAN), f"unknown cases {sorted(set(cases) - set(PLAN))}")
     writer, sync, reader, relay = topology(fixture)
     (fixture.evidence.path / "plan.json").write_text(json.dumps(dict(
-        cases=cases, repeat=repeat, plan={case: PLAN[case] for case in cases}, hard_grace_s=CLIENT_GRACE_S,
+        cases=cases, repeat=repeat, caller=caller, plan={case: PLAN[case] for case in cases},
+        hard_grace_s=CLIENT_GRACE_S,
         sync_name=SYNC_NAME, control_budget_s=CONTROL_BUDGET_S, sample_s=SAMPLE_S,
         libpq=psycopg2.extensions.libpq_version(), psycopg2=psycopg2.__version__), indent=2, sort_keys=True) + "\n")
     try:
-        with Lab(fixture, writer, sync, reader, relay) as lab:
+        with Lab(fixture, writer, sync, reader, relay, caller) as lab:
+            # One capture without a short deadline proves the route through the relay before the cases.
+            token = lab.caller.token(write(lab.caller, "o1d-warmup"))
+            fixture.evidence.save("nodes", dict(role="warm-up capture", request="o1d-warmup", token=token))
             fixture.evidence.save("settings", lab.settings())
             for rep in range(1, repeat + 1):
                 for case in cases:
@@ -493,4 +485,4 @@ def deadline_cases(fixture, *, repeat, cases=None):
             fixture.evidence.save("settings", lab.settings())
     finally:
         relay.close()
-    return [fixture.diag_password, fixture.basic_password, fixture.password]
+    return fixture.secrets()

@@ -1,6 +1,7 @@
 """TXA-44 checks of report delivery in the reference client: every eligible
-capture returns the exact token of its own transaction, and a role without
-arm(text, text) or without capabilities() stays with take (T37)."""
+capture returns the exact token of its own transaction.  A role without
+arm(text, text) stays with take (T37).  A role without capabilities() keeps
+report delivery, because the client negotiates with negotiate()."""
 
 from contextlib import ExitStack
 from dataclasses import asdict
@@ -21,7 +22,7 @@ def report(fixture, cycles):
     fixture.declare(authority, writer, [])
     delivered(fixture, writer, cycles)
     take_only(fixture, writer)
-    take_without_capabilities(fixture, writer)
+    report_without_capabilities(fixture, writer)
 
 
 def delivered(fixture, writer, cycles):
@@ -52,10 +53,11 @@ def delivered(fixture, writer, cycles):
             attempts.append(attempt)
         for session in sessions:
             negotiated = events(session, "negotiated")
-            require(len(negotiated) == 1 and negotiated[0]["report"] is True,
+            numbers = [int(event["sequence"]) for event in events(session, "reported")]
+            # Every cycle says what its negotiation result offered.
+            require(len(negotiated) == len(numbers) and all(event["report"] is True for event in negotiated),
                     f"session negotiated {negotiated}")
             require(not events(session, "before_take"), "a report session fell back to take")
-            numbers = [int(event["sequence"]) for event in events(session, "reported")]
             require(numbers == list(range(numbers[0], numbers[0] + len(numbers))),
                     "sequence numbers of a session are not consecutive")
         lab.verify(oracle, attempts, first, value(oracle, FLUSH_SQL))
@@ -85,10 +87,10 @@ def take_only(fixture, writer):
     fixture.evidence.status("TXA44-take-only", outcome=result.outcome)
 
 
-def take_without_capabilities(fixture, writer):
+def report_without_capabilities(fixture, writer):
     """T37: a role without EXECUTE on capabilities(), as one provisioned before
-    0.5.0, cannot negotiate; the error means no token report, and the reference
-    client captures with take."""
+    0.5.0, still captures with report delivery: the capability word comes from
+    the negotiation of the session."""
     with writer.connection() as conn:
         query(conn, "REVOKE EXECUTE ON FUNCTION txanchor.capabilities() FROM txanchor_client")
     try:
@@ -103,8 +105,7 @@ def take_without_capabilities(fixture, writer):
         with writer.connection() as conn:
             query(conn, "GRANT EXECUTE ON FUNCTION txanchor.capabilities() TO txanchor_client")
     require(result.outcome == "EXACT", f"capture without capabilities() refused: {result.outcome}")
-    require(len(negotiated) == 1 and negotiated[0]["report"] is False and
-            negotiated[0].get("refused") == "42501",
+    require(len(negotiated) == 1 and negotiated[0]["report"] is True,
             f"role without capabilities() negotiated {negotiated}")
-    require(len(took) == 1 and not reported, "role without capabilities() did not stay with take")
+    require(len(reported) == 1 and not took, "role without capabilities() did not keep report delivery")
     fixture.evidence.status("TXA44-no-capabilities", outcome=result.outcome)

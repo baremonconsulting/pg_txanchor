@@ -20,7 +20,7 @@ PGHOST=127.0.0.1 PGPORT="$PRIMARY_PORT" make installcheck PG_CONFIG="$PG_CONFIG"
 
 The build checks that `REL_19_0` resolves to `5c839a2a08b9b87a349be97371fac6c5a2873b10`. It installs `pg_walinspect`, enables assertions, debug symbols, OpenSSL and TAP support, and writes the resolved source and build options to `$TXA_BUILD_ROOT/pg19-build-identity.txt`. The matrix uses Python 3.11 or newer with psycopg2.
 
-The extension builds only against PostgreSQL 19.0. It captures and answers protected reads only on a server that reports the `server_version_num` of that build, because its parameter and statement checks read internals of that release and its replay and history reads rest on recovery behaviour verified on it. On a server of another minor release of PostgreSQL 19, for example after a minor update of the server packages, the library logs a warning and installs no hooks, so a server with `pg_txanchor` in `shared_preload_libraries` can still start. Every `arm` call with a valid request ID then returns `UNSUPPORTED:SERVER_VERSION_UNQUALIFIED`, `validate` returns `UNSUPPORTED` with the identity of the backend but without replay positions or history, `history` returns `HISTORY_UNKNOWN`, and `capabilities` answers as before. `negotiate` reports the state `SERVER_VERSION_UNQUALIFIED` with no capability word, and the laboratory client refuses a session there after its negotiation statement, before it sends any other statement. A server of another major release rejects the library, so a server that preloads it does not start. `lab/verify_unqualified_server.sh` checks the behaviour on another minor release. `PG_CONFIG` names that server in a disposable installation: the script copies the library and SQL files of the qualified installation into it, as a minor update leaves them, and leaves them there. It starts that server with the library preloaded and checks the warning, `arm` with extension versions 0.2.0, 0.3.0 and 0.5.0, `capture_write`, `take_commit_token`, the read functions, the answer of `negotiate` with extension version 0.7.0, a writer and a reader session of the laboratory client (`lab/verify_unqualified_client.py`), a late load without preload and the server log scan. With `UNQUALIFIED_GDB_PREFIX` set, for example to `sudo -n timeout -k 5s 60s` as in CI, it also reads the postmaster with gdb and checks that no hook and no transaction callback of the library is set. It refuses to run as root or to replace files of another pg_txanchor build in that installation. It also refuses an `UNQUALIFIED_ROOT` that is not empty, a port that is in use, invalid or in the ephemeral range (default 15542), the qualified release itself and another major version. CI runs the script against the pinned source with its version raised to 19.1. That shows the version check, not that a real minor release keeps every symbol the library uses, so run the script against the server of each new minor release as well.
+The extension builds only against PostgreSQL 19.0. It captures and answers protected reads only on a server that reports the `server_version_num` of that build, because its parameter and statement checks read internals of that release and its replay and history reads rest on recovery behaviour verified on it. On a server of another minor release of PostgreSQL 19, for example after a minor update of the server packages, the library logs a warning and installs no hooks, so a server with `pg_txanchor` in `shared_preload_libraries` can still start. Every `arm` call with a valid request ID then returns `UNSUPPORTED:SERVER_VERSION_UNQUALIFIED`, `validate` returns `UNSUPPORTED` with the identity of the backend but without replay positions or history, `history` returns `HISTORY_UNKNOWN`, and `capabilities` answers as before. `negotiate` reports the state `SERVER_VERSION_UNQUALIFIED` with no capability word, and the laboratory client refuses a session there after two statements, its session settings and the negotiation. A server of another major release rejects the library, so a server that preloads it does not start. `lab/verify_unqualified_server.sh` checks the behaviour on another minor release. `PG_CONFIG` names that server in a disposable installation: the script copies the library and SQL files of the qualified installation into it, as a minor update leaves them, and leaves them there. It starts that server with the library preloaded and checks the warning, `arm` with extension versions 0.2.0, 0.3.0 and 0.5.0, `capture_write`, `take_commit_token`, the read functions, the answer of `negotiate` with extension version 0.7.0, a writer and a reader session of the laboratory client (`lab/verify_unqualified_client.py`), a late load without preload and the server log scan. With `UNQUALIFIED_GDB_PREFIX` set, for example to `sudo -n timeout -k 5s 60s` as in CI, it also reads the postmaster with gdb and checks that no hook and no transaction callback of the library is set. It refuses to run as root or to replace files of another pg_txanchor build in that installation. It also refuses an `UNQUALIFIED_ROOT` that is not empty, a port that is in use, invalid or in the ephemeral range (default 15542), the qualified release itself and another major version. CI runs the script against the pinned source with its version raised to 19.1. That shows the version check, not that a real minor release keeps every symbol the library uses, so run the script against the server of each new minor release as well.
 
 ```bash
 PG_CONFIG=/path/to/other-release/bin/pg_config \
@@ -44,7 +44,7 @@ Stage the public copies and run `python3 test/check_public_evidence.py`. The che
 
 The GitHub workflow runs the build, the TXA-2 matrix, PGXS regression, the replay proof and the TXA-3 matrix in two jobs. The `REL_19_0` job builds the pinned source above. Of these two jobs, only this job is evidence for a release. After the regression and replay proof, it also builds the pinned source with the version in `configure` set to 19.1, so that the server reports `server_version_num` 190001, and runs `lab/verify_unqualified_server.sh` against that server with the extension that the job installed. The `REL_19_STABLE` job builds the current head of the PostgreSQL 19 maintenance branch as an early warning for the next minor release. Its results are not release evidence. The workflow also runs every Monday and can be started manually. A failed `REL_19_STABLE` job does not fail the workflow for a push or pull request, but it fails the weekly and manual runs, so GitHub reports it. When the maintenance branch reports 19.1, the job will fail at the extension build until the extension is qualified for that release, because the extension builds only against PostgreSQL 19.0.
 
-CI runs `lab/scan_server_logs.py` after the TXA-2 matrix, after the regression and replay proof once the lab servers have stopped, after the TXA-3 matrix and after the checks of the remembered results. Each scan reads every `*.log` file below the lab or TXA-3 root, so a line can be reported by more than one scan. A line that starts with `TRAP:` (a failed assertion) or has severity `PANIC` fails the step. So does the postmaster's message that a server process was terminated by a signal or exited with an exit code other than 0, such as `client backend (PID 4245) was terminated by signal 11: Segmentation fault` or `client backend (PID 4246) exited with exit code 2` (a backend exits so after `SIGQUIT`). Exit code 1 of a background worker is not reported: it asks the postmaster to restart the worker, and the logical replication launcher exits with it at every shutdown. After such a crash PostgreSQL restarts, so a test that does not watch the crashed process can still pass. A failed assertion aborts its process, so the termination by signal 6 that follows a `TRAP:` line of the same process belongs to that line and is not reported again, unless the server reinitialized, shut down or started in between. An immediate shutdown, as in the T06 durability control, logs no such message. `lab/known_server_log_issues.json` lists known PostgreSQL defects, the refs on which each one is accepted, and a link to the upstream fix. A line that matches an entry's pattern is reported as a warning instead. The only entry is the PostgreSQL 19.0 assertion at the end of recovery that upstream fixed in `REL_19_STABLE` commit `5fb0166`. It matches only that assertion's site, `procarray.c` line 2071, and only on `REL_19_0`, so the maintenance-branch job fails if it appears there. A directory or log file that cannot be read also fails the step. The TXA-3 artifact includes the server logs of every node.
+CI runs `lab/scan_server_logs.py` after the TXA-2 matrix, after the regression and replay proof once the lab servers have stopped, after the TXA-3 matrix, after the checks of the remembered results, after the negotiation checks and after the [shared-cycle checks](#validate-txa-61). Each scan reads every `*.log` file below the lab or TXA-3 root, so a line can be reported by more than one scan. A line that starts with `TRAP:` (a failed assertion) or has severity `PANIC` fails the step. So does the postmaster's message that a server process was terminated by a signal or exited with an exit code other than 0, such as `client backend (PID 4245) was terminated by signal 11: Segmentation fault` or `client backend (PID 4246) exited with exit code 2` (a backend exits so after `SIGQUIT`). Exit code 1 of a background worker is not reported: it asks the postmaster to restart the worker, and the logical replication launcher exits with it at every shutdown. After such a crash PostgreSQL restarts, so a test that does not watch the crashed process can still pass. A failed assertion aborts its process, so the termination by signal 6 that follows a `TRAP:` line of the same process belongs to that line and is not reported again, unless the server reinitialized, shut down or started in between. An immediate shutdown, as in the T06 durability control, logs no such message. `lab/known_server_log_issues.json` lists known PostgreSQL defects, the refs on which each one is accepted, and a link to the upstream fix. A line that matches an entry's pattern is reported as a warning instead. The only entry is the PostgreSQL 19.0 assertion at the end of recovery that upstream fixed in `REL_19_STABLE` commit `5fb0166`. It matches only that assertion's site, `procarray.c` line 2071, and only on `REL_19_0`, so the maintenance-branch job fails if it appears there. A directory or log file that cannot be read also fails the step. The TXA-3 artifact includes the server logs of every node.
 
 ```bash
 python3 lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json \
@@ -423,12 +423,17 @@ the writer and the reader sessions; see the
 `PARALLEL RESTRICTED`, and it raises an error in a parallel worker.
 
 **Client rules.** `lab/negotiation.py` holds the rules of the laboratory
-client. A session of `lab/direct_client.py` sends the negotiation as its first
-statement, before the identity statement, which calls `validate`. The statement
-returns the document together with the session user, the current user and the
-privileges on `validate`, `arm` and `take_commit_token`, and the server bounds
-the document to 8192 bytes. What the client does not know fails closed, before
-the first statement of the protocol:
+client and `lab/contract_sql.py` its statements. A session of
+`lab/direct_client.py` first sends one statement that sets `search_path`,
+`statement_timeout`, `client_min_messages` and
+`client_connection_check_interval` for the session. It calls nothing of the
+extension. The next statement is the negotiation, before the identity
+statement, which calls `validate`. It returns the document together with the
+session user, the current user and the privileges on `validate`, `arm(text)`,
+`arm(text, text)` and `take_commit_token`, and the server bounds the document
+to 8192 bytes. What the client does not know fails closed, before the first
+statement of the protocol. The rows about errors hold for the settings and the
+identity statement as well:
 
 | Negotiation | Outcome of the session or the cycle |
 | --- | --- |
@@ -445,24 +450,36 @@ the first statement of the protocol:
 sessions that write and sessions that read. `PROTOCOL_UNPROVED` concerns a
 session that writes: the client sends one `SELECT 1`, repeats the negotiation
 once, and ends with `UNSUPPORTED:PROTOCOL_UNPROVED` when the second answer is
-the same. The client ignores capability words and members that it does not know
-and never branches on the diagnostics.
+the same. The statement with the session settings already travels in the simple
+query protocol, so the first negotiation of this client is answered `ready`
+even where a statement of the extended protocol has loaded the library before
+it. A driver that negotiates in the extended protocol needs the repetition. The
+client ignores capability words and members that it does not know and never
+branches on the diagnostics.
 
 A result is valid only for the backend incarnation that returned it and for the
-session user and the current user that asked. The client compares the
-incarnation with the identity statement of the session and binds the session to
-it; a later answer with another incarnation gives `TOPOLOGY_CHANGED`. It keeps
-a `ready` result for the life of one session, in which it changes neither user.
-A reply of `arm` or an outcome of `validate` that refuses with a reason of the
-state list ends the kept result, and the next cycle on that backend negotiates
-again before its first statement. The kept result has not been qualified across
-the laboratory suites; that qualification is the scope of work item TXA-61.
+session user and the current user that asked. The statement that checks the
+role, every observation and the protected read return the document as well, and
+the client compares the whole incarnation with the one of the session: another
+one gives `TOPOLOGY_CHANGED`. The check of the role also returns both users,
+and a reader session whose users have changed ends with `TOPOLOGY_CHANGED`.
+`arm`, the query of the transaction ID and the delivery of the token do not
+return the document. Their evidence is the authenticated connection. A write
+does not compare the users again: nothing outside the client can use its
+session, and a registered write that changes a setting or the role gets no
+token and ends the session.
 
-A write cycle no longer sends `SELECT txanchor.probe_version()`; the statements
-between `BEGIN` and the delivery of the token are the same as before. The
-[token report](#token-report-experimental) is still negotiated with
-`txanchor.capabilities()`, as that section describes. `txanchor.capabilities()`
-and `txanchor.probe_version()` answer as before.
+The client keeps a `ready` result for the life of one session. A reply of `arm`
+or an outcome of `validate` that refuses with a reason of the state list ends
+the kept result, and the next cycle on that backend negotiates again before its
+first statement. The [shared-cycle suite](#validate-txa-61) runs five writes
+and five reads of each caller on one kept result.
+
+A write cycle sends `BEGIN`, `arm`, the write, the query of the transaction ID,
+`COMMIT` and `take_commit_token`, and no identity statement around them. The
+[token report](#token-report-experimental) is negotiated with the same answer.
+The client calls neither `txanchor.capabilities()` nor
+`txanchor.probe_version()`; both answer as before.
 
 **Upgrade.** Install the new files, run
 `ALTER EXTENSION pg_txanchor UPDATE TO '0.7.0'` as the extension owner on the
@@ -499,17 +516,21 @@ lists what each check observed and where its evidence ends.
 Version 0.6.0 adds an experimental way to receive the result without
 `take_commit_token`. The value format and the new signature may change.
 
-On a direct connection, negotiate once, outside a transaction block, before the
-first use:
+On a direct connection, [negotiate](#contract-negotiation-experimental) once,
+outside a transaction block, before the first use, and ask for the privilege in
+the same statement:
 
 ```sql
-SELECT txanchor.capabilities(),
+SELECT txanchor.negotiate(),
        pg_catalog.has_function_privilege(
            pg_catalog.to_regprocedure('txanchor.arm(text, text)'), 'EXECUTE');
 ```
 
-Use the token report only if the first column contains the word `token-report`
-and the second is true. Otherwise use `take_commit_token`. Arm with
+Use the token report only if the state is `ready`, `capabilities` in the
+document contains the word `token-report` and the second column is true.
+Otherwise use `take_commit_token`. With extension version 0.6.0, which has no
+`negotiate()`, the word is in the text that `txanchor.capabilities()` returns.
+Arm with
 `SELECT txanchor.arm('request-1', 'report')`. Only the reply `ARMED:<seq>` arms
 the transaction. Any other reply refuses it, as for `arm(text)`. `<seq>` is a
 decimal number that each backend counts up by one from a random start below
@@ -555,8 +576,8 @@ token. A later `take_commit_token` finds nothing.
 
 To upgrade an installation, grant EXECUTE on `txanchor.arm(text, text)` to every
 role that has `txanchor.arm(text)`; a client without it stays with
-`take_commit_token`. Negotiation also needs EXECUTE on
-`txanchor.capabilities()`. A negotiation that fails with SQLSTATE 42501 (no
+`take_commit_token`. With extension version 0.6.0 the negotiation needs EXECUTE
+on `txanchor.capabilities()`, and one that fails with SQLSTATE 42501 (no
 privilege) or 42883 (a library without the function) also means
 `take_commit_token`. If the library is in `shared_preload_libraries`, restart
 the server after installing the new library and before
@@ -569,8 +590,10 @@ library must reconnect after the new library is installed; in such a session
 `ALTER EXTENSION pg_txanchor UPDATE` fails in the same way.
 
 `lab/token_report.py` holds these client rules. The reference client takes
-`delivery="report"` in `DirectSession.capture` and falls back to
-`take_commit_token` when negotiation refuses or fails with 42501 or 42883.
+`delivery="report"` in `DirectSession.capture`. It reads the word and the
+privilege from the negotiation of the session, so it does not need
+`txanchor.capabilities()`, and it falls back to `take_commit_token` when one of
+them is missing.
 `./lab/verify_report_capture.sh` runs the bulk sample of the capture matrix with
 the token report on the running lab, and `lab/verify_report_client.py` runs the
 reference client on its own disposable writer.
@@ -585,25 +608,39 @@ contains its route, DNS name, address, port and absolute CA path. The validator 
 the standby history inside PostgreSQL.
 
 Provision the following roles as the extension owner after `CREATE EXTENSION`
-or `ALTER EXTENSION pg_txanchor UPDATE`. Give the application login membership in
-`txanchor_client`. Give administrators who need the history API membership in
+or `ALTER EXTENSION pg_txanchor UPDATE`. Give the login of the writer sessions
+membership in `txanchor_client` and the login of the reader sessions membership
+in `txanchor_reader`. Give administrators who need the history API membership in
 `txanchor_diagnostics`.
 
 ```sql
 CREATE ROLE txanchor_client NOLOGIN;
+CREATE ROLE txanchor_reader NOLOGIN;
 CREATE ROLE txanchor_diagnostics NOLOGIN;
-GRANT USAGE ON SCHEMA txanchor TO txanchor_client, txanchor_diagnostics;
+GRANT USAGE ON SCHEMA txanchor TO txanchor_client, txanchor_reader, txanchor_diagnostics;
 GRANT EXECUTE ON FUNCTION txanchor.negotiate(), txanchor.probe_version(), txanchor.capabilities(),
     txanchor.arm(text), txanchor.arm(text, text), txanchor.capture_write(text, text, text),
     txanchor.take_commit_token(text), txanchor.validate(text) TO txanchor_client;
-GRANT SELECT (request_id, op_id, full_xid) ON txanchor.capture_receipts TO txanchor_client;
+GRANT EXECUTE ON FUNCTION txanchor.negotiate(), txanchor.validate(text) TO txanchor_reader;
+GRANT SELECT (request_id, op_id, full_xid) ON txanchor.capture_receipts TO txanchor_reader;
 GRANT EXECUTE ON FUNCTION txanchor.history() TO txanchor_diagnostics;
 ```
 
 Version 0.5.0 has no `txanchor.arm(text, text)`; leave it out there. Versions
-before 0.7.0 have no `txanchor.negotiate()`; leave it out there as well. A
-role that only reads needs `txanchor.negotiate()` and `txanchor.validate(text)`
-of these functions.
+before 0.7.0 have no `txanchor.negotiate()`; leave it out there as well.
+
+The two logins cannot be one. In every read cycle the reference client asks the
+server what the role of the reader holds, and it refuses with
+`UNSUPPORTED:READER_ROLE` when that includes `arm`, `take_commit_token` or
+`capture_write`, or a privilege to change the table that is read. A role that
+lacks a privilege that the read needs gives `UNSUPPORTED:PRIVILEGE_MISSING`. A
+superuser and the owner of the functions hold all of them and are refused as
+well.
+
+The check answers for the current role and what it inherits. It does not see a
+role that the login may only switch to or administer, an owner whose own
+privileges were revoked, or a view or a `SECURITY DEFINER` function that writes
+for the login. Give the login of the reader sessions none of these.
 
 `validate(token)` runs with the caller's privileges. It returns a local outcome,
 target identity, two paired replay positions and the normalized history used in
@@ -630,32 +667,41 @@ operator account owns the file and its directory. Give the service client read
 access and provision its PostgreSQL password file separately.
 
 The file can also carry `lineage`, an object that maps timelines of the
-declared history to lineage incarnations. The bounded application profile
-needs it and the receipt client does not use it. A malformed or repeated
-value, or a timeline outside the declared history, makes the file unusable
-for every client, with `AUTHORITY_UNKNOWN`. [Issuing lineage](#validate-txa-59)
+declared history to lineage incarnations. A protected read needs it: the client
+refuses a token without the incarnation under which it was issued with
+`INVALID_TOKEN`. A malformed or repeated value, or a timeline outside the
+declared history, makes the file unusable for every client, with
+`AUTHORITY_UNKNOWN`. [Issuing lineage](#validate-txa-59)
 
+Both workloads of the client, the receipt table and the
+[application table](#validate-txa-23), run through one protected cycle. Its
+modules, its rules and its suite are described in [Validate TXA-61](#validate-txa-61).
 
-For a service with a provisioned authority file and PostgreSQL login, run from
+For a service with a provisioned authority file and PostgreSQL logins, run from
 the repository with `PYTHONPATH=lab`. The environment variables in this example
-identify the operator account, authority file, client login and password file.
+identify the operator account, authority file, both logins and the password file.
+One deadline covers the whole request, and `lineage` is the incarnation that the
+capture returned with its token.
 
 ```python
 from os import environ
 
 from direct_authority import AuthorityFile
 from direct_client import DirectClient
+from request_bounds import Deadline
 
 authority = AuthorityFile(environ['TXA_AUTHORITY_FILE'],
                           operator_uid=int(environ['TXA_OPERATOR_UID']))
-client = DirectClient(authority, user=environ['TXA_USER'], passfile=environ['TXA_PASSFILE'])
-with client.open(writer=True) as writer:
-    capture = writer.capture('request-1', 'op-1')
+client = DirectClient(authority, user=environ['TXA_WRITER'], reader_user=environ['TXA_READER'],
+                      passfile=environ['TXA_PASSFILE'])
+deadline = Deadline(5)
+capture = client.capture_once('request-1', 'op-1', deadline=deadline)
 if capture.outcome == 'EXACT':
-    with client.open('reader') as reader:
-        result = reader.protected_read('request-1', capture.token, wait_ms=500)
+    result = client.read_once('reader', 'request-1', capture.token, lineage=capture.lineage,
+                              wait_ms=500, deadline=deadline)
     if result.outcome == 'SATISFIED':
         print(result.receipt)
+client.close()
 ```
 
 Run `python3 lab/verify_candidate.py --help` for the targeted installation, privilege
@@ -695,7 +741,8 @@ capture, PGXS and replay checks, candidate installation, stock and
 replay-barrier matrices and their audit, the bounded application-table proof
 and audit, record verification, the 20-seed candidate matrix and audit,
 two seeded runtime workloads, the fault timing suite and its independent
-audit, the issuing-lineage suite and its independent audit, and both models.
+audit, the issuing-lineage suite and its independent audit, the shared-cycle
+suite and its independent audit, and both models.
 It checks the source bytes
 and binary identities again before reporting success.
 
@@ -812,8 +859,8 @@ timeline from a stopped copy shares them with the writer it was copied from.
 An exact token cannot tell such histories apart, and a comparison of
 positions can accept a token of one of them on the other.
 
-The bounded application profile binds each dependency to its issuing
-lineage. The authority file carries `lineage`, an object that maps a
+The client binds each dependency to its issuing lineage. The authority file
+carries `lineage`, an object that maps a
 timeline of the declared history to a lineage incarnation of 24 to 64
 lowercase hexadecimal digits. The operator generates the value at random
 when it first designates a writer branch and repeats it unchanged in every
@@ -824,27 +871,33 @@ receives a new incarnation. The value must not be derived from the system
 identifier, the timeline, the fork point or the history, because branches
 of equal history share all of them.
 
-The capture of the application profile returns, with the dependency, the
-incarnation that the file supplies for the writer's timeline. Without one
-it answers `AUTHORITY_UNKNOWN` before the write starts. A dependency without
-an incarnation is `INVALID_TOKEN`. After the request and the profile are
-admitted, a read loads the file for its cycle and decides in this order:
+A capture returns the incarnation that the file supplies for the writer's
+timeline. Without one it answers `AUTHORITY_UNKNOWN` before the write starts.
+The application profile returns the incarnation with the dependency. The
+receipt client returns it as `CaptureResult.lineage`, and its caller passes it
+to `protected_read` together with the token. A dependency without an
+incarnation is `INVALID_TOKEN`. After the request is admitted, a read of either
+workload loads the file for its cycle and decides in this order:
 
 1. The system identifier and the database of the token are those of the
    file. Otherwise the read answers `CLUSTER_MISMATCH`.
 2. The recorded incarnation is the one that the file supplies for the
    token's timeline. If they differ, or the file supplies none, the read
    answers `AUTHORITY_UNKNOWN` and never `DIVERGED`.
-3. The checks that a read made before the binding, unchanged and in the
-   order they had: the observation of the read node, the comparison of the
-   token with the declared history, the server's validation, the wait, the
-   snapshot and the release.
+3. The negotiation result and the role of the session, and then the checks
+   that a read made before the binding, in the order they had: the observation
+   of the read node, the comparison of the token with the declared history,
+   the server's validation, the wait, the snapshot and the release.
 
 The first two checks send no statement that carries the token and use no
-position of it. The extension, the token and the statements sent to the
-server are unchanged. The receipt client does not use the incarnation.
+position of it. The extension and the token are unchanged. A client object of
+the conformance suites can issue and accept tokens without an incarnation
+(`unbound_tokens=True`), for authority files without one and for tokens that
+the laboratory takes with its own SQL driver. Such a suite has to check the
+content of every row that it reads.
 
-The binding changes these answers of the application profile:
+The binding changed these answers, first in the application profile and with
+the shared cycle in the receipt client as well:
 
 - A token of another deployment or database is `CLUSTER_MISMATCH` before
   the read node is observed, so that it is named as such whatever its
@@ -866,9 +919,9 @@ The binding changes these answers of the application profile:
 - `DIVERGED` is returned only for a dependency that carries the declared
   incarnation. The file says nothing about another branch, not even that
   it diverged.
-- A file without `lineage` stops the application profile, which cannot tell
-  two branches apart without it: capture and read answer
-  `AUTHORITY_UNKNOWN`. The receipt client reads such a file as before.
+- A file without `lineage` stops both clients, which cannot tell two
+  branches apart without it: a capture, and a read of a dependency that
+  carries an incarnation, answer `AUTHORITY_UNKNOWN`.
 - A malformed `lineage` makes the whole file unusable for every client,
   the receipt client included, with `AUTHORITY_UNKNOWN`: a value that is
   not an object, a key that is not a timeline of the declared history, an
@@ -876,7 +929,8 @@ The binding changes these answers of the application profile:
   file that is ambiguous in one member is not used in part.
 
 The suite runs seeded reads on new loopback clusters of the stock build,
-with seeds `59001` and `59002` by default. Every case runs in READ COMMITTED
+with seeds `59001` and `59002` by default. Both workloads of the client run
+every case; `--caller` selects one of them. Every case runs in READ COMMITTED
 and REPEATABLE READ, with and without a `WAIT`. One client object issues and
 reads every dependency.
 
@@ -892,7 +946,10 @@ decides from the COMMIT record decoded on each node and from the node's row
 whether the designated writer and the read node hold the commit of the
 dependency. A position or a transaction ID decides nothing. For each refusal
 the audit names the check that decided it, from the phases the client
-traced. It requires `SATISFIED` with the commit on the read node for every
+traced. For the receipt client the audit judges what the protected cycle
+decided before the client compared the receipt with the token: a read that
+only this comparison refused counts as released. The audit requires
+`SATISFIED` with the commit on the read node for every
 control, and the following answers for the negative reads.
 
 | Read | Required answer |
@@ -923,9 +980,9 @@ holds.
 
 A waiting read waits for replay only where its dependency is issued during
 the group. A dependency issued before the reads begin has been replayed
-when its reads start. The suite is scoped to the bounded application
-profile and its one lookup, the stock build and these fixtures. It does not
-cover a forged dependency: the profile trusts the origin of a dependency as
+when its reads start. The suite is scoped to the two laboratory workloads
+with one lookup each, the stock build and these fixtures. It does not
+cover a forged dependency: the client trusts the origin of a dependency as
 before. It does not cover a clone that answers at the address of a
 designated node, a failover system in the place of the operator, or any
 route other than a direct connection. The earlier schedule of the same
@@ -953,18 +1010,161 @@ python3 -B lab/verify_application_model.py --root "$proof/model" --tlc "$TLA2TOO
 The audit exits with 0 for `PASS`, 1 for `FAIL` and 2 for `BLOCKED`. Keep
 the raw observations private. [Model bounds](../model/README.md#issuing-lineage-txa-59)
 
+## Validate TXA-61
+
+The receipt client and the bounded application profile run their writes and
+reads through one protected cycle. It is the only place that decides `EXACT`
+or `SATISFIED`. The parts around it can be exchanged without it:
+
+| Module in `lab/` | What it holds |
+| --- | --- |
+| `protected_cycle.py` | The write sequence, the read sequence and every decision. It knows no driver, connection, address, certificate, statement text or transaction placement, and no deadline, queue or diagnostics. |
+| `backend_lease.py` | The lease: one verified backend for one cycle at a time. It maps what the cycle asks to the statements of the contract. A second request on the same session is refused at once with `UNSUPPORTED`. |
+| `direct_transport.py` | The adapter for direct connections. It proves the node with TLS and the declared certificate, knows whether the connection is still the same one, places the `WAIT` outside a transaction and the read in a read-only one, and reports the transaction status and the warnings of each answer. |
+| `direct_authority.py` | The topology provider: the operator's authority file. |
+| `contract_sql.py`, `negotiation.py`, `registered_read.py` | The statements, the negotiation rules and the form of a bounded read. |
+| `direct_client.py`, `request_bounds.py`, `cycle_counters.py` | Sessions, the deadline, the queue, the connection bound and the counters. |
+| `receipt_workload.py`, `application_profile.py` | The two workloads: their statements, their roles and their own check of the row. |
+
+A result is decided in this order: the cycle, the deadline, the workload's own
+check. The last two can only refuse. Every result carries an envelope with the
+request identifier, the code, the reason, the profile that decided it, the
+provenance mode `trusted-origin`, whether it was decided before the deadline,
+and what the cycle had decided before the workload looked at the row.
+`SATISFIED` and `DIVERGED` also name the generation of the authority file and
+the last observation. A write names its state: `NOT_STARTED`, `NOT_COMMITTED`,
+`UNKNOWN` or `COMMITTED`. A refusal without a reason is what the comparison of
+an observation of the read node with the authority file and the dependency
+found; every other refusal names its reason. The parts around the cycle, which
+are the workload, the topology provider and the adapter, can only refuse. A
+defect of one of them while the session is opened or used, or a value that the
+driver cannot send, ends the request with the reason `INTERNAL_ERROR` and with
+the true state of its write. A defect of the client's own bookkeeping, or one
+while it closes the session, is an exception: the caller has no result then,
+and a write has to be treated as `UNKNOWN`. The interface is not stable.
+
+The rules of the cycle that this suite exercises:
+
+- Every answer that a read decides from returns the incarnation of the backend
+  that gave it: the role, each observation and the read itself. Another
+  incarnation than that of the lease gives `TOPOLOGY_CHANGED`, and no row is
+  released. The answer to `WAIT` is no evidence; the observation after it
+  decides.
+- A session on a node that TLS with the declared certificate does not prove is
+  refused with `AUTHORITY_UNKNOWN` before its first statement. Each cycle
+  compares that node with the one that the authority file declares for the
+  target at that moment, and another node is `TOPOLOGY_CHANGED`.
+- A write cycle sends no identity statement. Its evidence is the authenticated
+  connection on which the incarnation was read, together with the request
+  identifier and the transaction ID in the token. The connection is checked
+  before every statement, and one that is not the original one ends the cycle.
+- The state of a write follows from what was sent and acknowledged. The adapter
+  reads the transaction status that the server reports with every answer: a
+  write that left no transaction open ran on its own, and its state is
+  `UNKNOWN`. A `COMMIT` that the server acknowledges with the warning `25P01`
+  had no transaction, and a backend that knows no result of this request after
+  `COMMIT` is not the armed one. Both give `COMMIT_UNKNOWN`. Only the answer
+  that delivers the token shows the second case, so the cycle asks for the
+  token also when the operator has replaced the authority file meanwhile.
+- An error in answer to `COMMIT`, for example of a deferred constraint, gives
+  `COMMIT_UNKNOWN` as well. The client does not conclude from an error that
+  nothing was committed.
+- `EXACT` needs a token whose request identifier and transaction ID are those of
+  the cycle.
+
+`lab/verify_shared_core.py` disturbs the cycles of both workloads in the ways
+of the table below, on disposable clusters whose servers log every statement. A
+relay of the laboratory, `lab/statement_relay.py`, stands between
+the client and the servers where the exchange must not show on the client's
+connection. Those connections have no TLS, which only a client of the suite
+accepts.
+
+| Group | What happens |
+| --- | --- |
+| Replaced session | Between two requests, before `arm`, before the write, before `COMMIT` and before the delivery of the token, and at six places of a read, another live connection takes the place of the session, or the connection is lost and made again, or the socket below the same connection object is another one |
+| Exchanged backend | Before one chosen statement the relay exchanges the backend for another one, which is new, idle, in a transaction, in a transaction with a transaction ID or in a failed one, or has armed the same or another request. In some cases it is exchanged back, the token comes as a report with the answer to `COMMIT`, or the operator replaces the authority file after the `COMMIT` |
+| Lost answer | A statement of a write runs and its answer is lost with the connection |
+| Node evidence | The target presents another certificate, the declared certificate has another name, the declared address leads to another node, the server offers no TLS, or the connection was made without it |
+| Library load | The library is loaded by the negotiation, by a statement of the extended protocol before it, by a negotiation in the extended protocol, through `session_preload_libraries` or through `shared_preload_libraries`; the first write then has to succeed |
+| Shared session | Five requests on one session with one negotiation, a second request while one runs, and the first writes after a checkpoint |
+| Roles and users | A privilege that the reader must not hold is granted, or one that it needs is revoked, between two reads of a session. The login of the reader joins a role that it may only switch to. The current user of a session changes, for a write also to a user with every privilege that the write needs |
+| Settings | The login or the environment of the client sets a date style, a client encoding, a time zone, a statement timeout or, for a reader, a default isolation level of its own |
+| Expired requests | Thirty writes wait behind one lock when their deadline passes, on the table that they write or on the catalog that their first statement needs. Each result has to come within the bound after its deadline, no cancel request may fail where the table is locked, and the server has to end all their backends |
+| Cancelled write | A write waits for a lock until its deadline, for a login whose `search_path` names other functions, types and operators first |
+| Cascading standby | A standby behind another standby is read. Its upstream is promoted before the read, once the read has proved its coverage, or while the read holds its row, and the operator designates the promoted node or does not. A standby that has not replayed the designated promotion yet is read with a token of the new timeline, and replays it while the read waits |
+
+The driver and the independent audit both compare every result with the plan in
+`lab/shared_core_plan.py`: a case that answered otherwise does not show what it
+is there for. Whether a result is true, the audit decides without the plan. It
+reads from the server logs which backend ran which statement, and from the
+rows, `pg_xact_status` and the decoded COMMIT records what is committed. It
+requires that every `EXACT` ran as one transaction on one backend with the
+delivery of its token, that the state of every write is true and is the one
+that follows from the statements in the log, that a released row was read on
+the leased backend and is the row that the write left, that every result names
+its backend and what the cycle decided, that no refused case was refused by the
+workload's check alone, and that each case is what its name says.
+
+Some disturbances do not show in the answers of the servers. The suite keeps
+them as limitation witnesses, and the audit reports them apart:
+
+- The write reaches a backend without a transaction, commits there on its own,
+  and its answer is lost: the client reports `NOT_COMMITTED`.
+- The client's armed transaction is left on its backend, and another client
+  that receives this backend commits it: the client reports `NOT_COMMITTED`.
+  A `ROLLBACK` that another backend acknowledges for a transaction of its own
+  says as little about the armed one.
+- From the transaction ID on, or without the query of the transaction ID from
+  `COMMIT` on, every statement runs in another transaction that armed the same
+  request: the client reports `EXACT` with the token of that transaction.
+- `COMMIT` reaches a backend with a transaction of its own, which acknowledges
+  it, and the answer that delivers the token is lost: the client reports
+  `COMMITTED_NO_TOKEN`, and the armed transaction has not committed.
+- A standby that the operator did not designate is promoted with the same
+  history as the designated one, and the reader follows it. The receipt client
+  refuses the read only by its own check, and the application profile releases
+  the row.
+
+All but the last one need an intermediary that exchanges backends below one
+connection. The direct adapter excludes it: its connection authenticates the
+server and ends in one backend process. An adapter for a route through a pooler
+would need other evidence for a write, and the cycle refuses a write of an
+adapter that names none. The last one is a limitation of the operator's
+designation, as in [TXA-59](#validate-txa-59).
+
+```bash
+proof=$(mktemp -d)
+git ls-files -z | xargs -0 sha256sum > "$proof/source.sha256"
+PG_CONFIG="$STOCK_PG_CONFIG" python3 -B lab/verify_shared_core.py \
+    --root "$proof/shared-core" --port 25000 \
+    --source-manifest "$proof/source.sha256"
+python3 -B lab/audit_shared_core.py --root "$proof/shared-core" \
+    --source-manifest "$proof/source.sha256" > "$proof/shared-core-audit.json"
+python3 -B lab/scan_server_logs.py --known-issues lab/known_server_log_issues.json \
+    --pg-ref REL_19_0 "$proof/shared-core"
+```
+
+The suite needs a free block of 48 loopback ports and runs for about a minute.
+The audit exits with 0 for `PASS`, 1 for `FAIL` and 2 for `BLOCKED`. The server
+logs hold the texts of all statements of the synthetic workloads, but not the
+statements that create the logins. The suite covers these two workloads, one
+adapter, one provider, the stock build and loopback connections.
+
 ## Waiting protected reads under overload (O2)
 
 Scenario O2 checks that a stalled or slowed standby does not move the
 outage into unbounded queues and connections. A laboratory application in
-front of the unchanged reference client sends protected reads with
+front of the reference client sends protected reads with
 open-loop arrivals: each read is dispatched at its scheduled time, whether
 or not earlier reads have finished. An admission gate admits at most a fixed
 number of reads, queues a bounded number in arrival order and rejects the
 rest. Each read's budget starts at the gate, so time in the queue comes off
 the `WAIT` limit. The writer connection closes once the token is taken. An
 admitted read keeps its own direct connection until the result is released.
-There is no pooling.
+There is no pooling. The bounds of the client itself are set out of reach in
+these arms, so that only the gate counts. The reads are those of the receipt
+client; `--caller application` runs the same arms with the bounded application
+profile.
 
 One repetition runs six arms. `paused` pauses replay for 30 seconds of a
 60-second window. `slow-under` and `slow-over` delay replay with
@@ -1008,14 +1208,17 @@ own limits and a deadline that covers capture are qualified in
 
 ## Timeout cause record (O3)
 
-When a protected read ends with `TIMEOUT` in its wait, the reference client
-can hand the request to a diagnostics sampler (`lab/timeout_diagnostics.py`).
+When a protected read of either workload ends with `TIMEOUT` in its wait, the
+reference client can hand the request to a diagnostics sampler
+(`lab/timeout_diagnostics.py`).
 The sampler is off unless the client is given one. It starts after the
 outcome is decided and uses its own connections and login, so it cannot
 change the outcome and never runs between `COMMIT` and the first
 `take_commit_token()`. One worker with a bounded queue keeps it off the read
-path; a full queue skips the record and counts it. Connect, statement and TCP
-user timeouts and keepalives bound each sample, also on a lost peer.
+path; a full queue skips the record and counts it. The worker holds at most one
+connection to the writer and one to the reader at a time, and the client's
+`connection_limit` does not count them. Connect, statement and TCP user
+timeouts and keepalives bound each sample, also on a lost peer.
 
 The sampler reads the writer first, then the standby: the writer's flush
 position and the walsender of the standby, then the standby's received and
@@ -1083,7 +1286,8 @@ own backends, and never between a capture's `COMMIT` and its take. A case
 whose condition the observer did not see is `BLOCKED`, not a client failure.
 A read that returns without finishing its wait is judged by the samples
 before and after it, and a `SATISFIED` read of a target that the standby had
-not replayed after the read fails.
+not replayed after the read fails. `--caller application` runs the cases with
+the bounded application profile instead of the receipt client.
 
 ```bash
 run=$(mktemp -d)
@@ -1100,14 +1304,18 @@ cover the end-to-end deadline or the bounded queue of a stable client.
 
 ## End-to-end deadline and bounded reads
 
-The reference client can bound one logical request with one deadline and
-limit its waiting protected reads. Both are experimental and belong to the
-laboratory client, not to the extension or the token. The extension is
-unchanged.
+The reference client bounds every logical request with one deadline, and it
+bounds its reader sessions, the queue in front of them and its connections to
+each target. All of this is experimental and belongs to the laboratory client,
+not to the extension or the token, and none of it is part of the
+[protected cycle](#validate-txa-61). The extension is unchanged.
 
 The caller starts a `Deadline(seconds)` when the request arrives and
-passes the same object to `open()` for every session of the request, the
-writer's and the reader's. It covers the client's queue, connection setup,
+passes the same object to `open()`, `capture_once()` or `read_once()` for
+every session of the request, the writer's and the reader's. A budget is at
+most 3600 seconds. A request without a deadline is refused with
+`UNSUPPORTED:DEADLINE_REQUIRED` before the client contacts a server. The
+deadline covers the client's queue, connection setup,
 the write, `COMMIT`, `take_commit_token()`, the `WAIT` and the snapshot.
 At the deadline the client asks the server to cancel the session's
 statement with `pg_cancel_backend()`. It sends the request on a separate
@@ -1115,9 +1323,25 @@ short connection of the same login and checks the backend's process ID
 and start time. If the statement has not ended one second after the
 deadline, the client shuts the session's socket down and returns. The
 client closes a session whose operation outlasted the deadline, and a
-connection that was made only after the deadline, before using it. The cancel needs one more connection
-of the login at the deadline. Without one, or when the network holds it,
-only the socket shutdown bounds the request.
+connection that was made only after the deadline, before using it. The cancel
+needs one more connection of the login at the deadline. The client keeps two
+places of its connection bound free for that. Without a connection, or when
+the network holds it, only the socket shutdown bounds the request.
+
+One thread of each client object watches the deadlines of all its sessions. It
+starts with the first operation, ends by itself after a second without one, and
+`close()` waits for it and for every cancel that still runs. The server checks
+every half second whether the client of a running statement has gone
+(`client_connection_check_interval`) and then ends the statement. When the
+network does not deliver the end of the connection, `statement_timeout` ends
+the statement: after 65 seconds, or after one second on the connection of a
+cancel. Both settings are startup options, so they bound the first statement of
+a connection as well. Neither ends a `COMMIT` that waits for a synchronous
+standby.
+
+A request is refused with `UNSUPPORTED:ENVIRONMENT` unless the variable
+`PGDATESTYLE` is unset, empty or `default`, or begins with `ISO`. psycopg2
+could then send a statement while it connects, and no deadline could end it.
 
 A capture reports the state of its write, also after the deadline, and
 never guesses it. `TIMEOUT` means that `COMMIT` was never sent and nothing
@@ -1135,15 +1359,18 @@ result decided after the deadline is `TIMEOUT`, never `SATISFIED`. The
 [timeout cause record](#timeout-cause-record-o3) is written only when the
 server's `WAIT` timed out, not when the deadline ended the read.
 
-`DirectClient(read_limit=..., read_queue=...)` admits at most `read_limit`
-reader sessions at a time and queues at most `read_queue` more in arrival
-order. A read that finds the queue full gets `REJECTED` at once, before it
-opens a connection. Time in the queue counts towards the deadline: a read
-leaves the queue with `TIMEOUT` when only its reserve is left. A read
-without a deadline never queues: it gets `REJECTED` when no session is
-free. The limits count the reads of one client
-object. Other client objects, processes and applications are not counted,
-and writer sessions are not limited.
+`DirectClient(read_limit=..., read_queue=..., connection_limit=...)` admits at
+most `read_limit` reader sessions at a time, 8 by default, and queues at most
+`read_queue` more in arrival order, 16 by default. A read that finds the queue
+full gets `REJECTED` at once, before it opens a connection. Time in the queue
+counts towards the deadline: a read leaves the queue with `TIMEOUT` when only
+its reserve is left. `connection_limit`, 32 by default, bounds the connections
+to one target, writer sessions and cancels included; a session beyond it gets
+`REJECTED:CONNECTION_LIMIT`. Every bound is finite and counts the work of one
+client object. Other client objects, processes and applications are not
+counted, and neither are the connections of the diagnostics sampler. A client
+object belongs to the process that made it, and after a fork the child gets
+`REJECTED`.
 
 Cases O1-D and O3-D run on a writer with one synchronous standby and one
 asynchronous standby for the reads. The client reaches the writer through
@@ -1168,10 +1395,13 @@ checks the case's condition: the wait that the server showed for `COMMIT`
 or the write, the relay's changes, the paused replay and the replayed lock.
 It requires the cancel warning in the writer's log for case `a`, no
 `COMMIT` for case `b`, and a committed write for cases `a`, `c` and `d`. It
-checks the `WAIT` time taken from the deadline and the number of records.
+checks the `WAIT` time taken from the deadline and the number of records, and
+whether each result says truly that it was decided before its deadline.
 Every `SATISFIED` read must end before its deadline, with the receipt of
 its own write in its snapshot, the released receipt and the `COMMIT`
 record of its transaction. The summary counts false `SATISFIED` results.
+`--caller application` runs the cases with the bounded application profile,
+whose reads are judged by the row of their own write.
 
 ```bash
 run=$(mktemp -d)
@@ -1193,9 +1423,10 @@ without the client's limits. The audit replays the client's admissions
 under the request names. Instead of the gate's budget, it checks that each
 deadline started with its request, that every answer came by the deadline
 plus one second, that no `SATISFIED` result was released after its
-deadline, and that every `WAIT` asked for the time left before the reserve. `deadline-unbounded` must exceed the
-limits on the waits and backends of the standby. Only a run of all three
-arms can pass.
+deadline, and that every `WAIT` asked for the time left before the reserve.
+`deadline-unbounded` must exceed the limits on the waits and backends of the
+standby. Only a run of all three arms can pass. `--caller application` runs
+the arms with the bounded application profile.
 
 ```bash
 PG_CONFIG="$PG_CONFIG" python3 -B lab/verify_overload.py --deadline --root "$run/o2d" \

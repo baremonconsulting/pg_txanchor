@@ -26,7 +26,7 @@ from test_txa59_issuing_lineage_audit import Group, audit  # noqa: E402  (the mo
 from test_txa59_recorded_read import Answer, Evidence, Node, token  # noqa: E402
 
 from issuing_lineage_schedule import (  # noqa: E402
-    GROUPS, QUALIFICATION, SEEDS, SENSITIVITY, derived_incarnation, plan,
+    CALLERS, GROUPS, QUALIFICATION, SEEDS, SENSITIVITY, derived_incarnation, plan,
 )
 
 cases = load_driver("issuing_lineage_cases")
@@ -742,7 +742,10 @@ class UnopenedReadTests(unittest.TestCase):
                 policy_after=(2, "digest"),
                 observations=dict(initial=dict(completed=dict(end=END), node="sibling-reader"),
                                   final=dict(completed=dict(end=END + 8), node="sibling-reader")),
-                record_checks={}, events=[], dials=[1, 1], outcome="AUTHORITY_UNKNOWN", rows=None))
+                record_checks={}, events=[], dials=[1, 1], outcome="AUTHORITY_UNKNOWN", rows=None, reason=None,
+                revision=None, validity=None,
+                # No cycle ran for this read, so it has no decision of one.
+                core=None, in_time=None, binding=None, state=None, warnings=[], incarnation=None))
 
     def test_the_outcome_and_the_connections_are_recorded_as_they_were(self):
         row, = self.attempt(refusal="TOPOLOGY_CHANGED", dialed=True)["app-reads"]
@@ -857,16 +860,18 @@ class DriverTests(unittest.TestCase):
     def run_driver(self, *arguments, scenario=None, running=False, ports=None):
         launched = []
 
-        def run_group(root, port, group_scenario, *, barrier=False, source_hash=None):
+        def run_group(root, port, group_scenario, *, barrier=False, source_hash=None, make):
             root.mkdir()
-            fixture = SimpleNamespace(running={"left": 1} if running else {}, root=root, source_hash=source_hash)
+            fixture = SimpleNamespace(running={"left": 1} if running else {}, root=root, source_hash=source_hash,
+                                      made=make)
             launched.append((root, port, barrier))
             group_scenario(fixture)
 
-        def run(fixture, step, group, seed):
+        def run(fixture, step, group, seed, caller):
+            self.assertIs(fixture.made, driver.FIXTURES[caller])
             if scenario is not None:
                 scenario(group, seed)
-            Group(group, seed, fixture.source_hash, step=step).write(fixture.root)
+            Group(group, seed, fixture.source_hash, step=step, caller=caller).write(fixture.root)
 
         with tempfile.TemporaryDirectory() as directory:
             manifest = Path(directory) / "source.sha256"
@@ -886,21 +891,25 @@ class DriverTests(unittest.TestCase):
 
     def test_a_complete_run_is_audited(self):
         status, result, launched, (verdict, report), _ = self.run_driver()
-        self.assertEqual((status, result["result"], result["step"], result["seeds"]),
-                         (0, "COMPLETE", QUALIFICATION, list(SEEDS)))
-        self.assertEqual(result["groups"], [dict(seed=seed, group=group, cleanup="complete")
-                                            for seed in SEEDS for group in GROUPS[QUALIFICATION]])
-        self.assertEqual([(root.parent.name, root.name, port, barrier) for root, port, barrier in launched],
-                         [(str(seed), group, 27000, False) for seed in SEEDS for group in GROUPS[QUALIFICATION]])
+        self.assertEqual((status, result["result"], result["step"], result["callers"], result["seeds"]),
+                         (0, "COMPLETE", QUALIFICATION, list(CALLERS), list(SEEDS)))
+        order = [(caller, seed, group) for caller in CALLERS for seed in SEEDS for group in GROUPS[QUALIFICATION]]
+        self.assertEqual(result["groups"], [dict(caller=caller, seed=seed, group=group, cleanup="complete")
+                                            for caller, seed, group in order])
+        self.assertEqual([(*root.parts[-3:], port, barrier) for root, port, barrier in launched],
+                         [(caller, str(seed), group, 27000, False) for caller, seed, group in order])
         # The model answers as the client with the binding does: the audit runs and passes.
         self.assertEqual((verdict, report["result"], report["step"]), (0, "PASS", QUALIFICATION))
-        self.assertEqual((report["false_satisfied"], report["gaps"]), (0, []))
+        self.assertEqual((report["false_satisfied"], report["gaps"], list(report["callers"])), (0, [], list(CALLERS)))
 
-    def test_the_seeds_are_those_of_the_command_line(self):
-        status, result, launched, (verdict, report), _ = self.run_driver("--seed", "7", "--seed", "9")
-        self.assertEqual((status, result["seeds"], report["seeds"]), (0, [7, 9], [7, 9]))
-        self.assertEqual((verdict, report["reads"]), (0, 2 * 76))
-        self.assertEqual(len(launched), 2 * len(GROUPS[QUALIFICATION]))
+    def test_the_seeds_and_the_callers_are_those_of_the_command_line(self):
+        for chosen in (CALLERS[1:], CALLERS[:1]):
+            status, result, launched, (verdict, report), _ = self.run_driver(
+                "--seed", "7", "--seed", "9", "--caller", *chosen)
+            self.assertEqual((status, result["seeds"], report["seeds"]), (0, [7, 9], [7, 9]))
+            self.assertEqual((result["callers"], list(report["callers"])), (list(chosen), list(chosen)))
+            self.assertEqual((verdict, report["reads"]), (0, 2 * 76))
+            self.assertEqual(len(launched), 2 * len(GROUPS[QUALIFICATION]))
 
     def test_the_step_that_ran_before_the_binding_is_not_offered(self):
         # Its plans are kept for the audit of its recorded run; the driver runs the qualification only.
@@ -929,7 +938,8 @@ class DriverTests(unittest.TestCase):
     def test_a_server_left_running_fails_the_run(self):
         status, result, _, (verdict, report), output = self.run_driver(running=True)
         self.assertEqual((status, result["result"]), (1, "FAIL"))
-        self.assertEqual(result["groups"], [dict(seed=SEEDS[0], group="siblings", cleanup="failed")])
+        self.assertEqual(result["groups"], [dict(caller=CALLERS[0], seed=SEEDS[0], group="siblings",
+                                                 cleanup="failed")])
         self.assertIn("fixture still running after cleanup", output)
         self.assertEqual((verdict, report["result"]), (2, "BLOCKED"))
 
@@ -945,11 +955,12 @@ class DriverTests(unittest.TestCase):
         self.run_driver(ports=lambda first, runs: checked.append((first, runs)))
         self.assertEqual(checked, [(27000, 1)])
 
-    def test_a_repeated_seed_or_a_relative_root_is_refused(self):
+    def test_a_repeated_seed_or_caller_or_a_relative_root_is_refused(self):
         with tempfile.TemporaryDirectory() as directory:
             manifest = Path(directory) / "source.sha256"
             manifest.write_text("")
             for arguments in (["--root", str(Path(directory) / "run"), "--seed", "7", "--seed", "7"],
+                              ["--root", str(Path(directory) / "run"), "--caller", "receipt", "--caller", "receipt"],
                               ["--root", "run"]):
                 with self.assertRaisesRegex(RuntimeError, "invalid run identity"):
                     driver.main([*arguments, "--port", "27000", "--source-manifest", str(manifest)])

@@ -172,6 +172,9 @@ class Observation:
     backend: int
     # An operator declaration about the endpoint, supplied by the lab.
     unsupported: bool = False
+    # The whole identity of the backend, where the statement returned it.  A process ID alone can
+    # come back as another backend.
+    incarnation: object = None
 
 
 def eligibility(authority, observation, point):
@@ -234,7 +237,8 @@ def release(authority, initial, final, anchor, *, pre_snapshot=None):
         return "UNSUPPORTED"
     if pre_snapshot != COVERED:
         return pre_snapshot
-    if (initial.endpoint, initial.backend) != (final.endpoint, final.backend):
+    if ((initial.endpoint, initial.backend, initial.incarnation) !=
+            (final.endpoint, final.backend, final.incarnation)):
         return "TOPOLOGY_CHANGED"
     verdict = eligibility(authority, final, final.started)
     if verdict != COVERED:

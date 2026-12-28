@@ -2,19 +2,25 @@
 """Independent audit of the evidence of TXA-57, cases O1-D and O3-D.
 
 The audit reads only the evidence files of a run (plan.json, deadline-runs.jsonl, records.jsonl
-and the server logs); it imports nothing from the driver.  Every run of every case is
-checked against PLAN, which the driver imports from here:
+and the server logs); it imports nothing from the driver.  One run takes every case through one
+caller of the client, the receipt workload or the application profile; "the table" is the one that
+this caller writes.  Every run of every case is checked against PLAN, which the driver imports from
+here:
 
 - the deadline of the request is its budget, and the client returned within the
   deadline plus HARD_GRACE_S, whatever the servers and the network did;
-- zero false SATISFIED: a SATISFIED read ended before its deadline, its snapshot holds
-  the receipt of the request's own write with the XID of the capture, the client
-  released that receipt, the writer has the COMMIT record of that XID, and the release
-  observation came from the standby;
+- zero false SATISFIED: a SATISFIED read ended before its deadline, the client released what
+  its snapshot held, that is the one row which the writer holds for the request's own write,
+  written by the transaction of the capture, the writer has the COMMIT record of that
+  transaction, and the release observation came from the standby;
+- the result of every read and of every write follows from the outcome of the cycle, which ran
+  on the one backend that the record names: a read that only the workload's own check refused is
+  a finding (audit_core.py), and a result that was in time returned by its deadline;
 - each capture reports the state of its write and never guesses it: EXACT when the
   server's WARNING shows that a cancel ended COMMIT's wait for the synchronous standby,
   TIMEOUT only when COMMIT was never sent and nothing committed, COMMIT_UNKNOWN when
-  the connection was lost or held, while the writer committed;
+  the connection was lost or held, while the writer committed; and the write state agrees with
+  the rows that the writer holds;
 - the condition of each case held: the wait the server showed before the deadline, the
   relay's mode changes, the paused replay, the replayed lock;
 - a WAIT that the server ended with its own timeout left exactly one TXA-28 record, and
@@ -28,11 +34,19 @@ import argparse
 import json
 from pathlib import Path
 
+from audit_core import (origin_findings, own_write_findings, read_findings, record_findings, timing_findings,
+                        write_findings)
+from audit_lineage import lsn
+from lineage import ancestry_digest
+
+CALLERS = ("receipt", "application")
 HARD_GRACE_S = 1.0       # the client shuts the socket down this long after the deadline
 RETURN_SLACK_S = 0.25    # scheduling slack on top of that bound
 GRACE_EARLY_S = 0.05     # a return through the socket shutdown comes no sooner than this before it
 DEADLINE_SLACK_S = 0.01  # the deadline starts with the case
 CHARGE_SLACK_MS = 5      # the WAIT asks for the time left before the reserve
+CLOCK_SLACK_S = 0.05     # between the client's last look at its clock and the driver's
+RESERVE_S = 1.0          # what the client keeps of a read's deadline for the steps after its WAIT
 CANCEL_WARNING = "canceling wait for synchronous replication due to user request"
 
 PLAN = {
@@ -42,7 +56,7 @@ PLAN = {
         capture="EXACT", expired=True, read="TIMEOUT", control="SATISFIED"),
     "b-write-blocked": dict(
         family="O1-D", budget_s=3.0, reserve_s=1.0, wait_ms=None,
-        condition="the lab holds a SHARE lock on txanchor.capture_receipts",
+        condition="the lab holds a SHARE lock on the table",
         capture="TIMEOUT", expired=True, read=None, control=None),
     "c-connection-lost": dict(
         family="O1-D", budget_s=10.0, reserve_s=1.0, wait_ms=None,
@@ -63,11 +77,17 @@ PLAN = {
         capture="EXACT", expired=False, read="TIMEOUT", control=None),
     "g-read-blocked": dict(
         family="O3-D", budget_s=3.0, reserve_s=1.0, wait_ms=60000,
-        condition="after the capture the writer holds an ACCESS EXCLUSIVE lock on "
-                  "txanchor.capture_receipts; the standby replays it, so the read's snapshot waits",
+        condition="after the capture the writer holds an ACCESS EXCLUSIVE lock on the table; "
+                  "the standby replays it, so the read's snapshot waits",
         capture="EXACT", expired=False, read="TIMEOUT", control=None),
 }
 WRITTEN = ("a-commit-cancelled", "c-connection-lost", "d-network-held")
+# This read is asked for after its deadline, so it gets no session.  Every other request had its cycle.
+NOT_SERVED = {("a-commit-cancelled", "read"): {"TIMEOUT:DEADLINE"}}
+# The state that each capture has to report.  The one that is TIMEOUT had sent its write.
+STATES = {"EXACT": "COMMITTED", "COMMIT_UNKNOWN": "UNKNOWN", "TIMEOUT": "NOT_COMMITTED"}
+# A cancelled wait for the synchronous standby ends with COMMIT, and with a warning.
+WARNINGS = {"a-commit-cancelled": ("01000",)}
 
 
 def read_jsonl(path):
@@ -86,8 +106,9 @@ def quantile(values, q):
 class Run:
     """The evidence of one run of one case."""
 
-    def __init__(self, run, logs, records):
+    def __init__(self, run, logs, records, origin):
         self.run = run
+        self.origin = origin
         self.case = run["case"]
         self.plan = PLAN[self.case]
         self.logs = logs
@@ -137,9 +158,34 @@ class Run:
             self.find("outcome", f"capture {capture.get('outcome')} expired {capture.get('expired')}, planned "
                                  f"{self.plan['capture']} expired {self.plan['expired']}")
         for part in ("read", "control"):
-            got = (self.run.get(part) or {}).get("outcome")
+            entry = self.run.get(part)
+            got = (entry or {}).get("outcome")
             if got != self.plan[part]:
                 self.find("outcome", f"{part} {got}, planned {self.plan[part]}")
+            if got is not None:
+                # The request read with the token of its own write.
+                for code, detail in read_findings(dict(entry, token=capture["token"]), entry["trace"],
+                                                  backend=entry["pid"], timed=True,
+                                                  early=NOT_SERVED.get((self.case, part), ())):
+                    self.find(code, f"{part}: {detail}")
+        if capture.get("outcome") is not None:
+            for code, detail in write_findings(
+                    dict(capture, request=self.run["request"]), capture["trace"], self.run["server"]["effects"] or [],
+                    state=STATES[self.plan["capture"]], backend=capture["pid"], timed=True,
+                    warnings=WARNINGS.get(self.case, ())):
+                self.find(code, f"capture: {detail}")
+        if capture.get("outcome") == "EXACT":
+            commit = self.run["server"].get("commit") or dict(start_lsn=None, end_lsn=None)
+            for code, detail in record_findings(capture["token"], *(
+                    position and lsn(position) for position in (commit["start_lsn"], commit["end_lsn"]))) + \
+                    origin_findings(capture["token"], **self.origin):
+                self.find(code, f"capture: {detail}")
+        for part in ("capture", "read", "control"):
+            entry = self.run.get(part)
+            if entry and entry.get("finished") is not None:
+                for code, detail in timing_findings(entry, entry["finished"], entry.get(
+                        "deadline_at", self.run["deadline_at"]), CLOCK_SLACK_S, RESERVE_S):
+                    self.find(code, f"{part}: {detail}")
 
     # --- zero false SATISFIED --------------------------------------------------------------
     def check_satisfied(self):
@@ -153,12 +199,9 @@ class Run:
             if entry["finished"] > entry["deadline_at"]:
                 self.find("satisfied-after-deadline", f"{part} released {entry['finished'] - entry['deadline_at']:.3f} s "
                                                       f"after its deadline")
-            snapshot = (phases(entry, "snapshot") or [{}])[-1]
-            receipt = (snapshot.get("receipts") or {}).get(request)
-            if receipt is None or receipt[0] != request or xid is None or int(receipt[2]) != xid:
-                self.find("false-satisfied", f"{part}: snapshot receipt {receipt} for XID {xid}")
-            elif entry.get("receipt") != receipt:
-                self.find("false-satisfied", f"{part}: released {entry.get('receipt')}, snapshot had {receipt}")
+            for code, detail in own_write_findings(dict(entry, request=request), entry["trace"],
+                                                   self.run["server"]["effects"] or [], xid):
+                self.find(code, f"{part}: {detail}")
             if self.run["server"].get("commit") is None:
                 self.find("false-satisfied", f"{part}: no COMMIT record for XID {xid} on the writer")
             release = [p for p in phases(entry, "replay") if p.get("stage") == "release"]
@@ -171,8 +214,8 @@ class Run:
     # --- the cases -------------------------------------------------------------------------
     def check_written(self):
         server = self.run["server"]
-        if server.get("commit") is None or server.get("receipts") != 1:
-            self.find("write-lost", f"commit record {server.get('commit')}, {server.get('receipts')} receipts")
+        if server.get("commit") is None or len(server["effects"] or []) != 1:
+            self.find("write-lost", f"commit record {server.get('commit')}, the writer holds {server['effects']}")
 
     def check_case(self):
         run, capture = self.run, self.run["capture"]
@@ -194,12 +237,14 @@ class Run:
         elif self.case == "b-write-blocked":
             if self.waited("Lock", "relation", deadline) is None:
                 self.find("stall-unseen", "the write was never seen waiting on the lock")
+            if not phases(capture, "before_write"):
+                self.find("condition", "the write was not sent")
             if phases(capture, "before_commit"):
                 self.find("commit-sent", "COMMIT was sent")
             if capture.get("finished", deadline) < deadline:
                 self.find("early-return", f"the write ended at {capture['finished']}, before the deadline")
-            if run["server"].get("receipts") != 0:
-                self.find("receipt-visible", f"{run['server'].get('receipts')} receipts on the writer")
+            if run["server"]["effects"] != []:
+                self.find("write-visible", f"the writer holds {run['server']['effects']}")
             if run["server"].get("commit") is not None:
                 self.find("committed", f"COMMIT record {run['server']['commit']}")
         elif self.case == "c-connection-lost":
@@ -288,6 +333,10 @@ def audit(path):
     plan = json.loads((root / "plan.json").read_text())
     runs = read_jsonl(root / "deadline-runs.jsonl")
     records = read_jsonl(root / "records.jsonl") if (root / "records.jsonl").exists() else []
+    # The declaration never changes in this suite.
+    declared, = read_jsonl(root / "authority.jsonl")
+    origin = dict(system=declared["system"], database=declared["database"], timeline=declared["timeline"],
+                  ancestry=ancestry_digest(declared["forks"]))
     logs = {node: (root / f"{node}.log").read_bytes() if (root / f"{node}.log").exists() else b""
             for node in ("writer", "reader", "sync")}
     by_request = {}
@@ -300,6 +349,8 @@ def audit(path):
     for case in plan["cases"]:
         if plan["plan"].get(case) != PLAN.get(case):
             problems.append(f"plan: case {case} ran as {plan['plan'].get(case)}, the audit plans {PLAN.get(case)}")
+    if plan.get("caller") not in CALLERS:
+        problems.append(f"plan: unknown caller {plan.get('caller')}")
     if plan.get("hard_grace_s") != HARD_GRACE_S:
         problems.append(f"plan: hard grace {plan.get('hard_grace_s')} s, the audit expects {HARD_GRACE_S} s")
     known = {run["request"] for run in runs}
@@ -312,10 +363,11 @@ def audit(path):
             continue
         sliced = {node: logs[node][start:end].decode(errors="replace")
                   for node, (start, end) in (run.get("logs") or {}).items() if node in logs}
-        item = Run(run, sliced, by_request.get(run["request"], []))
+        item = Run(run, sliced, by_request.get(run["request"], []), origin)
         problems += [f"{run['case']}/r{run['rep']} {code}: {detail}" for code, detail in item.check()]
         audited.append(item)
     summary = dict(result="FAIL" if problems or not runs else "PASS", problems=len(problems), runs=len(runs),
+                   caller=plan.get("caller"),
                    satisfied=sum(item.satisfied for item in audited),
                    false_satisfied=sum(item.false_satisfied for item in audited),
                    cases=summarize(audited))

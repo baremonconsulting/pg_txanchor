@@ -105,26 +105,23 @@ class ReportLabContractTests(unittest.TestCase):
         self.assertIn("--cycles", step)
         self.step("Scan server logs after the TXA-44 reference client")
 
-    def test_matrix_and_client_follow_the_client_rules(self):
+    def test_the_matrix_follows_the_client_rules(self):
+        """The matrix talks to a server by itself; test_txa61_lease.py runs the same rules in the client."""
         oracle = (ROOT / "lab/capture_oracle.py").read_text(encoding="utf-8")
-        client = (ROOT / "lab/direct_client.py").read_text(encoding="utf-8")
-        for source in (oracle, client):
-            self.assertIn("token_report.NEGOTIATE_SQL", source)
-            self.assertIn("token_report.armed_sequence(", source)
-            self.assertIn("token_report.reported_outcome(", source)
-            self.assertIn("get_parameter_status(token_report.PARAMETER)", source)
+        self.assertIn("negotiation.NEGOTIATE_SQL", oracle)
+        self.assertIn("token_report.report_supported(", oracle)
+        self.assertIn("token_report.armed_sequence(", oracle)
+        self.assertIn("token_report.reported_outcome(", oracle)
+        self.assertIn("get_parameter_status(token_report.PARAMETER)", oracle)
         fixture = (ROOT / "lab/direct_fixture.py").read_text(encoding="utf-8")
         self.assertIn("txanchor.arm(text, text)", fixture)
 
-    def test_reference_client_stays_with_take_when_negotiation_fails(self):
-        """Rule 1: a negotiation that fails for a missing privilege or a function
-        the session's library lacks leaves the client with take."""
-        client = (ROOT / "lab/direct_client.py").read_text(encoding="utf-8")
-        body = client.split("def _report_delivery(self):", 1)[1].split("\n    def ", 1)[0]
-        self.assertIn("except psycopg2.Error as error:", body)
-        self.assertIn("token_report.negotiation_refused(error.pgcode)", body)
+    def test_the_client_suite_takes_each_privilege_away(self):
         cases = (ROOT / "lab/direct_report_cases.py").read_text(encoding="utf-8")
-        self.assertIn("REVOKE EXECUTE ON FUNCTION txanchor.capabilities() FROM txanchor_client", cases)
+        for function in ("txanchor.arm(text, text)", "txanchor.capabilities()"):
+            with self.subTest(function=function):
+                self.assertIn(f"REVOKE EXECUTE ON FUNCTION {function} FROM txanchor_client", cases)
+                self.assertIn(f"GRANT EXECUTE ON FUNCTION {function} TO txanchor_client", cases)
 
     def test_install_check_follows_the_control_file(self):
         """The TXA-7 installation check expects the default version of the
@@ -166,10 +163,10 @@ class ReportDocumentationTests(unittest.TestCase):
         self.assertIn("lab/README.md#token-report-experimental", readme)
 
     def test_lab_guide_gives_the_negotiation_query_and_the_grant(self):
-        token_report = lab_module("token_report")
         guide = read("lab/README.md")
         section = guide.split("### Token report (experimental)", 1)[1].split("\n## ", 1)[0]
-        self.assertIn(squeeze(token_report.NEGOTIATE_SQL), squeeze(section))
+        self.assertIn("SELECT txanchor.negotiate(), pg_catalog.has_function_privilege( "
+                      "pg_catalog.to_regprocedure('txanchor.arm(text, text)'), 'EXECUTE');", squeeze(section))
         self.assertIn("R1:<seq>:<request-id>:<outcome>", section)
         grant = guide.split("CREATE ROLE txanchor_client NOLOGIN;", 1)[1].split("```", 1)[0]
         self.assertIn("txanchor.arm(text, text)", grant)
@@ -216,7 +213,8 @@ class ReportDocumentationTests(unittest.TestCase):
         validation = squeeze(read("docs/validation.md"))
         self.assertIn("including a logical replication connection, receives the empty value at startup",
                       validation)
-        self.assertIn("A role without EXECUTE on `arm(text, text)` or on `capabilities()`", validation)
+        self.assertIn("A role without EXECUTE on `arm(text, text)` negotiates no token report", validation)
+        self.assertIn("A role without EXECUTE on `capabilities()` keeps the token report", validation)
 
 
 class ReportClientRuleTests(unittest.TestCase):
@@ -235,17 +233,10 @@ class ReportClientRuleTests(unittest.TestCase):
         self.assertFalse(supported("pg_txanchor/0.5.0 txa-v2-exact direct-physical", None))
         self.assertFalse(supported("pg_txanchor/0.7.0 token-reporting", True))
         self.assertFalse(supported(None, True))
-
-    def test_a_negotiation_refused_by_privilege_or_function_means_take(self):
-        """Rule 1: insufficient privilege on capabilities() (42501) and a
-        function the session's library lacks (42883) offer no token report;
-        any other error stays an error."""
-        refused = self.rules.negotiation_refused
-        self.assertTrue(refused("42501"))
-        self.assertTrue(refused("42883"))
-        for code in (None, "", "08006", "57014", "57P01", "40001", "42P01", "XX000"):
-            with self.subTest(code=code):
-                self.assertFalse(refused(code))
+        # The words of negotiate() come as a set.
+        self.assertTrue(supported(frozenset({"token-report", "another"}), True))
+        self.assertFalse(supported(frozenset({"token-reporting"}), True))
+        self.assertFalse(supported(frozenset(), True))
 
     def test_only_armed_with_a_sequence_number_arms(self):
         sequence = self.rules.armed_sequence

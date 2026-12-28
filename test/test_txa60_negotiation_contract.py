@@ -283,7 +283,8 @@ class NegotiationDocumentationTests(unittest.TestCase):
         self.assertIn("target list of a prepared statement", checks)
         # What ends the state, and what the client sends, stay as they were.
         self.assertIn("One top-level statement in the simple query protocol", guide)
-        self.assertIn("repetition rule of the client ran only against scripted answers", checks)
+        self.assertIn("The repetition rule of the client therefore runs live only in a case of the shared "
+                      "protected cycle checks", checks)
 
     def test_guide_says_what_the_capability_word_means(self):
         """The word is about the backend that answers, and about publishing: the server does not
@@ -355,27 +356,31 @@ class NegotiationDocumentationTests(unittest.TestCase):
                       "session user and the current user", "`lab/negotiation.py`"):
             self.assertIn(words, guide, words)
 
-    def test_documents_do_not_call_the_kept_result_qualified(self):
+    def test_documents_say_for_what_the_kept_result_is_used(self):
         for name, text in (("lab/README.md", self.guide()), ("CHANGELOG.md", self.changelog()),
                            ("docs/validation.md", self.checks()),
                            ("README.md", part(read("README.md"), "**Contract negotiation.**", "\n- **"))):
             with self.subTest(document=name):
                 self.assertIn("for the life of one session", text)
-                self.assertRegex(text, r"not (been )?qualified")
-                self.assertIn("TXA-61", text)
+        # The checks of the negotiation alone do not show that later cycles may use the result.
+        self.assertIn("not by the checks above", self.checks())
 
-    def test_token_report_negotiation_is_described_as_unchanged(self):
-        # The reference client still decides about the token report with capabilities().
+    def test_the_earlier_functions_are_described_as_unchanged_and_unused(self):
+        # The reference client reads neither string, also not for the token report.
         for name, text in (("lab/README.md", self.guide()), ("CHANGELOG.md", self.changelog())):
             with self.subTest(document=name):
                 self.assertIn("`txanchor.capabilities()`", text)
                 self.assertIn("`txanchor.probe_version()`", text)
+        for name in ("direct_client", "backend_lease", "protected_cycle", "contract_sql", "receipt_workload",
+                     "application_profile"):
+            code = re.sub(r'""".*?"""|#[^\n]*', "", read(f"lab/{name}.py"), flags=re.S)
+            self.assertNotRegex(code, r"txanchor\.(capabilities|probe_version)\(", name)
 
     def test_changelog_names_the_upgrade_steps_and_the_visible_changes(self):
         changelog = self.changelog()
         for fact in ("experimental", "`txanchor.negotiate()`", "ALTER EXTENSION pg_txanchor UPDATE",
                      "42883", "must reconnect", "`shared_preload_libraries`", "restart",
-                     "first statement of every session", "`lab/verify_negotiation.py`"):
+                     "sends the negotiation in every session", "`lab/verify_negotiation.py`"):
             self.assertIn(fact, changelog, fact)
         self.assertLess(read("CHANGELOG.md").index("## 0.7.0 — unreleased"),
                         read("CHANGELOG.md").index("## Unreleased — laboratory qualification (SQL version 0.6.0)"))
@@ -454,7 +459,7 @@ class NegotiationWorkflowTests(unittest.TestCase):
         runs = int(re.search(r"RUNS=\$\{TXA3_RUNS:-([0-9]+)\}", lineage).group(1))
         others.update(range(txa3, txa3 + runs * per_seed))
         others.update(range(15491, 15491 + 100))
-        self.assertEqual(3, len(re.findall(r"--port ([0-9]+)", self.ci)) - 1)
+        self.assertEqual(4, len(re.findall(r"--port ([0-9]+)", self.ci)) - 1)
         self.assertFalse(block & others, sorted(block & others))
         self.assertTrue(max(block) < 32768)
 

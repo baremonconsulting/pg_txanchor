@@ -25,9 +25,9 @@ STEPS = {
     "fault-prepare", "fault-token", "fault-read", "wait-witness", "fault-inject",
     "promotion-request", "promotion-trigger", "promotion-complete",
     "fault-verify", "fault-revalidate", "fault-complete", "cleanup",
-    "before_history", "replay", "preliminary", "wait_finished", "pre_snapshot",
-    "transaction_open", "snapshot", "before_release",
-    "read_error",
+    "issuing_lineage", "before_history", "replay", "preliminary", "wait_started", "wait_finished",
+    "pre_snapshot", "transaction_open", "snapshot", "before_release",
+    "read_error", "internal_error",
 }
 OUTCOMES = READ_OUTCOMES | {
     "EXACT", VERIFIED, WAL_UNKNOWN, PRIVILEGE_UNKNOWN, MISMATCH,

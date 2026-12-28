@@ -11,6 +11,10 @@ import unittest
 from datetime import datetime, timedelta, timezone
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "test"))
+
+import whole_results as whole  # noqa: E402
+
 sys.path.insert(0, str(ROOT / "lab"))
 try:
     audit_module = importlib.import_module("audit_timeout_record")
@@ -89,10 +93,14 @@ def samples(case, arm, design, target, at):
     return writer, standby
 
 
+home = whole.home
+
+
 class Evidence:
     """Consistent evidence for the whole plan, one repetition, that the tests then change."""
 
-    def __init__(self):
+    def __init__(self, caller="receipt", declared=whole.DECLARED):
+        self.caller, self.declared = caller, declared
         self.runs, self.records, self.writer, self.reader = [], [], [], []
         self.settings = [dict(node="writer", name="log_statement", setting="all"),
                          dict(node="reader", name="log_statement", setting="all"),
@@ -106,7 +114,8 @@ class Evidence:
             request = f"o3-{case}-{arm}-1"
             target = 0x3000148 + 0x10000 * index
             exact = plan.get("target") != "lsn"
-            token = f"TXA1:v2:exact:secret-{request}" if exact else None
+            written = target - 0x28, target
+            token = whole.token(request, 700 + index, written) if exact else None
             fingerprint = record.fingerprint(token) if token else None
             wait_end = start + timedelta(seconds=1)
             design = plan["design"] or "REPLAYED"
@@ -129,9 +138,12 @@ class Evidence:
                        captures=1 if exact else 0, forbidden=["reader.txa4.invalid", "127.0.0.1"])
             self.runs.append(run)
             if exact:
+                run.update(self.result(request, outcome, index, written, pid, waits=case != "p-no-stall"), token=token,
+                           commit=dict(zip(("start_lsn", "end_lsn"), map(record.lsn_text, written))))
                 capture = start - timedelta(milliseconds=500)
-                for offset, statement in enumerate(("BEGIN", f"SELECT txanchor.arm('{request}')",
-                                                    f"SELECT txanchor.capture_write('{request}', 'op', 'x')",
+                write = (f"INSERT INTO txa23.orders(id, value) VALUES ({index}, 1)" if caller == "application" else
+                         f"SELECT txanchor.capture_write('{request}', 'op', 'x')")
+                for offset, statement in enumerate(("BEGIN", f"SELECT txanchor.arm('{request}')", write,
                                                     "COMMIT", f"SELECT txanchor.take_commit_token('{request}')")):
                     self.line(self.writer, capture + timedelta(milliseconds=offset), pid + 1, "txa4-direct", statement)
             self.line(self.reader, start, pid, "txa4-direct", "WAIT FOR LSN '0/1' WITH (TIMEOUT '1000ms')")
@@ -155,15 +167,32 @@ class Evidence:
             writer, standby = samples(case, arm, design, target, wait_end + timedelta(milliseconds=40))
             self.records.append(json.loads(record.dumps(record.build_record(context, writer, standby))))
 
+    def result(self, request, outcome, index, written, pid, waits=True):
+        """What the driver keeps of the read on the backend `pid` and of the write behind it."""
+        row = [[index, 1]] if self.caller == "application" else [request, "op", 700 + index]
+        snapshot = (dict(phase="application_snapshot", rows=row) if self.caller == "application" else
+                    dict(phase="snapshot", receipts={request: row}))
+        satisfied, reached = outcome == "SATISFIED", dict(completed=dict(tli=1, end=written[1]))
+        trace = (whole.waited(pid, "success" if satisfied else "timeout") if waits else
+                 whole.compared(pid, **reached))
+        if satisfied:
+            trace += [*(whole.looked(pid, "after_wait", **reached) if waits else ()),
+                      *whole.released(pid, snapshot, "COVERED", whole.seen(pid, **reached), **reached)]
+        return dict(whole.envelope(outcome, pid), xid=700 + index, value=row if satisfied else None, trace=trace,
+                    effects=[dict(value=row, xid=str(700 + index))],
+                    write=dict(whole.envelope("EXACT", pid + 1, state="COMMITTED"),
+                               token=whole.token(request, 700 + index, written)))
+
     @staticmethod
     def line(log, at, pid, app, statement):
         log.append((at, pid, app, statement))
 
     def write(self, root):
         root = pathlib.Path(root)
-        (root / "plan.json").write_text(json.dumps(dict(cases=sorted(PLAN), repeat=1)))
+        (root / "plan.json").write_text(json.dumps(dict(cases=sorted(PLAN), repeat=1, caller=self.caller)))
         (root / "diagnostic-sql.json").write_text(json.dumps(SQL))
-        for name, items in (("runs", self.runs), ("records", self.records), ("settings", self.settings)):
+        for name, items in (("runs", self.runs), ("records", self.records), ("settings", self.settings),
+                            ("authority", [self.declared])):
             (root / f"{name}.jsonl").write_text("".join(json.dumps(item) + "\n" for item in items))
         for name, log in (("writer", self.writer), ("reader", self.reader)):
             lines = [f"{log_time(at)} UTC [{pid}] [{app}] LOG:  statement: {statement}"
@@ -183,6 +212,8 @@ def lose_condition(evidence, request, outcome):
     run = evidence.run(request)
     target = audit_module.lsn(run["target"]["lsn"])
     run.update(outcome=outcome, wait_status="success", stats=dict(submitted=0, written=0, skipped=0, failed=0))
+    if run["target"]["kind"] == "exact":
+        run.update(evidence.result(request, outcome, run["xid"] - 700, (target - 0x28, target), run["reader_pid"]))
     run["observations"] = [observation(item["label"], run["case"], "REPLAYED", target,
                                        audit_module.stamp(item["started"])) for item in run["observations"]]
     evidence.records.remove(evidence.rec(request))
@@ -208,11 +239,76 @@ class AuditTests(unittest.TestCase):
                                                                                                summary["result"])
 
     def test_consistent_evidence_passes(self):
-        summary = self.audit(Evidence())
-        failing = {name: check for name, check in summary["checks"].items() if check["status"] != "PASS"}
-        self.assertEqual({}, failing)
-        self.assertEqual("PASS", summary["result"])
-        self.assertEqual(len(Evidence().records), summary["records"])
+        for caller in ("receipt", "application"):
+            with self.subTest(caller=caller):
+                summary = self.audit(Evidence(caller))
+                failing = {name: check for name, check in summary["checks"].items() if check["status"] != "PASS"}
+                self.assertEqual({}, failing)
+                self.assertEqual("PASS", summary["result"])
+                self.assertEqual(len(Evidence().records), summary["records"])
+
+    def test_an_unknown_caller_fails(self):
+        self.assertCheck(self.audit(Evidence("another")), "evidence")
+
+    def test_a_result_that_does_not_follow_from_the_cycle_fails(self):
+        for change in (dict(core="SATISFIED"), dict(core=None, binding=None, outcome="SATISFIED"),
+                       dict(binding="none"), dict(core=None, binding=None, incarnation=None), dict(incarnation=None),
+                       dict(incarnation=home(1)), dict(reader_pid=1), dict(trace=None)):
+            with self.subTest(change=change):
+                evidence = Evidence()
+                evidence.run("o3-c3a-replay-paused-monitor-1").update(change)
+                self.assertCheck(self.audit(evidence), "core")
+
+    def test_a_satisfied_read_of_another_row_fails(self):
+        for change in ("value", "effects", "xid"):
+            with self.subTest(change=change):
+                evidence = Evidence()
+                run = evidence.run("o3-p-no-stall-monitor-1")
+                run[change] = dict(value=["x", "op", 1], effects=[], xid=1)[change]
+                self.assertCheck(self.audit(evidence), "core")
+
+    def test_a_read_of_another_dependency_than_its_own_write_fails(self):
+        name = "o3-c3a-replay-paused-monitor-1"
+        run = Evidence().run(name)
+        for change in (dict(token=None), dict(token=whole.token(name, run["xid"] + 1)), dict(xid=run["xid"] + 1),
+                       dict(token=whole.token("another", run["xid"])), dict(token_sha256="0" * 16)):
+            with self.subTest(change=change):
+                evidence = Evidence()
+                evidence.run(name).update(change)
+                self.assertCheck(self.audit(evidence), "core")
+
+    def test_a_token_or_a_target_of_another_commit_record_fails(self):
+        name = "o3-c3a-replay-paused-monitor-1"
+        commit = Evidence().run(name)["commit"]
+        for change in (dict(commit=dict(commit, start_lsn="0/1")), dict(commit=dict(commit, end_lsn="0/1")),
+                       dict(commit=None), dict(target=dict(kind="exact", lsn="0/1", timeline=1))):
+            with self.subTest(change=change):
+                evidence = Evidence()
+                evidence.run(name).update(change)
+                self.assertCheck(self.audit(evidence), "core")
+
+    def test_a_token_of_another_history_than_the_declared_one_fails(self):
+        for changes in (dict(timeline=2), dict(forks=[[3, 0x100000]]), dict(system=8), dict(database=6)):
+            with self.subTest(**changes):
+                summary = self.audit(Evidence(declared=dict(whole.DECLARED, **changes)))
+                self.assertCheck(summary, "core")
+                self.assertEqual({"other-origin"}, {problem.split(": ")[1] for problem in
+                                                    summary["checks"]["core"]["problems"]})
+
+    def test_a_row_released_by_a_node_that_had_not_replayed_its_commit_fails(self):
+        evidence = Evidence()
+        look = evidence.run("o3-p-no-stall-monitor-1")["trace"][-1]["observation"]
+        look["completed"] = dict(tli=1, end=look["completed"]["end"] - 1)
+        summary = self.audit(evidence)
+        self.assertCheck(summary, "core")
+        self.assertIn("not-covered", summary["checks"]["core"]["problems"][0])
+
+    def test_a_write_state_that_the_writer_contradicts_fails(self):
+        for change in (dict(state="UNKNOWN"), dict(core=None), dict(incarnation=None), dict(token=None)):
+            with self.subTest(change=change):
+                evidence = Evidence()
+                evidence.run("o3-c3a-replay-paused-monitor-1")["write"].update(change)
+                self.assertCheck(self.audit(evidence), "core")
 
     def test_observer_classes(self):
         target = 0x4000000
@@ -225,11 +321,19 @@ class AuditTests(unittest.TestCase):
 
     def test_missing_evidence_is_blocked(self):
         evidence = Evidence()
+        for name in ("plan.json", "runs.jsonl", "settings.jsonl", "diagnostic-sql.json", "authority.jsonl",
+                     "reader.log"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as root:
+                evidence.write(root)
+                (pathlib.Path(root) / name).unlink()
+                self.assertCheck(audit_module.audit(root), "evidence", "BLOCKED")
+
+    def test_a_second_declaration_is_blocked(self):
         with tempfile.TemporaryDirectory() as root:
-            evidence.write(root)
-            (pathlib.Path(root) / "runs.jsonl").unlink()
-            summary = audit_module.audit(root)
-        self.assertCheck(summary, "evidence", "BLOCKED")
+            Evidence().write(root)
+            path = pathlib.Path(root) / "authority.jsonl"
+            path.write_text(path.read_text() * 2)
+            self.assertCheck(audit_module.audit(root), "evidence", "BLOCKED")
 
     def test_a_missing_run_is_blocked(self):
         evidence = Evidence()
@@ -402,6 +506,16 @@ class AuditTests(unittest.TestCase):
         summary = self.audit(Evidence(), secrets=("0123456789abcdef",))
         self.assertCheck(summary, "content")
 
+    def test_a_run_says_what_its_record_must_not_contain_and_how_its_diagnostics_went(self):
+        """Without either of them the audit would look at less, and nobody would notice."""
+        for name in ("forbidden", "stats"):
+            for change in (lambda run: run.pop(name), lambda run: run.update({name: None}),
+                           lambda run: run.update({name: []})):
+                evidence = Evidence()
+                change(evidence.run("o3-c3a-replay-paused-monitor-1"))
+                with self.subTest(name=name):
+                    self.assertEqual({"evidence": "BLOCKED"}, not_passing(self.audit(evidence)))
+
     def test_tokens_hosts_and_addresses_are_forbidden(self):
         evidence = Evidence()
         run = evidence.run("o3-c4-replayed-basic-1")
@@ -477,7 +591,7 @@ class AuditTests(unittest.TestCase):
         evidence.records = [rec for rec in evidence.records if not rec["request"].startswith(f"o3-{dropped}")]
         with tempfile.TemporaryDirectory() as root:
             evidence.write(root)
-            plan = dict(cases=sorted(case for case in PLAN if case != dropped), repeat=1)
+            plan = dict(cases=sorted(case for case in PLAN if case != dropped), repeat=1, caller="receipt")
             (pathlib.Path(root) / "plan.json").write_text(json.dumps(plan))
             summary = audit_module.audit(root)
         self.assertCheck(summary, "evidence", "BLOCKED")

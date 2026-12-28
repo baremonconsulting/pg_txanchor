@@ -5,8 +5,9 @@ import hashlib
 from collections import Counter
 from pathlib import Path
 
+from audit_core import UNTRACED, read_findings
 from audit_lineage import READ_OUTCOMES, audit_command, check, keyed, required_bytes, rows
-from lineage import parse_exact_token, parse_lsn
+from lineage import ancestry_digest, parse_exact_token, parse_lsn
 
 
 STOCK_READS = {
@@ -54,6 +55,23 @@ BARRIER_READS = {
     "T35-lost-on-authority": "DIVERGED",
 }
 BARRIER_CASES = BARRIER_READS.keys()
+# What a case without a protected read has to have seen.
+ANSWERS = {
+    "T28-interleave": dict(nested="interleaved-b", different_backend="UNAVAILABLE:NO_TOKEN"),
+    "T28-mismatch": dict(wrong_request="UNAVAILABLE:REQUEST_MISMATCH", after_mismatch="UNAVAILABLE:NO_TOKEN",
+                         outcome="COMMIT_UNKNOWN"),
+    "direct-wrong-node-certificate": dict(outcome="AUTHORITY_UNKNOWN"),
+    "T25b": dict(sqlstate="42501"),
+    "T19b": dict(barriers=5),
+    "T30-unsafe-timeouts": dict(refused=[0, 0.4]),
+    "T30-held-transaction": dict(sqlstate="55000"),
+    "T20": dict(candidate="UNSUPPORTED", missing_receipt=True),
+    "T20b": dict(candidate="UNSUPPORTED", stale_transaction_coverage="COVERED"),
+    "T22a": dict(promoted_after_wait="success"),
+    "T36-numeric-snapshot": dict(baseline="SATISFIED", receipt=False),
+}
+# The SQL driver of the lineage scenarios captured these tokens, and it binds them to no lineage.
+UNBOUND_READS = BARRIER_READS.keys() - {"authority-child-token"}
 
 
 def check_cases(directory, expected):
@@ -62,6 +80,18 @@ def check_cases(directory, expected):
           f"{directory.name}: missing, extra or failed cases, missing={sorted(expected - by_case.keys())}, "
           f"extra={sorted(by_case.keys() - expected)}")
     return by_case
+
+
+def check_answers(cases, records):
+    """Each case names the answer to its protected read, or what it has to have seen instead of one.
+    transport() judges G1-C5, and audit_routes() the two cases of the routes."""
+    reads = {row["case"]: dict(outcome=row["outcome"], request=row["request"]) for row in records}
+    for case in cases.keys() - {"G1-C5", "T21", "T21a"}:
+        seen, wanted = cases[case], ANSWERS.get(case) or reads[case]
+        check({name: seen.get(name) for name in wanted} == wanted, f"{case}: recorded {seen}, not {wanted}")
+    if "T20" in cases:
+        check(cases["T20"]["reused_snapshot"] == cases["T20"]["initial_snapshot"],
+              "T20: the transaction did not keep its snapshot")
 
 
 def branch_interval(history, timeline):
@@ -108,11 +138,26 @@ def check_release(row, trace, anchor):
         check_replay_prefix(observation, declared["history"], observation["completed"], case)
         check(observation["completed"]["end"] >= anchor.end, f"{case}: replay did not cover the COMMIT")
     interval = branch_interval(declared["history"], anchor.timeline)
-    check(interval is not None and interval[0] <= anchor.start < anchor.end <= interval[1],
+    check(interval is not None and interval[0] <= anchor.start < anchor.end <= interval[1] and
+          ancestry_digest(interval[2]) == anchor.ancestry,
           f"{case}: the full COMMIT does not fit the authoritative branch")
     check_replay_prefix(final, declared["history"], final["started"], case)
     check(opened["isolation"] == snapshot["isolation"] == row["isolation"] and snapshot["snapshot"]
           and snapshot["receipts"][anchor.request] == row["receipt"], f"{case}: snapshot witness disagreed")
+
+
+def core_findings(case, row, traces):
+    """How a result differs from what its cycle decided.
+
+    The cycle decides without the receipt.  A read that only the check of the receipt refused would have
+    reached a caller that has no such check.  The thousand reads of G1-C5 are kept without their steps, so
+    none of them can be a read that no cycle decided.  Only a token of another request is refused before
+    the cycle."""
+    steps, backend = ((UNTRACED, {}) if case == "G1-C5" else
+                      (traces[case]["events"], dict(backend=traces[case]["backend"])))
+    early = {"INVALID_TOKEN:REQUEST_MISMATCH"} if case == "T24-cross-request" else ()
+    return read_findings(dict(row, value=row["receipt"]), steps, bound=case not in UNBOUND_READS, early=early,
+                         **backend)
 
 
 def audit_reads(directory, expected, cases):
@@ -126,7 +171,7 @@ def audit_reads(directory, expected, cases):
         trace_cases |= {"T20b", "T28-interleave", "T28-interleave-nested"}
     check(traces.keys() == trace_cases, f"{directory.name}: missing or unexpected protocol traces")
     errors = []
-    false_satisfied = false_diverged = 0
+    false_satisfied = false_diverged = differs = 0
     for row in records:
         case = row["case"]
         anchor = parse_exact_token(row["token"])
@@ -137,6 +182,7 @@ def audit_reads(directory, expected, cases):
             check(row["request"] == anchor.request, f"{case}: observed request does not match the token")
         false_satisfied += row["outcome"] == "SATISFIED" and (want != "SATISFIED" or row["receipt"] != receipt)
         false_diverged += row["outcome"] == "DIVERGED" and want != "DIVERGED"
+        differs += bool(core_findings(case, row, traces))
         if (row["outcome"], row["receipt"]) != (want, receipt):
             errors.append(case)
         check((row["expected"], row["expected_receipt"]) == (want, receipt),
@@ -148,13 +194,15 @@ def audit_reads(directory, expected, cases):
         if case == "T24-cross-request":
             check(row["request"] != anchor.request and not traces[case]["events"],
                   "cross-request token reached the protocol")
+    check_answers(cases, records)
     verdicts = dict(false_satisfied=false_satisfied, false_diverged=false_diverged,
                     eligible_refusals=sum(expected[row["case"]] == "SATISFIED" and row["outcome"] != "SATISFIED"
-                                          for row in records), outcome_mismatches=len(errors))
+                                          for row in records), outcome_mismatches=len(errors),
+                    core_disagreements=differs)
     return records, {case: by_case[case] for case in sorted(cases)}, verdicts
 
 
-def transport(directory, read_records):
+def transport(directory, read_records, case):
     emitted = keyed(rows(directory, "transport"), "request")
     wal = keyed(rows(directory, "oracle"), "request")
     read = keyed([row for row in read_records if row["case"] == "G1-C5"], "request")
@@ -163,6 +211,8 @@ def transport(directory, read_records):
     writer_sessions = {row["pid"] for row in emitted.values()}
     tokens = {row["token"] for row in emitted.values()}
     check(len(writer_sessions) >= 2 and len(tokens) == len(emitted), "no interleaving or duplicate tokens")
+    check((case["count"], case["replayed"], case["writer_sessions"]) ==
+          (len(emitted), len(emitted), len(writer_sessions)), f"G1-C5: recorded {case}")
     for request, attempt in emitted.items():
         anchor = parse_exact_token(attempt["token"])
         original = wal[request]
@@ -174,6 +224,7 @@ def transport(directory, read_records):
               (anchor.start, anchor.end) == (parse_lsn(commit[0]), parse_lsn(commit[1])) and
               (anchor.system, anchor.database, anchor.timeline) ==
               (original["system"], original["database_oid"], original["timeline"]) and
+              anchor.ancestry == original["ancestry_digest"] == ancestry_digest(original["writer_history"]) and
               commit[3:5] == ["Transaction", "COMMIT"] and attempt["second"] == "UNAVAILABLE:NO_TOKEN",
               f"token, one-time consumption or independent WAL disagreed for {request}")
         check(observed["receipt"] == [request, *original["observed_receipt"]] and
@@ -305,8 +356,8 @@ def audit(stock_root, barrier_root, source_manifest):
     check(control["baseline"] == "SATISFIED" and not control["receipt"] and
           parse_lsn(control["position"]) >= parse_lsn(control["end"]),
           "single-statement numeric control had no false acceptance")
-    return dict(result="PASS", transport=transport(stock, stock_reads), read_outcomes=dict(counts),
-                source_manifest_sha256=source_hash, builds=builds,
+    return dict(result="PASS", transport=transport(stock, stock_reads, stock_cases["G1-C5"]),
+                read_outcomes=dict(counts), source_manifest_sha256=source_hash, builds=builds,
                 case_counts=case_counts, **verdicts,
                 lookalike_sessions_refused=len(lookalikes),
                 distinct_asserted_cases=len(STOCK_CASES | PROMOTION_CASES | BARRIER_CASES),

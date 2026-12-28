@@ -5,28 +5,16 @@ pg_txanchor.commit_token with the ReadyForQuery that follows its COMMIT."""
 import re
 
 PARAMETER = "pg_txanchor.commit_token"
-# Rule 1: outside a transaction, before the first use.  The statement also
-# loads the library, so the arm that follows is not a late load.
-NEGOTIATE_SQL = """
-    SELECT txanchor.capabilities(),
-           pg_catalog.has_function_privilege(
-               pg_catalog.to_regprocedure('txanchor.arm(text, text)'), 'EXECUTE')
-"""
 ARM_SQL = "SELECT txanchor.arm(%s, 'report')"
 ARMED = re.compile(r"ARMED:(0|[1-9][0-9]*)")
 
 
 def report_supported(capabilities, allowed):
     """Rule 1: use report delivery only with the capability word token-report
-    and the privilege to execute arm(text, text); otherwise stay with take."""
-    return isinstance(capabilities, str) and "token-report" in capabilities.split() and allowed is True
-
-
-def negotiation_refused(sqlstate):
-    """Rule 1: a negotiation that fails for want of EXECUTE on capabilities()
-    (42501) or because the session still runs a library without the function
-    (42883) offers no token report either; any other error stays an error."""
-    return sqlstate in ("42501", "42883")
+    and the privilege to execute arm(text, text); otherwise stay with take.
+    The words come from negotiate(), or as one string from capabilities()."""
+    words = capabilities.split() if isinstance(capabilities, str) else capabilities or ()
+    return "token-report" in words and allowed is True
 
 
 def armed_sequence(reply):

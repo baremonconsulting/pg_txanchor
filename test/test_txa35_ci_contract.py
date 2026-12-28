@@ -17,10 +17,10 @@ class ServerLogScanWorkflowTests(unittest.TestCase):
 
     def test_server_logs_are_scanned_after_each_matrix(self):
         scans = [match.start() for match in re.finditer(r"python3 lab/scan_server_logs\.py", self.ci)]
-        self.assertEqual(7, len(scans))
+        self.assertEqual(8, len(scans))
         runners = ("./lab/verify_exact_capture.sh", "./lab/verify_report_capture.sh",
                    "./lab/verify_replay.sh", "lab/verify_report_client.py", "./lab/verify_lineage.sh",
-                   "lab/verify_history_cache.py", "lab/verify_negotiation.py")
+                   "lab/verify_history_cache.py", "lab/verify_negotiation.py", "lab/verify_shared_core.py")
         self.assertLess(self.ci.index("lab/verify_call_cache.py"),
                         self.ci.index("lab/verify_history_cache.py"))
         for runner, scan in zip(runners, scans):
@@ -31,8 +31,8 @@ class ServerLogScanWorkflowTests(unittest.TestCase):
         # The lab servers keep writing until they stop, so the third scan follows the stop.
         self.assertLess(self.ci.index("./lab/stop_lab.sh"), scans[2])
         self.assertIn("if: always() && steps.lab.outcome != 'skipped'", self.ci)
-        self.assertEqual(7, self.ci.count("--known-issues lab/known_server_log_issues.json"))
-        self.assertEqual(7, self.ci.count('--pg-ref "$PG_TAG"'))
+        self.assertEqual(8, self.ci.count("--known-issues lab/known_server_log_issues.json"))
+        self.assertEqual(8, self.ci.count('--pg-ref "$PG_TAG"'))
 
     def test_lab_evidence_is_uploaded_with_complete_server_logs(self):
         upload = self.ci.index("name: pg-txanchor-lab-evidence")
@@ -77,6 +77,27 @@ class ServerLogScanWorkflowTests(unittest.TestCase):
         self.assertLess(self.ci.index("lab/verify_history_cache.py"), scan)
         self.assertLess(scan, upload)
 
+    def test_the_shared_core_evidence_is_audited_scanned_and_uploaded_without_credentials(self):
+        # TXA-61: both callers of the protected cycle against replaced sessions and backends.
+        condition = "if: always() && steps.txa61_checks.outcome != 'skipped'"
+        suite, audit = self.ci.index("lab/verify_shared_core.py"), self.ci.index("lab/audit_shared_core.py")
+        scan, upload = self.ci.index('--label "TXA-61 checks"'), self.ci.index("name: pg-txanchor-txa61-evidence")
+        self.assertEqual(sorted((suite, audit, scan, upload)), [suite, audit, scan, upload])
+        self.assertEqual(2, self.ci.count(condition))
+        for variable in ("TXA61_ROOT", "TXA61_MANIFEST"):
+            self.assertIn(f'echo "{variable}=$RUNNER_TEMP/', self.ci)
+        section = self.ci[upload:].split("\n      - name:", 1)[0]
+        self.assertEqual(["${{ env.TXA61_ROOT }}/*/*.jsonl", "${{ env.TXA61_ROOT }}/*/*.log",
+                          "${{ env.TXA61_ROOT }}/*.json"], re.findall(r"(?m)^ {12}(\S.*)$", section))
+        # Two parts with a block of ports each, behind the blocks of every other suite.
+        ports = [int(port) for port in re.findall(r"--port ([0-9]+)", self.ci)]
+        self.assertEqual(16500, max(ports))
+        self.assertLessEqual(24, 16500 - sorted(ports)[-2])
+        # The servers log every statement of the cases, but not the ones that create the logins.
+        cases = (ROOT / "lab/shared_core_cases.py").read_text(encoding="utf-8")
+        self.assertEqual(1, cases.count('log_statement="all"'))
+        self.assertIn('self.reload(node, log_statement="all")', cases.split("def init_writer", 1)[1][:500])
+
     def test_txa3_only_checked_summaries_are_uploaded(self):
         self.assertIn('> "$RUNNER_TEMP/txa3-lineage-run.log" 2>&1', self.ci)
         self.assertIn("python3 test/check_public_evidence.py \"${files[@]}\"", self.ci)
@@ -89,7 +110,7 @@ class ServerLogScanWorkflowTests(unittest.TestCase):
 
     def test_artifact_uploads_use_the_node24_release(self):
         uses = re.findall(r"(?m)^[ \t]+uses: actions/upload-artifact@([0-9a-f]{40})[ \t]+# (v\d+)$", self.ci)
-        self.assertEqual([(UPLOAD_ARTIFACT_V7, "v7")] * 5, uses)
+        self.assertEqual([(UPLOAD_ARTIFACT_V7, "v7")] * 6, uses)
         self.assertNotIn("upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02", self.ci)
 
     def test_rel_19_stable_runs_as_a_separate_non_blocking_job(self):

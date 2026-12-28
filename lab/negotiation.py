@@ -17,7 +17,8 @@ import json
 import re
 from dataclasses import dataclass
 
-from direct_authority import Refusal
+from contract_sql import NEGOTIATE_SQL, NEGOTIATION_LIMIT as LIMIT, REPEAT_SQL  # noqa: F401
+from outcomes import Refusal, error_reason, failed_statement
 
 # The contract identifier and the arming mode that this client implements.
 CONTRACT = "txa-physical/1"
@@ -29,8 +30,6 @@ REASONS = ("SERVER_VERSION_UNQUALIFIED", "BACKEND_INCARNATION_UNAVAILABLE", "PRO
 # null exactly when it could not draw its random value, and it reports
 # SERVER_VERSION_UNQUALIFIED before BACKEND_INCARNATION_UNAVAILABLE.
 WITHOUT_INCARNATION = frozenset({"SERVER_VERSION_UNQUALIFIED", "BACKEND_INCARNATION_UNAVAILABLE"})
-# The longest answer that the client accepts, in bytes.
-LIMIT = 8192
 # The calls whose privilege a cycle needs.  The identity statement of every
 # cycle calls validate.
 READ_CALLS = frozenset({"validate"})
@@ -38,29 +37,9 @@ WRITE_CALLS = frozenset({"validate", "arm", "take"})
 PROCEED = "PROCEED"
 REPEAT = "REPEAT"
 
-# One evaluation of the function, and the bound applies before the answer is
-# sent.  Without parameters: psycopg2 sends the text as it is.  Every function,
-# type and operator names its schema, so the statement means the same under
-# any search_path.
-NEGOTIATE_SQL = f"""
-    WITH answer AS MATERIALIZED (SELECT txanchor.negotiate() AS document)
-    SELECT CASE WHEN pg_catalog.octet_length(document) OPERATOR(pg_catalog.<=) {LIMIT}
-                THEN document END,
-           pg_catalog.octet_length(document),
-           session_user::pg_catalog.text, current_user::pg_catalog.text,
-           pg_catalog.has_function_privilege('txanchor.validate(pg_catalog.text)', 'EXECUTE'),
-           pg_catalog.has_function_privilege('txanchor.arm(pg_catalog.text)', 'EXECUTE'),
-           pg_catalog.has_function_privilege('txanchor.take_commit_token(pg_catalog.text)', 'EXECUTE')
-    FROM answer
-"""
-# The top-level statement in the simple query protocol that a client sends
-# after the answer PROTOCOL_UNPROVED, before it negotiates once more.
-REPEAT_SQL = "SELECT 1"
-
 MALFORMED = "UNSUPPORTED:NEGOTIATION_MALFORMED"
 SYSTEM = re.compile(r"0|[1-9][0-9]{0,19}")
 RANDOM = re.compile(r"[0-9a-f]{32}")
-SQLSTATE = re.compile(r"[0-9A-Z]{5}")
 
 
 @dataclass(frozen=True)
@@ -76,6 +55,7 @@ class Incarnation:
 
 @dataclass(frozen=True)
 class Negotiation:
+    contract: str
     state: str
     capabilities: frozenset
     modes: frozenset
@@ -143,10 +123,10 @@ def parse(row):
     given twice makes the answer malformed.
     """
     try:
-        document, octets, session_user, current_user, validate, arm, take = row
+        document, octets, session_user, current_user, validate, arm, take, report = row
     except (TypeError, ValueError):
         raise Refusal(MALFORMED) from None
-    if document is None and type(octets) is int and octets > LIMIT:
+    if type(octets) is int and octets > LIMIT:
         raise Refusal("UNSUPPORTED:NEGOTIATION_LIMIT")
     if type(document) is not str:
         raise Refusal(MALFORMED)
@@ -171,9 +151,21 @@ def parse(row):
                 raise ValueError("no user")
     except (ValueError, KeyError, RecursionError):
         raise Refusal(MALFORMED) from None
-    privileges = frozenset(name for name, held in (("validate", validate), ("arm", arm), ("take", take))
-                           if held is True)
-    return Negotiation(state, capabilities, modes, incarnation, session_user, current_user, privileges)
+    privileges = frozenset(name for name, held in (("validate", validate), ("arm", arm), ("take", take),
+                                                   ("report", report)) if held is True)
+    return Negotiation(CONTRACT, state, capabilities, modes, incarnation, session_user, current_user, privileges)
+
+
+def incarnation_of(document):
+    """The backend incarnation in a document that came with the answer of another statement, or None
+    when the document does not name one.  The same strict reading as in parse."""
+    try:
+        if type(document) is not str or len(document.encode("utf-8", "surrogatepass")) > LIMIT:
+            return None
+        answer = json.loads(document, object_pairs_hook=_unique, parse_constant=_not_a_number)
+        return _incarnation(answer["incarnation"])
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return None
 
 
 def decide(result, *, write, required=(), repeated=False):
@@ -207,15 +199,9 @@ def error_outcome(sqlstate):
     cycle.  Every other error, such as a missing function, schema, privilege
     or library file, is UNSUPPORTED with the SQLSTATE as the reason.
     """
-    if sqlstate is None:
-        return "TOPOLOGY_CHANGED"
-    if type(sqlstate) is not str or not SQLSTATE.fullmatch(sqlstate):
-        return "UNSUPPORTED:SQLSTATE_UNKNOWN"
-    if sqlstate == "57014":
-        return "CANCELLED"
-    if sqlstate.startswith("08") or sqlstate in {"57P01", "57P02", "40001"}:
-        return "TOPOLOGY_CHANGED"
-    return "UNSUPPORTED:" + sqlstate
+    reason = error_reason(sqlstate)
+    unsupported = f"UNSUPPORTED:{reason}"
+    return unsupported if reason == "SQLSTATE_UNKNOWN" else failed_statement(sqlstate, unsupported)
 
 
 def ends_kept_result(reply):

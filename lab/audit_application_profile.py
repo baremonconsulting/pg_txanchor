@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from audit_core import read_findings, write_findings
 from audit_direct_protocol import branch_interval, check_replay_prefix
 from audit_lineage import MissingEvidence, audit_command, check, keyed, rows
 from lineage import ancestry_digest, parse_exact_token
@@ -77,7 +78,9 @@ def audit_target_record(target_record, record, label):
     return "target_wal_unknown"
 
 
-def verify_write(row):
+def verify_write(row, *, receipt=False):
+    """The write that a token names, from the rows and the WAL of its writer.  A receipt also names its
+    transaction."""
     a = parse_exact_token(row["token"])
     label = row["request"]
     check(a.request == label and (row["system"], row["database"]) == (a.system, a.database),
@@ -96,9 +99,10 @@ def verify_write(row):
           (row["operation"], returned[2], a.xid & 0xFFFFFFFF) and heap["start"] < heap["end"] <= a.start,
           f"{label}: heap WAL evidence differs")
     before, after = row["before"], row["after"]
-    expected = [[row["key"], row["value"]]]
+    expected = [[row["key"], row["value"], *([a.xid] if receipt else [])]]
+    check(not receipt or row["operation"] == "insert", f"{label}: a receipt is inserted")
     if row["operation"] == "insert":
-        check(before == [] and after == expected and returned[:2] == expected[0],
+        check(before == [] and after == expected and returned[:2] == expected[0][:2],
               f"{label}: incorrect independent insert observation")
     elif row["operation"] == "update":
         check(len(before) == 1 and before[0][0] == row["key"] and after == expected and
@@ -109,6 +113,12 @@ def verify_write(row):
     else:
         raise RuntimeError(f"{label}: unknown write operation")
     return a
+
+
+def verify_state(row):
+    """The state and the token that the client reported for a write, against its decoded row version."""
+    differs = write_findings(row, row["trace"], row["heap"], backend=row["backend"])
+    check(not differs, f"{row['request']}: {differs}")
 
 
 def in_authoritative_history(a, origin_history, authority):
@@ -318,6 +328,13 @@ def audit_barrier(row, writes, anchors, witness):
           f"{case}: non-vacuous incompatible application effect was not held and discarded")
 
 
+def core_findings(case, row):
+    """How a result differs from what its cycle decided.  A session with an open transaction is refused
+    before the cycle, and no other request is."""
+    early = {"UNSUPPORTED:SESSION_BUSY"} if case == "q03-held-transaction" else ()
+    return read_findings(dict(row, value=row["rows"]), row["events"], backend=row["backend"], early=early)
+
+
 def audit_group(root, expected, source_hash):
     builds = rows(root, "build")
     need(len(builds) == 1 and builds[0]["source_manifest_sha256"] == source_hash and
@@ -331,6 +348,8 @@ def audit_group(root, expected, source_hash):
     ], f"{root.name}: application role isolation differs")
     writes = keyed(rows(root, "app-writes"), "request")
     anchors = {request: verify_write(row) for request, row in writes.items()}
+    for row in writes.values():
+        verify_state(row)
     reads = keyed(rows(root, "app-reads"), "case")
     cases = keyed(rows(root, "cases"), "case")
     need(reads.keys() == cases.keys() == expected.keys(), f"{root.name}: required read cases missing or extra")
@@ -350,6 +369,8 @@ def audit_group(root, expected, source_hash):
               f"{case}: required operation or isolation witness differs")
         check(row["token"] == writes[row["request"]]["token"], f"{case}: dependency was not genuinely captured")
         check_known_writes(row, writes)
+        differs = core_findings(case, row)
+        check(not differs, f"{case}: the result does not follow from its cycle: {differs}")
         check(row["outcome"] == "SATISFIED" or row["rows"] is None, f"{case}: rows escaped on refusal")
         if row["outcome"] == "SATISFIED":
             audit_satisfied(row, writes, anchors, counts, expectation.latest)

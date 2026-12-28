@@ -4,6 +4,11 @@ The audit decides from WAL content and heap state whether a node holds the commi
 dependency, names the check that refused a read and reports a SATISFIED read whose node
 does not hold the commit.  These tests need no server: the evidence of a run is generated
 by following the seeded schedule on a small model of the writers and their standbys.
+
+The evidence of the sensitivity step has the form of its recorded run, which names no caller.
+That of the qualification names the callers of the shared cycle (TXA-61) and says what the cycle
+decided.  The tests of the qualification run here for the application profile, and in
+test_txa61_lineage_callers.py for the receipt client as well.
 """
 
 import contextlib
@@ -22,14 +27,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lab"))
 
 import audit_issuing_lineage as audit
 from issuing_lineage_schedule import (
-    GROUPS, PRELOADED, QUALIFICATION, SEEDS, SENSITIVITY, derived_incarnation, kept_behind, plan,
+    APPLICATION, GROUPS, PRELOADED, QUALIFICATION, RECEIPT, SEEDS, SENSITIVITY, derived_incarnation, kept_behind,
+    plan,
 )
 from lineage import Authority, History, ancestry_digest, parse_exact_token
 
 SYSTEM, DATABASE = 7400000000000000059, 5
 SEGMENT = 1 << 20
 LOW = 0xFFFFFFFF
-READER_BACKEND, OBSERVER_BACKEND = 4242, 99
+READER_BACKEND, OBSERVER_BACKEND, WRITER_BACKEND = 4242, 99, 7
+
+
+def incarnation(pid):
+    return dict(system=SYSTEM, database=DATABASE, pid=pid, started_us=81, random="ab" * 16)
 
 
 def lsn_text(value):
@@ -53,7 +63,7 @@ class Cluster:
         return Cluster(self.timeline, self.forks, self.position, self.xid, self.wal, self.heap)
 
     def row(self, key):
-        return [[key, self.heap[key]]] if key in self.heap else []
+        return [[key, *self.heap[key]]] if key in self.heap else []
 
     def history(self):
         return dict(tli=self.timeline, forks=[list(fork) for fork in self.forks])
@@ -77,7 +87,8 @@ def seen(entry, history, end, *, backend=READER_BACKEND):
     endpoint = entry["reader"] if backend == READER_BACKEND else 27003
     return dict(endpoint=endpoint, system=SYSTEM, database=DATABASE, history=history,
                 completed=dict(end=end, tli=history["tli"]), started=dict(end=end, tli=history["tli"]),
-                receiver_tli=history["tli"], recovery=True, backend=backend, unsupported=False)
+                receiver_tli=history["tli"], recovery=True, backend=backend, unsupported=False,
+                incarnation=incarnation(backend) if backend == READER_BACKEND else None)
 
 
 def observed(entry, history, stage, end, local="COVERED"):
@@ -85,32 +96,41 @@ def observed(entry, history, stage, end, local="COVERED"):
             dict(phase="replay", stage=stage, observation=seen(entry, history, end), local_outcome=local)]
 
 
-def released(entry, history, anchor, replayed, rows):
+def released(entry, history, anchor, replayed, rows, receipt=False):
     """The phases that the client traces for a read it releases."""
+    stamp = "2026-12-26T18:00:00+00:00"
+    snapshot = (dict(phase="snapshot", receipts={entry["request"]: rows[0] if rows else None}, stamp=stamp)
+                if receipt else
+                dict(phase="application_snapshot", isolation=entry["isolation"], snapshot="760:760:", stamp=stamp,
+                     key=entry["key"], rows=rows))
     events = []
     if kept_behind(entry):
         behind = anchor.end - 0x20
         events += observed(entry, history, "initial", behind, "BEHIND")
         events += [dict(phase="preliminary", verdict="BEHIND", observation=seen(entry, history, behind)),
+                   dict(phase="wait_started", target="0/20", timeout_ms=15000),
                    dict(phase="wait_finished", status="success")]
         events += observed(entry, history, "after_wait", replayed)
     else:
         events += observed(entry, history, "initial", replayed)
         events.append(dict(phase="preliminary", verdict="COVERED", observation=seen(entry, history, replayed)))
     events += [dict(phase="pre_snapshot", observation=seen(entry, history, replayed)),
-               dict(phase="transaction_open", isolation=entry["isolation"]),
-               dict(phase="application_snapshot", isolation=entry["isolation"], snapshot="760:760:",
-                    stamp="2026-12-26T18:00:00+00:00", key=entry["key"], rows=rows),
+               dict(phase="transaction_open", isolation=entry["isolation"]), snapshot,
                dict(phase="before_release")]
     return events + observed(entry, history, "release", replayed)
 
 
+def ended_at_coverage(verdict, events):
+    """The steps of a read that ended with its own first verdict, before any snapshot: the backend had
+    answered that the history of the dependency is not its own."""
+    first = next(index for index, event in enumerate(events) if event["phase"] == "preliminary")
+    return [dict(event, local_outcome="HISTORY_UNKNOWN") if event["phase"] == "replay" else event
+            for event in events[:first]] + [dict(events[first], verdict=verdict)]
+
+
 def refused_at_coverage(verdict):
-    """An answer of the client that refuses with its own first verdict, before any snapshot."""
-    def answer(entry, events):
-        first = next(index for index, event in enumerate(events) if event["phase"] == "preliminary")
-        return verdict, events[:first] + [dict(events[first], verdict=verdict)]
-    return answer
+    """An answer of the client that refuses with this verdict."""
+    return lambda entry, events: (verdict, ended_at_coverage(verdict, events))
 
 
 # The client's own verdict that the history of the dependency is not the declared one.
@@ -118,6 +138,8 @@ REFUSED = refused_at_coverage("HISTORY_UNKNOWN")
 OTHER = {"designated": "other-branch", "other-branch": "designated"}
 # The phase of a read at which the fixture replaces the declaration, by family.
 REPLACED = {"authority-replaced": "preliminary", "declaration-replaced": "issuing_lineage"}
+# What the client names where no comparison with an observation of the read node refused the read.
+WHY = {"AUTHORITY_UNKNOWN": "LINEAGE", "INVALID_TOKEN": "BINDING", "TOPOLOGY_CHANGED": "GENERATION"}
 
 
 # An answer of a client that releases a read whatever the comparison of the incarnations said.
@@ -128,17 +150,36 @@ def another(incarnation):
     return incarnation[:-1] + ("1" if incarnation[-1] == "0" else "0")
 
 
+def lose_commit(group, case):
+    """The read node did not hold the commit when it answered this read, and does not hold it now."""
+    read, observation = group.read(case), group.observation(case)
+    before = group.writes[read["request"]]["before"]
+    gone = dict(outcome="WAL_UNKNOWN", observed=None, differences=[], sqlstate="58P01")
+    read["rows"] = before
+    held = next(event for event in read["events"] if event["phase"] in ("snapshot", "application_snapshot"))
+    if group.receipt:
+        # The cycle releases the snapshot, and the client misses the receipt in it.
+        held["receipts"][read["request"]] = None
+        read.update(zip(("outcome", "reason"), audit.RECEIPT_MISSED), rows=None)
+    else:
+        held["rows"] = before
+    read["record_checks"][read["request"]] = gone
+    observation["nodes"]["reader"].update(record=gone, row=before)
+
+
 class Group:
     """The evidence that one group of a run saves, generated by following its schedule on the model.
 
     In the qualification step the model answers as the client does once a dependency
     is bound to its issuing lineage, and the model's operator gives every branch the
-    incarnation that the group schedules.
+    incarnation that the group schedules.  With a caller, the evidence also says what
+    the protected cycle decided and what the state of each write was.
     """
 
-    def __init__(self, group, seed, source_hash, answers=None, step=SENSITIVITY):
+    def __init__(self, group, seed, source_hash, answers=None, step=SENSITIVITY, caller=None):
         self.group, self.seed, self.answers, self.step = group, seed, answers or {}, step
-        self.schedule = plan(step, group, seed)
+        self.judged, self.receipt = caller is not None, caller == RECEIPT
+        self.schedule = plan(step, group, seed, caller or APPLICATION)
         self.files, self.writes, self.clusters, self.standbys = {}, {}, {}, {}
         self.declared, self.incarnations, self.issued, self.generated = None, {}, {}, itertools.count(1)
         self.ticks = itertools.count(1_000_000, 1000)
@@ -209,7 +250,7 @@ class Group:
     def preload(self, writer):
         for entry in self.schedule["reads"]:
             if entry["operation"] == "update":
-                self.clusters[writer].heap[entry["key"]] = PRELOADED
+                self.clusters[writer].heap[entry["key"]] = (PRELOADED,)
 
     def capture(self, entry):
         writer, request, key = entry["issuer"], entry["request"], entry["key"]
@@ -218,16 +259,22 @@ class Group:
         start, end = heap_start + 0x48, heap_start + 0x70
         record = dict(start=start, end=end, xid=xid, manager="Transaction", kind="COMMIT",
                       commit_time_us=820_000_000_000_000 + self.now())
-        cluster.wal[start], cluster.heap[key], cluster.position, cluster.xid = record, entry["value"], end, xid + 1
+        cluster.wal[start], cluster.position, cluster.xid = record, end, xid + 1
+        cluster.heap[key] = (entry["value"], xid) if self.receipt else (entry["value"],)
         token = (f"TXA1:v2:exact:{SYSTEM}:{DATABASE}:{cluster.timeline}:{xid}:{lsn_text(start)}:{lsn_text(end)}:"
                  f"{record['commit_time_us']}:{ancestry_digest(cluster.forks)}:{request}")
         self.writes[request] = dict(
             request=request, token=token, key=key, operation=entry["operation"], value=entry["value"],
             before=before, after=cluster.row(key), returned=[key, entry["value"], "(0,1)"], relation=16400,
-            writer=writer, backend=7, origin=cluster.history(), system=SYSTEM, database=DATABASE,
+            writer=writer, backend=WRITER_BACKEND, origin=cluster.history(), system=SYSTEM, database=DATABASE,
             commit=dict(outcome="VERIFIED", observed=dict(record), differences=[], sqlstate=None),
             heap=[dict(operation=entry["operation"], ctid="(0,1)", start=heap_start, end=start, xid=xid)],
-            begun_ns=begun, captured_ns=self.now(), observed_ns=self.now())
+            begun_ns=begun, captured_ns=self.now(), observed_ns=self.now(),
+            **(dict(outcome="EXACT", core="EXACT", state="COMMITTED", reason=None, in_time=True,
+                    binding="issuing-lineage", warnings=[], incarnation=incarnation(WRITER_BACKEND),
+                    trace=[dict(phase=name) for name in ("before_arm", "before_write", "before_commit",
+                                                         "committed", "before_take", "captured")])
+               if self.judged else {}))
         self.save("app-writes", self.writes[request])
         # The capture binds the dependency to the incarnation that the declaration in force supplies.
         self.issued[request] = self.declared["document"].get("lineage", {}).get(str(cluster.timeline))
@@ -308,16 +355,21 @@ class Group:
         if not compared["matched"]:
             return "AUTHORITY_UNKNOWN", [compared]
         events = [compared, *events]
-        first = next(index for index, event in enumerate(events) if event["phase"] == "preliminary")
         if family in ("stable-fork", "authority-replaced"):
             # A commit beyond the fork of the declared history; the replaced declaration is seen
             # when the divergence is confirmed.
-            return ("DIVERGED" if family == "stable-fork" else "TOPOLOGY_CHANGED",
-                    events[:first] + [dict(events[first], verdict="DIVERGED")])
+            return "DIVERGED" if family == "stable-fork" else "TOPOLOGY_CHANGED", ended_at_coverage("DIVERGED", events)
         if family == "declaration-replaced":
             # The revision is compared before the read waits, or else before its snapshot.
+            first = next(index for index, event in enumerate(events) if event["phase"] == "preliminary")
             return "TOPOLOGY_CHANGED", events[:first + (1 if events[first]["verdict"] == "BEHIND" else 2)]
         return "SATISFIED", events
+
+    def basis(self, observation):
+        """The last observation as the result of each caller names it."""
+        names = ("incarnation", "completed", "started")
+        return (dict({name: observation[name] for name in names}, target=observation["endpoint"]) if self.receipt else
+                observation)
 
     def protected_read(self, entry):
         write = self.writes[entry["request"]]
@@ -326,7 +378,7 @@ class Group:
         history = source.history()
         replayed = max(source.position, anchor.end) + 0x1000
         rows = source.row(entry["key"])
-        outcome, events = "SATISFIED", released(entry, history, anchor, replayed, rows)
+        outcome, events = "SATISFIED", released(entry, history, anchor, replayed, rows, self.receipt)
         family, qualified = entry["family"], self.step == QUALIFICATION
         issued = self.issued[entry["request"]]
         presented = {"binding-missing": None, "binding-changed": issued and another(issued)}.get(family, issued)
@@ -338,7 +390,7 @@ class Group:
             outcome, events = "SATISFIED", [*events[:1], *unbound]
         elif answer is not None:
             outcome, events = answer(entry, events)
-        held = any(event["phase"] == "application_snapshot" for event in events)
+        held = any(event["phase"] in ("application_snapshot", "snapshot") for event in events)
         waited = any(event["phase"] == "wait_finished" for event in events)
         initial = anchor.end - 0x20 if kept_behind(entry) else replayed
         # A dependency that another writer issued, or one that a paused node has yet to replay.
@@ -353,6 +405,20 @@ class Group:
             else:
                 self.declare(OTHER[entry["writer"]], self.own[OTHER[entry["writer"]]])
         unopened = dict(backend=None, dials=[3, 3]) if qualified and family == "excluded-target" else {}
+        # The receipt client looks for the receipt of its request in the rows that the cycle releases.
+        answered = "HISTORY_UNKNOWN" if self.receipt and outcome == "SATISFIED" and not rows else outcome
+        cycle = {}
+        if self.judged:
+            # The receipt client sees within its cycle that a dependency names no lineage.  An answer that a
+            # test gives to an opened read is one of the cycle too, whatever it traced.
+            began = bool(events) or not unopened and answer is not None or self.receipt and presented is None
+            cycle = dict(core=outcome if began else None, in_time=None if unopened else True, state=None, warnings=[],
+                         binding="issuing-lineage" if began and presented is not None else None,
+                         incarnation=incarnation(READER_BACKEND) if began else None,
+                         reason="RECEIPT_MISMATCH" if answered != outcome else "DESIGNATION" if unopened else
+                         events[-1]["sqlstate"] if traced[-1:] == ["read_error"] else WHY.get(outcome))
+        named = [event["observation"] for event in events if event["phase"] == "replay"
+                 and answered in ("SATISFIED", "DIVERGED")]
         self.save("app-reads", dict(dict(
             case=entry["case"], token=write["token"], request=entry["request"], key=entry["key"], expected=None,
             isolation=entry["isolation"], wait_ms=15000 if entry["wait"] else None, reader=entry["reader"],
@@ -364,8 +430,9 @@ class Group:
             observations=dict(initial=seen(entry, history, initial, backend=OBSERVER_BACKEND),
                               final=seen(entry, history, replayed, backend=OBSERVER_BACKEND)),
             record_checks={entry["request"]: source.decoded(anchor)} if held else {},
-            events=events, timing=[], started_ns=started, finished_ns=self.now(), outcome=outcome,
-            rows=rows if outcome == "SATISFIED" else None, revision=None, validity=None), **unopened))
+            events=events, timing=[], started_ns=started, finished_ns=self.now(), outcome=answered,
+            rows=rows if answered == "SATISFIED" else None, revision=before["revision"] if named else None,
+            validity=self.basis(named[-1]) if named else None), **unopened, **cycle))
         nodes = dict(self.clusters, **{name: self.clusters[upstream] for name, upstream in self.standbys.items()})
         bound = dict(issued_lineage=issued, presented_lineage=presented, replaced=replaced) if qualified else {}
         self.save("lineage-observations", dict(
@@ -382,19 +449,20 @@ class Group:
 class Evidence:
     """A run directory with its source manifest, built in a temporary directory."""
 
-    def __init__(self, directory, *, seeds=SEEDS, answers=None, change=None, step=SENSITIVITY):
+    def __init__(self, directory, *, seeds=SEEDS, answers=None, change=None, step=SENSITIVITY, callers=None):
         self.root, self.manifest = Path(directory) / "run", Path(directory) / "source.sha256"
         self.manifest.write_text("0" * 64 + "  lab/audit_issuing_lineage.py\n")
         source_hash = sha256(self.manifest.read_bytes()).hexdigest()
         self.result = dict(result="COMPLETE", step=step, seeds=list(seeds),
-                           source_manifest_sha256=source_hash, groups=[])
-        for seed in seeds:
-            for name in GROUPS[step]:
-                group = Group(name, seed, source_hash, answers, step)
-                if change is not None:
-                    change(group)
-                group.write(self.root / str(seed) / name)
-                self.result["groups"].append(dict(seed=seed, group=name, cleanup="complete"))
+                           source_manifest_sha256=source_hash, groups=[],
+                           **({} if callers is None else dict(callers=list(callers))))
+        for caller, seed, name in itertools.product(callers or (None,), seeds, GROUPS[step]):
+            group = Group(name, seed, source_hash, answers, step, caller)
+            if change is not None:
+                change(group)
+            group.write(self.root / (caller or "") / str(seed) / name)
+            self.result["groups"].append(dict(seed=seed, group=name, cleanup="complete",
+                                              **({} if caller is None else dict(caller=caller))))
         self.save_result()
 
     def save_result(self):
@@ -458,7 +526,8 @@ class TodaysClientTests(unittest.TestCase):
         witnesses = self.report["limitation_witnesses"]
         each = dict(reads=4 * len(SEEDS), satisfied_without_commit=4 * len(SEEDS))
         self.assertEqual(witnesses, dict(reads=8 * len(SEEDS), satisfied_without_commit=8 * len(SEEDS), refused=0,
-                                         false_diverged=0, by_input={"2": each, "3": each}))
+                                         refused_by_the_receipt_alone=0, false_diverged=0,
+                                         by_input={"2": each, "3": each}))
         second = reads(self.report, equal_history=2)
         self.assertEqual({(row["authoritative"], row["on_read_node"]) for row in second}, {(True, False)})
         third = reads(self.report, equal_history=3)
@@ -474,8 +543,8 @@ class TodaysClientTests(unittest.TestCase):
         self.assertEqual(len(families), 8)
         each = 4 * len(SEEDS)
         self.assertEqual(families["siblings", "sibling-branch"], dict(
-            group="siblings", family="sibling-branch", kind="negative", reads=each, kept_behind=each // 2,
-            waited=each // 2, answers={"SATISFIED": each}, verdicts={"false SATISFIED": each}))
+            caller=APPLICATION, group="siblings", family="sibling-branch", kind="negative", reads=each,
+            kept_behind=each // 2, waited=each // 2, answers={"SATISFIED": each}, verdicts={"false SATISFIED": each}))
         self.assertEqual(families["siblings", "inherited"]["kept_behind"], 0)
         self.assertEqual(self.report["not_as_required"], 0)
         self.assertEqual({row["as_required"] for row in reads(self.report)}, {None})
@@ -698,13 +767,7 @@ class EvidenceTests(unittest.TestCase):
     def test_a_control_released_without_its_commit_is_a_false_satisfied_not_a_gap(self):
         def lose(group):
             for case in group.cases("new-branch")[:1]:
-                read, observation = group.read(case), group.observation(case)
-                before = group.writes[read["request"]]["before"]
-                gone = dict(outcome="WAL_UNKNOWN", observed=None, differences=[], sqlstate="58P01")
-                read["rows"] = before
-                read["record_checks"][read["request"]] = gone
-                next(event for event in read["events"] if event["phase"] == "application_snapshot")["rows"] = before
-                observation["nodes"]["reader"].update(record=gone, row=before)
+                lose_commit(group, case)
 
         status, report = audited(change=lose, answers={"sibling-branch": REFUSED})
         self.assertEqual((status, report["result"], report["false_satisfied"]), (1, "FAIL", len(SEEDS)))
@@ -1116,8 +1179,13 @@ ANCHOR = parse_exact_token(TOKEN)
 REVISION = [64768, 131, 640, 1, 1, "ab" * 32]
 
 
-def qualified(**options):
-    return audited(step=QUALIFICATION, **options)
+class Qualified(unittest.TestCase):
+    # The callers of the audited run.
+    callers = (APPLICATION,)
+
+    @classmethod
+    def qualified(cls, **options):
+        return audited(step=QUALIFICATION, callers=cls.callers, **options)
 
 
 BY_LINEAGE, BY_REVISION = "AUTHORITY_UNKNOWN by issuing-lineage", "TOPOLOGY_CHANGED by declaration-revision"
@@ -1144,12 +1212,12 @@ WITNESSES = {("siblings", "sibling-reader"): True, ("restore", "retained"): Fals
              ("siblings-repeated", "sibling-branch"): True, ("siblings-derived", "sibling-branch"): True}
 
 
-class QualificationTests(unittest.TestCase):
+class QualificationTests(Qualified):
     """The qualification as the mechanism is designed to answer it."""
 
     @classmethod
     def setUpClass(cls):
-        cls.status, cls.report = qualified()
+        cls.status, cls.report = cls.qualified()
         cls.each = 4 * len(SEEDS)
 
     def test_the_run_passes_without_a_false_release_or_a_false_divergence(self):
@@ -1211,15 +1279,15 @@ class QualificationTests(unittest.TestCase):
                 self.assertEqual(family["waited"], family["kept_behind"] if released else 0)
 
     def test_one_seed_is_audited_as_recorded(self):
-        status, report = qualified(seeds=[7])
+        status, report = self.qualified(seeds=[7])
         self.assertEqual((status, report["result"], report["seeds"], report["reads"]), (0, "PASS", [7], 76))
 
 
-class QualificationFindingTests(unittest.TestCase):
+class QualificationFindingTests(Qualified):
     """An answer that the case does not allow fails the run, and a witness decides nothing."""
 
     def failed(self, answers, **counts):
-        status, report = qualified(answers=answers)
+        status, report = self.qualified(answers=answers)
         self.assertEqual((status, report["result"]), (1, "FAIL"), report["gaps"])
         self.assertEqual({name: report[name] for name in counts}, counts)
         return report
@@ -1239,14 +1307,22 @@ class QualificationFindingTests(unittest.TestCase):
                             "issuing-lineage" in finding for finding in report["findings"]))
 
     def test_a_sibling_dependency_that_another_check_refused_is_not_as_required(self):
-        def undeclared(entry, events):
-            return "AUTHORITY_UNKNOWN", []
+        def failed(entry, events):
+            return "HISTORY_UNKNOWN", [*events, dict(phase="read_error", sqlstate="42501")]
 
         for family in ("sibling-branch", "mirror"):
             with self.subTest(family=family):
-                report = self.failed({family: undeclared}, not_as_required=4 * len(SEEDS))
-                self.assertTrue(all("AUTHORITY_UNKNOWN decided by declaration" in finding
+                report = self.failed({family: failed}, not_as_required=4 * len(SEEDS))
+                self.assertTrue(all("HISTORY_UNKNOWN decided by session-error" in finding
                                     for finding in report["findings"]))
+
+    def test_a_sibling_dependency_refused_as_required_without_a_comparison_of_its_lineage_fails(self):
+        for family in ("sibling-branch", "mirror"):
+            with self.subTest(family=family):
+                report = self.failed({family: lambda entry, events: ("AUTHORITY_UNKNOWN", [])})
+                self.assertGreaterEqual(len(report["inconsistencies"]), 4 * len(SEEDS))
+                self.assertTrue(all(f"/{family}-" in item and "no-trace" in item
+                                    for item in report["inconsistencies"]))
 
     def test_a_divergence_that_is_answered_otherwise_is_not_as_required(self):
         report = self.failed({"stable-fork": REFUSED}, not_as_required=4 * len(SEEDS), false_diverged=0)
@@ -1284,7 +1360,7 @@ class QualificationFindingTests(unittest.TestCase):
                 for case in group.cases("sibling-branch") + group.cases("mirror"):
                     group.read(case)["events"][0]["matched"] = True
 
-        status, report = qualified(answers={"sibling-branch": RELEASED, "mirror": RELEASED},
+        status, report = self.qualified(answers={"sibling-branch": RELEASED, "mirror": RELEASED},
                                    change=traced_as_matched)
         released = 2 * 4 * len(SEEDS)
         self.assertEqual((status, report["result"], report["gaps"]), (1, "FAIL", []))
@@ -1296,6 +1372,17 @@ class QualificationFindingTests(unittest.TestCase):
         self.assertEqual(len(reads(report, kind="negative", verdict="false SATISFIED", as_required=False)),
                          released)
 
+    def test_a_control_released_without_its_commit_is_counted_although_its_trace_is_inconsistent(self):
+        def lost(group):
+            if group.group == "siblings":
+                case = group.cases("new-branch")[0]
+                lose_commit(group, case)
+                group.read(case)["events"][0]["matched"] = False
+
+        status, report = self.qualified(change=lost)
+        self.assertEqual((status, report["result"], report["false_satisfied"], len(report["inconsistencies"])),
+                         (1, "FAIL", len(SEEDS), len(SEEDS)))
+
     def test_an_inconsistent_trace_keeps_no_other_read(self):
         # A control that holds its commit, and a witness that was released without it.
         def contradicted(group):
@@ -1303,8 +1390,8 @@ class QualificationFindingTests(unittest.TestCase):
                 for family in ("new-branch", "sibling-reader"):
                     group.read(group.cases(family)[0])["events"][0]["matched"] = False
 
-        complete = qualified()[1]
-        status, report = qualified(change=contradicted)
+        complete = self.qualified()[1]
+        status, report = self.qualified(change=contradicted)
         self.assertEqual((status, report["result"], report["findings"]), (1, "FAIL", []))
         self.assertEqual(len(report["inconsistencies"]), 2 * len(SEEDS))
         self.assertEqual((report["reads"], report["limitation_witnesses"]["reads"]),
@@ -1315,20 +1402,44 @@ class QualificationFindingTests(unittest.TestCase):
             with self.subTest(family=family):
                 self.failed({family: REFUSED}, eligible_refusals=4 * len(SEEDS) * groups, not_as_required=0)
 
+    def test_only_a_missing_receipt_can_refuse_what_the_cycle_released(self):
+        # The receipt client misses the receipt of a lost commit; no other witness or reason may differ.
+        def audited_receipts(**change):
+            def changed(group):
+                for read in group.files["app-reads"]:
+                    if read["reason"] == "RECEIPT_MISMATCH":
+                        read.update(change)
+
+            return audited(step=QUALIFICATION, callers=(RECEIPT,), seeds=SEEDS[:1], change=changed)
+
+        self.assertEqual(audited_receipts()[0], 0)
+        for change in (dict(reason="OTHER"), dict(outcome="AUTHORITY_UNKNOWN")):
+            with self.subTest(change=change):
+                status, report = audited_receipts(**change)
+                self.assertEqual((status, report["result"]), (1, "FAIL"))
+                self.assertTrue(report["inconsistencies"])
+                self.assertTrue(all("does not follow from SATISFIED of the cycle" in item
+                                    for item in report["inconsistencies"]), report["inconsistencies"][:2])
+
     def test_the_answers_of_the_witnesses_decide_nothing(self):
-        # sibling-reader and the restores answer the other way round than the mechanism predicts.
-        status, report = qualified(answers={"sibling-reader": REFUSED, "snapshot-restore": RELEASED,
-                                            "retained": RELEASED})
+        # sibling-reader answers the other way round than the mechanism predicts.
+        status, report = self.qualified(answers={"sibling-reader": REFUSED})
         self.assertEqual((status, report["result"]), (0, "PASS"))
         witnesses = report["limitation_witnesses"]
         self.assertEqual((witnesses["refused"], witnesses["satisfied_without_commit"]),
-                         (4 * len(SEEDS), 4 * 4 * len(SEEDS)))
+                         (3 * 4 * len(SEEDS), 3 * 4 * len(SEEDS)))
         families = {(row["group"], row["family"]): row for row in report["families"]}
-        self.assertEqual(families["restore", "retained"]["verdicts"], {"true SATISFIED": 4 * len(SEEDS)})
-        self.assertEqual(families["restore", "snapshot-restore"]["verdicts"], {"false SATISFIED": 4 * len(SEEDS)})
+        self.assertEqual(families["siblings", "sibling-reader"]["verdicts"], {"refused": 4 * len(SEEDS)})
+
+    def test_a_witness_is_read_by_a_client_that_follows_its_own_comparison(self):
+        # The restored nodes have another incarnation, and the client released their rows all the same.
+        status, report = self.qualified(answers={"snapshot-restore": RELEASED, "retained": RELEASED})
+        self.assertEqual((status, report["result"], report["findings"]), (1, "FAIL", []))
+        self.assertEqual(len(report["inconsistencies"]), 2 * 4 * len(SEEDS))
+        self.assertTrue(all("'steps-differ'" in item for item in report["inconsistencies"]))
 
 
-class QualificationEvidenceTests(unittest.TestCase):
+class QualificationEvidenceTests(Qualified):
     """What the run has to show about the binding, the operator and the scheduled inputs."""
 
     def audited(self, change, group="siblings"):
@@ -1336,7 +1447,7 @@ class QualificationEvidenceTests(unittest.TestCase):
             if evidence.group == group:
                 change(evidence)
 
-        return qualified(change=changed)
+        return self.qualified(change=changed)
 
     def blocked(self, change, expected, **options):
         status, report = self.audited(change, **options)

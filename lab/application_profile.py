@@ -4,64 +4,44 @@ This is a fixed synthetic workload, not an arbitrary SQL or token transport
 interface. The receipt laboratory client retains its separate payload check.
 """
 
-import json
 from contextlib import contextmanager
-from dataclasses import dataclass
-from threading import Lock
+from dataclasses import dataclass, field
 
-import psycopg2
+from contract_sql import RECEIPT_READ_HELD, RECEIPT_WRITE_HELD, WRITE_CALL_HELD, held_on, role_sql, table_write_held
+from direct_client import DependentRead, require_read_options
+from lineage import Observation, TokenError, parse_exact_token
+from outcomes import Envelope, Refusal
+from registered_read import decode, limits, registered_sql
 
-from direct_authority import Refusal
-from direct_client import MAX_WAIT_MS, READ_SNAPSHOT, REQUEST, _send
-from lineage import COVERED, Observation, TokenError, parse_exact_token
-
-PROFILE = "pg_txanchor/0.6.0 txa-v2-exact direct-physical token-report"
 ROWS_LIMIT = 1
 PAYLOAD_LIMIT = 128
-SNAPSHOT_LIMIT = 8192
 INT_MIN = -(2 ** 31)
 INT_MAX = 2 ** 31 - 1
 
-# The fixed table uses an integer primary key and an integer value. The
-# sentinel and byte check apply before transfer, including for an empty row
-# set. The test snapshot is obtained in this same statement in both isolation
-# levels. It is not a predicate in the protocol's release decision.
-APPLICATION_SQL = """
-    WITH selected AS MATERIALIZED (
-        SELECT id, value FROM txa23.orders WHERE id = %s LIMIT %s
-    ), bounded AS (
-        SELECT count(*)::pg_catalog.int4 AS n,
-             coalesce(pg_catalog.json_agg(pg_catalog.json_build_array(id, value)
-                                         ORDER BY id), '[]'::pg_catalog.json)::pg_catalog.text AS payload
-        FROM selected
-    ), evidence AS MATERIALIZED (
-        SELECT pg_catalog.pg_current_snapshot()::pg_catalog.text AS snapshot,
-               pg_catalog.statement_timestamp() AS stamp
-    )
-    SELECT CASE WHEN pg_catalog.octet_length(snapshot) <= %s THEN snapshot END,
-           stamp, n,
-           CASE WHEN n <= %s AND pg_catalog.octet_length(payload) <= %s THEN payload END
-    FROM bounded CROSS JOIN evidence
-"""
+TABLE = "txa23.orders"
+
+# The fixed table uses an integer primary key and an integer value.  The test
+# snapshot is obtained in this same statement in both isolation levels.  It is
+# not a predicate in the protocol's release decision.
+APPLICATION_SQL = registered_sql("SELECT id, value FROM txa23.orders WHERE id OPERATOR(pg_catalog.=) %s",
+                                 "id, value", "id")
 
 WRITE_SQL = {
     "insert": "INSERT INTO txa23.orders(id, value) VALUES (%s, %s) RETURNING id, value, ctid::pg_catalog.text",
-    "update": "UPDATE txa23.orders SET value = %s WHERE id = %s RETURNING id, value, ctid::pg_catalog.text",
-    "delete": "DELETE FROM txa23.orders WHERE id = %s RETURNING id, value, ctid::pg_catalog.text",
+    "update": "UPDATE txa23.orders SET value = %s WHERE id OPERATOR(pg_catalog.=) %s "
+              "RETURNING id, value, ctid::pg_catalog.text",
+    "delete": "DELETE FROM txa23.orders WHERE id OPERATOR(pg_catalog.=) %s "
+              "RETURNING id, value, ctid::pg_catalog.text",
 }
 
-PROFILE_SQL = """
-    SELECT txanchor.capabilities(),
-           pg_catalog.has_function_privilege('txanchor.validate(text)', 'EXECUTE'),
-           pg_catalog.has_function_privilege('txanchor.arm(text)', 'EXECUTE'),
-           pg_catalog.has_function_privilege('txanchor.take_commit_token(text)', 'EXECUTE'),
-           pg_catalog.has_function_privilege('txanchor.capture_write(text,text,text)', 'EXECUTE'),
-           pg_catalog.has_any_column_privilege('txanchor.capture_receipts', 'SELECT'),
-           pg_catalog.has_table_privilege('txa23.orders', 'SELECT'),
-           pg_catalog.has_table_privilege('txa23.orders', 'INSERT'),
-           pg_catalog.has_table_privilege('txa23.orders', 'UPDATE'),
-           pg_catalog.has_table_privilege('txa23.orders', 'DELETE')
-"""
+# The roles of the profile.  A reader holds no call of the write protocol, reads no receipts and
+# changes no table of the profile; the check runs in every read cycle.  A writer has nothing to do
+# with receipts; its check rests with the kept negotiation result.
+READER_ROLE_SQL = role_sql(f"{WRITE_CALL_HELD} OR {RECEIPT_READ_HELD} OR {table_write_held(TABLE)}",
+                           held_on(TABLE, f"pg_catalog.has_table_privilege('{TABLE}', 'SELECT')"))
+WRITER_ROLE_SQL = role_sql(f"{RECEIPT_WRITE_HELD} OR {RECEIPT_READ_HELD}",
+                           held_on(TABLE, " AND ".join(f"pg_catalog.has_table_privilege('{TABLE}', '{privilege}')"
+                                                       for privilege in ("SELECT", "INSERT", "UPDATE", "DELETE"))))
 
 
 @dataclass(frozen=True)
@@ -75,11 +55,24 @@ class _Dependency:
     # tell two branches with one timeline, switch point and ancestry apart.
     lineage: str
 
+    @property
+    def request(self):
+        """The request that issued it, or None when its token cannot be read."""
+        try:
+            return parse_exact_token(self.token).request
+        except TokenError:
+            return None
+
 
 @dataclass(frozen=True)
 class ApplicationCapture:
     outcome: str
     dependency: _Dependency | None = None
+    reason: str | None = None
+    state: str | None = None
+    # The deadline passed before the capture returned; see CaptureResult.
+    expired: bool = False
+    envelope: Envelope | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -88,6 +81,8 @@ class ApplicationRead:
     rows: tuple | None = None
     revision: tuple | None = None
     validity: Observation | None = None
+    reason: str | None = None
+    envelope: Envelope | None = field(default=None, compare=False, repr=False)
 
 
 def _integer(value):
@@ -95,31 +90,59 @@ def _integer(value):
 
 
 def _write_parameters(operation, key, value):
-    if not isinstance(operation, str) or operation not in WRITE_SQL or not _integer(key):
-        raise Refusal("UNSUPPORTED")
+    registered = isinstance(operation, str) and operation in WRITE_SQL
+    if not registered or not _integer(key) or not (value is None if operation == "delete" else _integer(value)):
+        raise Refusal("UNSUPPORTED", "PARAMETER")
     if operation == "delete":
-        if value is not None:
-            raise Refusal("UNSUPPORTED")
         return (key,)
-    if not _integer(value):
-        raise Refusal("UNSUPPORTED")
     return (key, value) if operation == "insert" else (value, key)
 
 
-def _decode_rows(payload, count, key):
-    if type(count) is not int or count < 0:
-        raise Refusal("HISTORY_UNKNOWN")
-    if count > ROWS_LIMIT or not isinstance(payload, str) or len(payload.encode("utf-8")) > PAYLOAD_LIMIT:
-        raise Refusal("UNSUPPORTED")
-    try:
-        rows = json.loads(payload)
-    except (TypeError, ValueError) as error:
-        raise Refusal("HISTORY_UNKNOWN") from error
-    if (not isinstance(rows, list) or len(rows) != count or
-            any(not isinstance(row, list) or len(row) != 2 or
-                not _integer(row[0]) or row[0] != key or not _integer(row[1]) for row in rows)):
-        raise Refusal("HISTORY_UNKNOWN")
-    return tuple(tuple(row) for row in rows)
+def _rows_of(held, key):
+    """The rows of the fixed table that a read of `key` may return."""
+    if any(len(row) != 2 or not _integer(row[0]) or row[0] != key or not _integer(row[1]) for row in held):
+        raise Refusal("HISTORY_UNKNOWN", "UNEXPECTED_ANSWER")
+    return tuple(tuple(row) for row in held)
+
+
+class _RowWrite:
+    """One write of the fixed table, with exactly the row that it changes in its answer."""
+    role = WRITER_ROLE_SQL
+
+    def __init__(self, operation, key, value, phase):
+        self.parameters = _write_parameters(operation, key, value)
+        self.statement = WRITE_SQL[operation]
+        self._operation, self._key, self._value, self._phase = operation, key, value, phase
+
+    def accept(self, row):
+        if row is None or row[0] != self._key or (self._operation != "delete" and row[1] != self._value):
+            raise Refusal("WRITE_FAILED", "UNEXPECTED_ANSWER")
+        self._phase("application_write", operation=self._operation, row=row)
+
+
+class _RowRead:
+    """The registered read of the fixed table: one row, its value, and the snapshot it came from."""
+    role = READER_ROLE_SQL
+    statement = APPLICATION_SQL
+
+    def __init__(self, key, isolation, phase):
+        self.isolation = isolation
+        self.parameters = (key, *limits(ROWS_LIMIT, PAYLOAD_LIMIT))
+        self._key, self._phase = key, phase
+
+    def accept(self, columns):
+        snapshot, stamp, held = decode(columns, rows=ROWS_LIMIT, octets=PAYLOAD_LIMIT)
+        rows = _rows_of(held, self._key)
+        # Private fixture instrumentation records the actual held SELECT, even
+        # if the subsequent release check refuses it. No oracle feeds the
+        # decision and the caller receives no rows on refusal.
+        self._phase("application_snapshot", isolation=self.isolation, snapshot=snapshot, stamp=stamp,
+                    key=self._key, rows=rows)
+        return rows
+
+    def check(self, held):
+        if not isinstance(held, tuple) or len(held) > ROWS_LIMIT:
+            raise Refusal("HISTORY_UNKNOWN", "UNEXPECTED_ANSWER")
 
 
 class ApplicationClient:
@@ -131,117 +154,81 @@ class ApplicationClient:
         self._issuer = object()
 
     @contextmanager
-    def open(self, label=None, *, writer=False):
-        client = self._writer if writer else self._reader
-        with client.open(label, writer=writer) as session:
-            yield _ApplicationSession(session, self._issuer, writer)
+    def open(self, label=None, *, writer=False, deadline=None):
+        with (self._writer if writer else self._reader).open(label, writer=writer, deadline=deadline) as session:
+            yield self.on(session)
+
+    def on(self, session):
+        """The fixed operations of this profile on a session that one of its clients has opened."""
+        return _ApplicationSession(session, self._issuer)
+
+    def capture_once(self, request, operation, key, value=None, *, deadline):
+        """One write from its arrival to its result.  A refusal before the session exists is a result
+        as well, with the request identifier in its envelope."""
+        try:
+            with self.open(writer=True, deadline=deadline) as session:
+                return session.capture(request, operation, key, value)
+        except Refusal as refusal:
+            return _capture(self._writer.refused_write(request, refusal, deadline), self._issuer)
+
+    def read_once(self, label, dependency, key, *, deadline, request=None, **options):
+        """One read from its arrival to its result; see capture_once."""
+        try:
+            with self.open(label, deadline=deadline) as session:
+                return session.read(dependency, key, request=request, **options)
+        except Refusal as refusal:
+            return _rows(self._reader.refused_read(_named(request, dependency), refusal, deadline))
+
+
+def _named(request, dependency):
+    """The identifier that the result of a read names: the reader's own one, or else the one of the
+    request that issued the dependency."""
+    return dependency.request if request is None and isinstance(dependency, _Dependency) else request
+
+
+def _capture(done, issuer):
+    exact = done.outcome == "EXACT"
+    dependency = _Dependency(done.decision.token, issuer, done.decision.lineage) if exact else None
+    return ApplicationCapture(done.outcome, dependency, done.reason, done.envelope.state,
+                              not done.envelope.in_time, done.envelope)
+
+
+def _rows(done):
+    named = done.envelope.validity is not None
+    return ApplicationRead(done.outcome, done.held, done.envelope.authority,
+                           done.decision.observation if named else None, done.reason, done.envelope)
 
 
 class _ApplicationSession:
     # Composition exposes only the fixed application operations. The receipt
     # methods of the underlying laboratory session do not belong to this lease.
-    def __init__(self, session, issuer, writer):
-        self._session = session
-        self._issuer = issuer
-        self._writer = writer
-        self._lease = Lock()
+    def __init__(self, session, issuer):
+        self._session, self._issuer = session, issuer
 
-    def _negotiate(self):
-        session = self._session
-        session._idle()
-        session._policy()
-        row = _send(session._bound(), PROFILE_SQL)
-        if row is None:
-            raise Refusal("UNSUPPORTED")
-        (profile, validate, arm, take, receipt_write, receipt_read,
-         select, insert, update, delete) = row
-        if profile != PROFILE or not validate or receipt_write or receipt_read or not select:
-            raise Refusal("UNSUPPORTED")
-        if self._writer:
-            if not (arm and take and insert and update and delete):
-                raise Refusal("UNSUPPORTED")
-        elif arm or take or insert or update or delete:
-            raise Refusal("UNSUPPORTED")
+    def capture(self, request, operation, key, value=None, *, deadline=None, read_transaction_id=True):
+        return _capture(self._session.run_write(
+            lambda: _RowWrite(operation, key, value, self._session._observed), request, require_lineage=True,
+            deadline=deadline, read_transaction_id=read_transaction_id), self._issuer)
 
-    def capture(self, request, operation, key, value=None):
-        if not self._writer or not self._lease.acquire(blocking=False):
-            return ApplicationCapture("UNSUPPORTED")
+    def read(self, dependency, key, *, isolation="read committed", wait_ms=None, request=None, deadline=None):
+        """Read one row under a dependency.  `request` names this read in its result; without it the
+        result names the request that issued the dependency."""
+        def prepare():
+            if not _integer(key):
+                raise Refusal("UNSUPPORTED", "PARAMETER")
+            require_read_options(isolation, wait_ms)
+            anchor = self._anchor(dependency)
+            return DependentRead(_RowRead(key, isolation, self._session._observed), anchor, dependency.lineage)
+
+        return _rows(self._session.run_read(prepare, _named(request, dependency), wait_ms=wait_ms,
+                                            deadline=deadline))
+
+    def _anchor(self, dependency):
+        # A value without the binding to its issuing lineage is not a dependency.
+        if (not isinstance(dependency, _Dependency) or dependency.issuer is not self._issuer or
+                not isinstance(dependency.lineage, str)):
+            raise Refusal("INVALID_TOKEN", "BINDING")
         try:
-            if not isinstance(request, str) or not REQUEST.fullmatch(request):
-                return ApplicationCapture("INVALID_TOKEN")
-            params = _write_parameters(operation, key, value)
-            self._negotiate()
-            session = self._session
-
-            def write():
-                row = _send(session._bound(), WRITE_SQL[operation], *params)
-                if row is None or row[0] != key or (operation != "delete" and row[1] != value):
-                    raise Refusal("WRITE_FAILED")
-                session._phase("application_write", operation=operation, row=row)
-
-            result = session._capture_cycle(request, write, bind_lineage=True)
-            if result.outcome != "EXACT":
-                return ApplicationCapture(result.outcome)
-            return ApplicationCapture("EXACT", _Dependency(result.token, self._issuer, result.lineage))
-        except Refusal as error:
-            return ApplicationCapture(error.outcome)
-        except (psycopg2.Error, OSError):
-            self._session._original.close()
-            return ApplicationCapture("WRITE_FAILED")
-        finally:
-            self._lease.release()
-
-    def _snapshot(self, key, isolation):
-        session = self._session
-        session._idle()
-        _send(session._bound(), READ_SNAPSHOT[isolation])
-        session._phase("transaction_open", isolation=isolation)
-        snapshot, stamp, count, payload = _send(
-            session._bound(), APPLICATION_SQL, key, ROWS_LIMIT + 1,
-            SNAPSHOT_LIMIT, ROWS_LIMIT, PAYLOAD_LIMIT,
-        )
-        if not isinstance(snapshot, str) or not snapshot or len(snapshot.encode("utf-8")) > SNAPSHOT_LIMIT:
-            raise Refusal("HISTORY_UNKNOWN")
-        rows = _decode_rows(payload, count, key)
-        # Private fixture instrumentation records the actual held SELECT, even
-        # if the subsequent release check refuses it. No oracle feeds the
-        # decision and the caller receives no rows on refusal.
-        session._phase("application_snapshot", isolation=isolation, snapshot=snapshot,
-                       stamp=stamp, key=key, rows=rows)
-        _send(session._bound(), "COMMIT")
-        session._idle()
-        return rows
-
-    def read(self, dependency, key, *, isolation="read committed", wait_ms=None):
-        if self._writer or not self._lease.acquire(blocking=False):
-            return ApplicationRead("UNSUPPORTED")
-        try:
-            if not _integer(key) or not isinstance(isolation, str) or isolation not in READ_SNAPSHOT:
-                return ApplicationRead("UNSUPPORTED")
-            if wait_ms is not None and (type(wait_ms) is not int or not 1 <= wait_ms <= MAX_WAIT_MS):
-                return ApplicationRead("UNSUPPORTED")
-            # A value without the binding to its issuing lineage is not a dependency.
-            if (not isinstance(dependency, _Dependency) or dependency.issuer is not self._issuer or
-                    not isinstance(dependency.lineage, str)):
-                return ApplicationRead("INVALID_TOKEN")
-            try:
-                anchor = parse_exact_token(dependency.token)
-            except TokenError:
-                return ApplicationRead("INVALID_TOKEN")
-            self._negotiate()
-            cycle = self._session._read_cycle(anchor, lambda: self._snapshot(key, isolation),
-                                              wait_ms, confirm_divergence=True,
-                                              issuing_lineage=dependency.lineage)
-            if cycle.outcome != COVERED:
-                return ApplicationRead(cycle.outcome, revision=cycle.revision,
-                                       validity=cycle.observation)
-            if not isinstance(cycle.held, tuple) or len(cycle.held) > ROWS_LIMIT:
-                return ApplicationRead("HISTORY_UNKNOWN")
-            return ApplicationRead("SATISFIED", cycle.held, cycle.revision, cycle.observation)
-        except Refusal as error:
-            return ApplicationRead(error.outcome)
-        except (psycopg2.Error, OSError):
-            self._session._original.close()
-            return ApplicationRead("HISTORY_UNKNOWN")
-        finally:
-            self._lease.release()
+            return parse_exact_token(dependency.token)
+        except TokenError as error:
+            raise Refusal("INVALID_TOKEN", "MALFORMED") from error

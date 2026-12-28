@@ -2,8 +2,6 @@
 reference client.  These tests need no server.  Stand-in connections answer the sampling
 statements; the client tests drive the real read cycle with a wait that times out."""
 
-import importlib
-import importlib.util
 import json
 import os
 import pathlib
@@ -12,71 +10,15 @@ import threading
 import time
 import types
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "test"))
+import scripted_backend as sb  # noqa: E402
+from scripted_backend import BEHIND, COVERED, Backend, exact_token, load, opened, statements  # noqa: E402
 
-
-def stand_in_psycopg2():
-    """Modules that satisfy the lab imports on a host without psycopg2.  Nothing here talks to a server."""
-    class Error(Exception):
-        pgcode = None
-
-    def module(name, **attributes):
-        stub = types.ModuleType(name)
-        stub.__path__ = []
-        stub.__dict__.update(attributes)
-        stub.__getattr__ = lambda attr: type(attr, (Error,), {}) if attr[:1].isupper() and not attr.isupper() else 0
-        return stub
-
-    extensions = module("psycopg2.extensions", cursor=type("cursor", (), {}),
-                        connection=type("connection", (), {}), libpq_version=lambda: 0,
-                        TRANSACTION_STATUS_IDLE=0)
-    errors, extras, sql = module("psycopg2.errors"), module("psycopg2.extras"), module("psycopg2.sql")
-    root = module("psycopg2", Error=Error, extensions=extensions, errors=errors, extras=extras, sql=sql,
-                  connect=lambda *args, **kwargs: None, __version__="stand-in")
-    return {"psycopg2": root, "psycopg2.extensions": extensions, "psycopg2.errors": errors,
-            "psycopg2.extras": extras, "psycopg2.sql": sql}
-
-
-def load(*names):
-    """Import lab modules; without psycopg2 behind the stand-in, which is removed again afterwards."""
-    lab = str(ROOT / "lab")
-    before, added = set(sys.modules), lab not in sys.path
-    if added:
-        sys.path.insert(0, lab)
-    stand_in = importlib.util.find_spec("psycopg2") is None
-    try:
-        if stand_in:
-            sys.modules.update(stand_in_psycopg2())
-        return [importlib.import_module(name) for name in names]
-    finally:
-        for module in set(sys.modules) - before:
-            del sys.modules[module]
-        if added:
-            sys.path.remove(lab)
-
-
-def negotiation_answer(system, database, pid, started, *, state="ready", capabilities=("token-report",),
-                       users=("txa_role", "txa_role"), privileges=(True, True, True), **incarnation):
-    """One row of the negotiation statement (TXA-60), as the backend of a scripted session answers it."""
-    members = dict(system_identifier=str(system), database_oid=database, backend_pid=pid,
-                   backend_start_us=(started - datetime(2000, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1),
-                   random="5e" * 16)
-    members.update(incarnation)
-    document = json.dumps({"contracts": {"txa-physical/1": {"state": state}},
-                           "capabilities": list(capabilities), "arming_modes": ["explicit"],
-                           "incarnation": members, "diagnostics": {"library_version": "0.7.0"}})
-    return (document, len(document), *users, *privileges)
-
-
-def kept_negotiation(system, database, pid, started):
-    """The result that a session holds once it is open; tests that build a session without opening it set it."""
-    return client.negotiation.parse(negotiation_answer(system, database, pid, started))
-
-
-diagnostics, record, client, lineage = load("timeout_diagnostics", "timeout_record", "direct_client", "lineage")
+diagnostics, record = load("timeout_diagnostics", "timeout_record")
 Error = diagnostics.psycopg2.Error
 
 SYSTEM = 7400000000000000001
@@ -454,36 +396,6 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertTrue(plain.closed)
 
 
-VECTORS = json.loads((ROOT / "test/data/token_vectors_v2.json").read_text())
-TOKEN = next(vector["token"] for vector in VECTORS["tokens"] if vector["parsed"] is not None)
-ANCHOR = lineage.parse_exact_token(TOKEN)
-
-
-class WaitConnection:
-    def __init__(self, status):
-        self.status = status
-        self.statements = []
-
-    def cursor(self):
-        connection = self
-
-        class Cursor:
-            description = [("status",)]
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc):
-                return False
-
-            def execute(self, sql, params=None):
-                connection.statements.append(sql)
-
-            def fetchone(self):
-                return (connection.status,)
-        return Cursor()
-
-
 class Recorder:
     def __init__(self, error=None):
         self.contexts = []
@@ -496,90 +408,61 @@ class Recorder:
         return True
 
 
-def session(diag, status="timeout", wait_outcome="BEHIND"):
-    """A session whose server answers are stand-ins; the read cycle and the wait are the real ones."""
-    instance = client.DirectSession.__new__(client.DirectSession)
-    instance._lease = threading.Lock()
-    instance._writer = False
-    instance._diagnostics = diag
-    instance._waited = None
-    instance._endpoint = types.SimpleNamespace(label="reader")
-    instance._identity = (ANCHOR.system, ANCHOR.database, 4242, T0, True)
-    instance._negotiation = kept_negotiation(ANCHOR.system, ANCHOR.database, 4242, T0)
-    connection = WaitConnection(status)
-    instance.connection_stub = connection
-    observation = lineage.Observation("reader", ANCHOR.system, ANCHOR.database, None,
-                                      lineage.Point(ANCHOR.end - 8, ANCHOR.timeline),
-                                      lineage.Point(ANCHOR.end - 4, ANCHOR.timeline), None, True, 4242)
-    revision = (1, 2, 3, 4, 5, "ab" * 32)
-    instance._idle = lambda: None
-    instance._bound = lambda: connection
-    instance._policy = lambda: types.SimpleNamespace(authority=None, revision=revision)
-    instance._same_policy = lambda initial: None
-    instance._observe = lambda stage, token: (observation, wait_outcome)
-    return instance
-
-
 class ClientHookTests(unittest.TestCase):
-    def read(self, instance, coverage="BEHIND"):
-        with mock.patch.object(client, "coverage", lambda authority, observation, anchor: coverage), \
-                mock.patch.object(client, "eligibility", lambda authority, observation, point: client.COVERED):
-            return instance.protected_read(ANCHOR.request, TOKEN, wait_ms=1000)
+    """The hook of the reference client, whose session and read cycle are the real ones."""
+
+    def session(self, recorder, *, status="timeout", validations=(BEHIND,), **options):
+        backend = Backend(validations=validations, answers={statements.WAIT_SQL: (status,)}, **options)
+        return opened(self, backend, diagnostics=recorder)[0]
+
+    @staticmethod
+    def read(session):
+        return session.protected_read("request", exact_token("request"), wait_ms=1000)
 
     def test_timeout_hands_the_context_to_the_diagnostics_after_the_outcome(self):
         recorder = Recorder()
-        instance = session(recorder)
-        result = self.read(instance)
-        self.assertEqual("TIMEOUT", result.outcome)
-        self.assertEqual([client.WAIT_SQL], instance.connection_stub.statements)
+        session = self.session(recorder)
+        self.assertEqual("TIMEOUT", self.read(session).outcome)
         self.assertEqual(1, len(recorder.contexts))
         item = recorder.contexts[0]
-        self.assertEqual((ANCHOR.request, "read", "wait", "TIMEOUT", "timeout"),
+        self.assertEqual(("request", "read", "wait", "TIMEOUT", "timeout"),
                          (item["request"], item["side"], item["phase"], item["outcome"], item["phase_result"]))
-        self.assertEqual(dict(kind="exact", lsn=ANCHOR.end, timeline=ANCHOR.timeline,
-                              token_sha256=record.fingerprint(TOKEN)), item["target"])
-        self.assertEqual(dict(endpoint="reader", system=ANCHOR.system, database=ANCHOR.database, backend_pid=4242,
-                              backend_start=T0, in_recovery=True), item["node"])
+        self.assertEqual(dict(kind="exact", lsn=sb.END, timeline=2, token_sha256=record.fingerprint(
+            exact_token("request"))), item["target"])
+        self.assertEqual(dict(endpoint="reader", system=sb.SYSTEM, database=sb.DATABASE, backend_pid=sb.BACKEND,
+                              backend_start=sb.STARTED, in_recovery=True), item["node"])
         self.assertEqual("abababababababab", item["authority_generation"])
-        self.assertEqual(dict(completed=dict(lsn=ANCHOR.end - 8, timeline=ANCHOR.timeline),
-                              started=dict(lsn=ANCHOR.end - 4, timeline=ANCHOR.timeline)), item["replay"])
+        self.assertEqual(dict(completed=dict(lsn=sb.END - 8, timeline=2), started=dict(lsn=sb.END - 8, timeline=2)),
+                         item["replay"])
         self.assertLessEqual(item["started_at"], item["ended_at"])
-        self.assertNotIn(TOKEN, json.dumps(item, default=str))
-        self.assertIsNone(instance._waited)
+        self.assertNotIn(exact_token("request"), json.dumps(item, default=str))
         # The context is a valid record context.
         rec = record.build_record(item, None, None)
         self.assertEqual("INCOMPLETE", rec["classification"]["class"])
 
+    def test_the_record_belongs_to_the_wait_of_its_own_read(self):
+        """A later read of the same session that does not wait hands nothing over."""
+        recorder = Recorder()
+        session = self.session(recorder, validations=(BEHIND, BEHIND))
+        self.read(session)
+        self.assertEqual("BEHIND", session.protected_read("request", exact_token("request")).outcome)
+        self.assertEqual(1, len(recorder.contexts))
+
     def test_failing_diagnostics_do_not_change_the_outcome(self):
         recorder = Recorder(RuntimeError("diagnostics broke"))
-        self.assertEqual("TIMEOUT", self.read(session(recorder)).outcome)
+        self.assertEqual("TIMEOUT", self.read(self.session(recorder)).outcome)
         self.assertEqual(1, len(recorder.contexts))
 
     def test_other_outcomes_are_not_diagnosed(self):
         recorder = Recorder()
-        self.assertEqual("TOPOLOGY_CHANGED", self.read(session(recorder, status="not in recovery")).outcome)
-        self.assertEqual("DIVERGED", self.read(session(recorder), coverage="DIVERGED").outcome)
+        self.assertEqual("TOPOLOGY_CHANGED", self.read(self.session(recorder, status="not in recovery")).outcome)
+        self.assertEqual("SATISFIED", self.read(self.session(recorder, validations=(COVERED,))).outcome)
         self.assertEqual([], recorder.contexts)
 
-    def test_without_diagnostics_nothing_is_kept(self):
-        instance = session(None)
-        self.assertEqual("TIMEOUT", self.read(instance).outcome)
-        self.assertIsNone(instance._waited)
-        self.assertEqual([client.WAIT_SQL], instance.connection_stub.statements)
-
-    def test_a_session_built_without_init_still_reads(self):
-        # Laboratory tests build sessions with __new__; the hook must not need __init__.
-        instance = session(None)
-        del instance._waited
-        del instance._diagnostics
-        self.assertEqual("TIMEOUT", self.read(instance).outcome)
-
-    def test_clients_pass_their_diagnostics_to_new_sessions(self):
-        recorder = Recorder()
-        direct = client.DirectClient(AuthorityFile(), user="u", passfile="/p", diagnostics=recorder)
-        with mock.patch.object(client, "DirectSession", lambda *args, **kwargs: kwargs):
-            self.assertIs(recorder, direct._new_session(None, None, None, False)["diagnostics"])
-        self.assertIsNone(client.DirectClient(AuthorityFile(), user="u", passfile="/p").diagnostics)
+    def test_without_diagnostics_the_wait_is_not_timed(self):
+        session = self.session(None)
+        self.assertEqual("TIMEOUT", self.read(session).outcome)
+        self.assertIsNone(session._transport.waited)
 
 
 if __name__ == "__main__":

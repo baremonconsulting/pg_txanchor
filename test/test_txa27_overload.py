@@ -3,8 +3,6 @@ or slowed.  These tests need no server: they check the admission gate, the arriv
 schedule, the request runner against stand-in sessions and every check of the audit
 against recorded evidence that is changed so that the check must fail."""
 
-import importlib
-import importlib.util
 import pathlib
 import sys
 import threading
@@ -15,15 +13,18 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
-def load(name):
-    spec = importlib.util.spec_from_file_location(name, ROOT / "lab" / f"{name}.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+sys.path.insert(0, str(ROOT / "test"))
+import scripted_backend as sb  # noqa: E402  (the loader of the lab modules)
+import whole_results as whole  # noqa: E402
+
+
+def load_driver(name="direct_overload_cases"):
+    """A lab module, without psycopg2 behind its stand-in."""
+    module, = sb.load(name)
     return module
 
 
-gate_module = load("admission_gate")
-AdmissionGate = gate_module.AdmissionGate
+AdmissionGate = load_driver("admission_gate").AdmissionGate
 
 
 class AdmissionGateTests(unittest.TestCase):
@@ -123,7 +124,7 @@ class AdmissionGateTests(unittest.TestCase):
             gate.leave("r1")
 
     def test_invalid_limits_are_refused(self):
-        for limit, queue_limit in ((0, 0), (-1, 0), (1, -1), (None, 1), (1.5, 0)):
+        for limit, queue_limit in ((0, 0), (-1, 0), (1, -1), (None, 1), (1.5, 0), (True, 0), (1, 1.5), (1, True)):
             with self.subTest(limit=limit, queue_limit=queue_limit), self.assertRaises(ValueError):
                 AdmissionGate(limit=limit, queue_limit=queue_limit)
 
@@ -170,46 +171,6 @@ class AdmissionGateTests(unittest.TestCase):
         times = [event["t"] for event in gate.events]
         self.assertEqual(sorted(times), times)
 
-
-
-def stand_in_psycopg2():
-    """Modules that satisfy the driver's imports on a host without psycopg2.  Nothing here talks to a server."""
-    class Error(Exception):
-        pgcode = None
-
-    def module(name, **attributes):
-        stub = types.ModuleType(name)
-        stub.__path__ = []
-        stub.__dict__.update(attributes)
-        stub.__getattr__ = lambda attr: type(attr, (Error,), {}) if attr[:1].isupper() and not attr.isupper() else 0
-        return stub
-
-    extensions = module("psycopg2.extensions", cursor=type("cursor", (), {}),
-                        connection=type("connection", (), {}), libpq_version=lambda: 0)
-    errors, extras, sql = module("psycopg2.errors"), module("psycopg2.extras"), module("psycopg2.sql")
-    root = module("psycopg2", Error=Error, extensions=extensions, errors=errors, extras=extras, sql=sql,
-                  connect=lambda *args, **kwargs: None, __version__="stand-in")
-    return {"psycopg2": root, "psycopg2.extensions": extensions, "psycopg2.errors": errors,
-            "psycopg2.extras": extras, "psycopg2.sql": sql}
-
-
-def load_driver(name="direct_overload_cases"):
-    """Import a lab module; without psycopg2 behind the stand-in, which is removed again afterwards."""
-    lab = str(ROOT / "lab")
-    before, added = set(sys.modules), lab not in sys.path
-    if added:
-        sys.path.insert(0, lab)
-    stand_in = importlib.util.find_spec("psycopg2") is None
-    try:
-        if stand_in:
-            sys.modules.update(stand_in_psycopg2())
-        return importlib.import_module(name)
-    finally:
-        if stand_in:
-            for module in set(sys.modules) - before:
-                del sys.modules[module]
-        if added:
-            sys.path.remove(lab)
 
 
 driver = load_driver()
@@ -279,6 +240,14 @@ class PlanTests(unittest.TestCase):
             self.assertLessEqual(arm["delay_ms"] / 1000, arm["budget_s"] - arm["reserve_s"])
 
 
+home = whole.home
+
+
+def envelope(core, pid, state=None):
+    """What the client says about a finished request besides its outcome."""
+    return types.SimpleNamespace(**whole.envelope(core, pid, state=state))
+
+
 class FakeSession:
     def __init__(self, client, label, writer):
         self.client, self.label, self.writer = client, label, writer
@@ -288,15 +257,18 @@ class FakeSession:
 
     def capture(self, request, operation):
         self.client.log.append(("capture", request, self.client.now()))
-        self.trace.append(dict(phase="before_take", request=request, xid=700))
-        return types.SimpleNamespace(outcome=self.client.capture_outcome, token=f"TXA2:token-{request}")
+        self.trace.append(dict(phase="before_commit", request=request, xid=700))
+        outcome = self.client.capture_outcome
+        return types.SimpleNamespace(outcome=outcome, token=f"TXA2:token-{request}" if outcome == "EXACT" else None,
+                                     lineage="b2", expired=False, envelope=envelope(outcome, self.pid, "COMMITTED"))
 
-    def protected_read(self, request, token, *, wait_ms=None):
+    def protected_read(self, request, token, *, lineage, wait_ms=None):
         self.client.log.append(("read", request, wait_ms, self.client.now()))
         self.client.reads_started.set()
         self.client.hold.wait(5)
         self.trace.append(dict(phase="snapshot", receipts={request: [request, "op", 700]}))
-        return types.SimpleNamespace(outcome=self.client.read_outcome, receipt=(request, "op", 700))
+        return types.SimpleNamespace(outcome=self.client.read_outcome, receipt=(request, "op", 700),
+                                     envelope=envelope(self.client.read_outcome, self.pid))
 
 
 class FakeClient:
@@ -340,10 +312,17 @@ class FakeClient:
         return Context()
 
 
+def receipt_caller(client):
+    """The receipt workload in front of a stand-in client."""
+    caller = object.__new__(driver.CALLERS["receipt"])
+    caller.client = client
+    return caller
+
+
 def runner(client, gate, **options):
     settings = dict(reader="reader", budget_s=2.0, reserve_s=0.5, hold_writer=False, t0=time.monotonic())
     settings.update(options)
-    return driver.Runner(client, gate, **settings)
+    return driver.Runner(receipt_caller(client), gate, **settings)
 
 
 import datetime as _dt
@@ -353,7 +332,8 @@ STAMP = _dt.datetime(2026, 12, 24, tzinfo=_dt.timezone.utc)
 class SamplerTests(unittest.TestCase):
     def test_the_sampler_takes_a_last_sample_after_it_is_stopped(self):
         from unittest import mock
-        lab = types.SimpleNamespace(monitor_reader=object(), monitor_writer=object())
+        lab = types.SimpleNamespace(monitor_reader=object(), monitor_writer=object(),
+                                    caller=types.SimpleNamespace(user="writer", reader_user="reader"))
         sampler = driver.Sampler(lab, time.monotonic())
         sampler.stop.set()
         rows = {id(lab.monitor_reader): [(STAMP, "0/1", "0/1", "not paused", [], [], 1)],
@@ -444,7 +424,7 @@ class RunnerTests(unittest.TestCase):
 
 
 
-audit = load("audit_overload")
+audit = load_driver("audit_overload")
 TINY = dict(name="paused", role="bounded", stall="pause", rate=6.0, duration_s=8.0, stall_from_s=3.0,
             stall_to_s=5.0, delay_ms=0, limit=2, queue_limit=2, budget_s=1.0, reserve_s=0.2,
             hold_writer=False, seed=5)
@@ -458,11 +438,23 @@ READER_SETTINGS = [["hot_standby_feedback", "off", None], ["max_connections", "1
 WRITER_SETTINGS = [["max_connections", "100", None], ["synchronous_standby_names", "", None]]
 
 
-def text_lsn(number):
-    return f"{number >> 32:X}/{number & 0xFFFFFFFF:X}"
+text_lsn = whole.lsn
 
 
-def simulate(arm, repetition=1):
+def commit_record(index):
+    """Where the COMMIT record of the request with this number starts and ends."""
+    return 0x100000 + index * 0x100 - 0x20, 0x100000 + index * 0x100
+
+
+def own_row(caller, request, index, xid):
+    """What the writer holds for the request, and the phase with which a read's snapshot holds it."""
+    if caller == "application":
+        return [[index, 1000 + index]], dict(phase="application_snapshot", rows=[[index, 1000 + index]])
+    receipt = [request, "op", xid]
+    return receipt, dict(phase="snapshot", receipts={request: receipt})
+
+
+def simulate(arm, repetition=1, caller="receipt"):
     """Evidence of one arm as a correct laboratory would record it, from a small event simulation."""
     import heapq
     from collections import deque
@@ -478,11 +470,14 @@ def simulate(arm, repetition=1):
         name = f"o2-r{repetition}-{arm['name']}-{index}"
         record = dict(index=index, request=name, scheduled=offset, started=offset + 0.001, outcome=None,
                       writer_opened=offset + 0.001, writer_pid=10000 + index, captured=offset + 0.011,
-                      capture="EXACT", token=f"TXA2:{name}", xid=1000 + index, writer_closed=offset + 0.012,
-                      submitted=offset + 0.013, end=0x100000 + index * 0x100)
-        record["write_trace"] = [dict(phase="before_take", t=offset + 0.010, request=name, xid=record["xid"]),
-                                 dict(phase="captured", t=offset + 0.011, request=name, token=record["token"],
-                                      xid=record["xid"])]
+                      capture="EXACT", token=whole.token(name, 1000 + index, commit_record(index)), xid=1000 + index,
+                      writer_closed=offset + 0.012, submitted=offset + 0.013, core=None, end=commit_record(index)[1],
+                      write=whole.envelope("EXACT", 10000 + index, state="COMMITTED"))
+        row, record["snapshot"] = own_row(caller, name, index, record["xid"])
+        record["effects"] = [dict(value=row, xid=str(record["xid"]))]
+        record["write_trace"] = whole.timed(
+            whole.write_steps(name, record["xid"], 6, commit_record(index)),
+            *(offset + after for after in (0.004, 0.005, 0.010, 0.0105, 0.0105, 0.011)))
         visible = record["captured"] + 0.002
         if delay is not None:
             # The standby applies the COMMIT the delay after the commit, just before the token.
@@ -503,30 +498,33 @@ def simulate(arm, repetition=1):
         if wait_ms < 1:
             record.update(outcome="BUDGET_EXHAUSTED", finished=decided, left=decided + 0.0001)
         else:
-            observation = dict(completed="0/0", completed_tli=1, started="0/0", started_tli=1,
-                               backend=20000 + record["index"], recovery=True, endpoint="reader")
-            record.update(wait_ms=wait_ms, reader_pid=20000 + record["index"], opened=decided + 0.002)
-            trace = [dict(phase="replay", t=decided + 0.003, stage="initial", observation=observation)]
-            start = decided + 0.004
+            pid, reached = 20000 + record["index"], dict(completed=dict(tli=1, end=record["end"]))
+            record.update(wait_ms=wait_ms, reader_pid=pid, opened=decided + 0.002)
+            start = finish = decided + 0.004
+            times = [decided + after for after in (0.0024, 0.0026, 0.003, 0.0032)]
             if record["covered"] > start:
                 finish = min(record["covered"], start + wait_ms / 1000)
-                trace += [dict(phase="wait_started", t=start, target=text_lsn(record["end"]), timeout_ms=wait_ms),
-                          dict(phase="wait_finished", t=finish,
-                               status="success" if finish >= record["covered"] else "timeout")]
+                trace = whole.waited(pid, "success" if finish >= record["covered"] else "timeout", "BEHIND",
+                                     completed=dict(tli=1, end=0))
+                trace[-2].update(target=text_lsn(record["end"]), timeout_ms=wait_ms)
+                times += [start, finish]
+                if finish >= record["covered"]:
+                    trace += whole.looked(pid, "after_wait", **reached)
+                    times += [finish + 0.0008, finish + 0.001]
                 record.update(wait_started=start, wait_finished=finish)
             else:
-                finish = start
+                trace = whole.compared(pid, **reached)
             if finish >= record["covered"]:
-                receipt = [record["request"], "op", record["xid"]]
-                trace += [dict(phase="snapshot", t=finish + 0.002, receipts={record["request"]: receipt}),
-                          dict(phase="replay", t=finish + 0.004, stage="release", observation=observation)]
-                record.update(outcome="SATISFIED", receipt=receipt, released=finish + 0.005)
+                trace += whole.released(pid, record["snapshot"], "COVERED", whole.seen(pid, **reached), **reached)
+                times += [finish + after for after in (0.0012, 0.0015, 0.002, 0.003, 0.0035, 0.004)]
+                record.update(outcome="SATISFIED", value=record["effects"][0]["value"], released=finish + 0.005)
             else:
                 # Some timed-out reads take long to finish, so that waiters behind them run out of time.
                 slow = 0.25 if record["index"] % 2 == 0 else 0.001
-                record.update(outcome="TIMEOUT", receipt=None, released=finish + slow)
-            record.update(finished=record["released"], closed=record["released"] + 0.001,
-                          left=record["released"] + 0.0015, read_trace=trace)
+                record.update(outcome="TIMEOUT", value=None, released=finish + slow)
+            record.update(whole.envelope(record["outcome"], pid), finished=record["released"],
+                          closed=record["released"] + 0.001, left=record["released"] + 0.0015,
+                          read_trace=whole.timed(whole.short(trace), *times))
         record["queued_s"] = round(decided - record["submitted"], 6)
         heapq.heappush(heap, (record["left"], 0, "leave", record["index"]))
 
@@ -577,7 +575,7 @@ def simulate(arm, repetition=1):
                             pids=[r["writer_pid"] for r in records if r["writer_opened"] <= t <= r["writer_closed"]],
                             clients=2))
     for record in records:
-        for key in ("covered", "end", "wait_started", "wait_finished"):
+        for key in ("covered", "end", "wait_started", "wait_finished", "snapshot"):
             record.pop(key, None)
     marks = [dict(event="pause", requested=arm["stall_from_s"], confirmed=paused),
              dict(event="resume", requested=arm["stall_to_s"], confirmed=resumed)] if delay is None else []
@@ -589,9 +587,8 @@ def simulate(arm, repetition=1):
                 settings_before=dict(reader=delayed, writer=WRITER_SETTINGS),
                 settings_after=dict(reader=READER_SETTINGS, writer=WRITER_SETTINGS),
                 start_lsn="0/100000", logs_before=dict(writer=0, reader=0), logs_after=dict(writer=0, reader=0))
-    commits = [[str(1000 + r["index"]), text_lsn(0x100000 + r["index"] * 0x100 - 0x20),
-                text_lsn(0x100000 + r["index"] * 0x100)] for r in records]
-    return dict(meta=meta, events=events, records=records, commits=commits,
+    commits = [[str(1000 + r["index"]), *map(text_lsn, commit_record(r["index"]))] for r in records]
+    return dict(meta=meta, events=events, records=records, commits=commits, caller=caller,
                 samples=dict(tag=tag, samples=samples,
                              bystander=[dict(t=k / 2, ok=True, seconds=0.002) for k in range(int(ended * 2))]),
                 logs=dict(writer="", reader=""))
@@ -603,8 +600,9 @@ def write_evidence(root, evidence, repeat=1):
     meta = evidence["meta"]
     logs = evidence["logs"]
     meta = dict(meta, logs_after={node: len(logs[node].encode()) for node in logs})
-    (root / "o2-plan.json").write_text(_json.dumps(dict(repeat=repeat, plan=[meta["arm"]])))
-    (root / "authority.jsonl").write_text(_json.dumps(dict(timeline=1)) + "\n")
+    (root / "o2-plan.json").write_text(_json.dumps(dict(repeat=repeat, plan=[meta["arm"]],
+                                                        caller=evidence.get("caller", "receipt"))))
+    (root / "authority.jsonl").write_text(_json.dumps(evidence.get("declared", whole.DECLARED)) + "\n")
     (root / "o2-arms.jsonl").write_text(_json.dumps(meta) + "\n")
     (root / "o2-gate.jsonl").write_text(_json.dumps(dict(tag=meta["tag"], events=evidence["events"])) + "\n")
     (root / "o2-samples.jsonl").write_text(_json.dumps(evidence["samples"]) + "\n")
@@ -651,6 +649,133 @@ class AuditTests(unittest.TestCase):
         for outcome in ("SATISFIED", "TIMEOUT", "REJECTED"):
             self.assertGreater(outcomes.get(outcome, 0), 0, outcomes)
         self.assertEqual(2, summary["arms"]["r1-paused"]["server_max_waits"])
+
+    def test_an_arm_of_the_application_profile_is_clean(self):
+        summary, problems = self.audit_of(simulate(TINY, caller="application"))
+        self.assertEqual(([], "application"), (problems, summary["caller"]))
+        self.assertGreater(summary["arms"]["r1-paused"]["outcomes"]["SATISFIED"], 0)
+
+    def test_an_unknown_caller(self):
+        evidence = dict(simulate(TINY), caller="another")
+        self.assertEqual(["unknown caller another"], self.audit_of(evidence)[1])
+
+    def test_a_read_that_only_the_workload_refused(self):
+        evidence = simulate(TINY)
+        self.records(evidence, "SATISFIED")[0].update(outcome="HISTORY_UNKNOWN", value=None)
+        self.assert_finds(evidence, "workload-refusal", "check_core")
+
+    def test_a_result_that_the_cycle_did_not_decide(self):
+        evidence = simulate(TINY)
+        self.records(evidence, "SATISFIED")[0]["core"] = "BEHIND"
+        self.assert_finds(evidence, "core-differs", "check_core")
+
+    def test_a_read_that_does_not_say_what_the_cycle_decided(self):
+        evidence = simulate(TINY)
+        del self.records(evidence, "TIMEOUT")[0]["core"]
+        self.assert_finds(evidence, "no-envelope", "check_core")
+
+    def test_a_read_that_the_gate_of_the_harness_refused_has_no_result_of_the_client(self):
+        for change in (dict(core="REJECTED"), dict(reader_pid=20000)):
+            evidence = simulate(TINY)
+            self.records(evidence, "REJECTED")[0].update(change)
+            self.assert_finds(evidence, "no-decision", "check_core")
+
+    def test_a_result_that_came_late_where_no_deadline_was_near(self):
+        evidence = simulate(TINY)
+        next(r for r in self.records(evidence, "TIMEOUT") if "reader_pid" in r)["in_time"] = False
+        self.assert_finds(evidence, "in-time-untrue", "check_core")
+
+    def test_a_refused_read_that_hides_the_decision_of_its_cycle(self):
+        evidence = simulate(TINY)
+        next(r for r in self.records(evidence, "TIMEOUT") if "reader_pid" in r).update(
+            core=None, binding=None, incarnation=None)
+        self.assert_finds(evidence, "no-decision", "check_core")
+
+    def test_a_read_in_an_open_session_without_its_steps(self):
+        for outcome in ("SATISFIED", "TIMEOUT"):
+            evidence = simulate(TINY)
+            del next(r for r in self.records(evidence, outcome) if "reader_pid" in r)["read_trace"]
+            self.assert_finds(evidence, "no-trace", "check_core")
+
+    def test_a_result_of_another_backend_than_the_one_that_the_suite_saw(self):
+        for change in (lambda r: r["write"].update(incarnation=home(r["writer_pid"] + 1)),
+                       lambda r: r.update(incarnation=home(r["reader_pid"] + 1))):
+            evidence = simulate(TINY)
+            change(next(r for r in self.records(evidence, "TIMEOUT") if "reader_pid" in r))
+            self.assert_finds(evidence, "other-backend", "check_core")
+
+    def test_a_write_state_that_its_own_steps_contradict(self):
+        evidence = simulate(TINY)
+        record = self.records(evidence, "SATISFIED")[0]
+        record.update(outcome="NO_TOKEN", capture="COMMIT_UNKNOWN", token=None)
+        record["write"].update(core="COMMIT_UNKNOWN", state="NOT_COMMITTED", reason="CONNECTION_LOST")
+        self.assert_finds(evidence, "state-differs", "check_core")
+
+    def test_a_write_in_an_open_session_without_a_result(self):
+        evidence = simulate(TINY)
+        record = self.records(evidence, "TIMEOUT")[0]
+        del record["write"]
+        record["effects"] = []
+        self.assert_finds(evidence, "no-state", "check_core")
+
+    def test_a_write_state_that_the_writer_contradicts(self):
+        evidence = simulate(TINY)
+        self.records(evidence, "TIMEOUT")[0]["effects"] = []
+        self.assert_finds(evidence, "state-untrue", "check_core")
+
+    def test_a_token_of_another_commit_record(self):
+        for place, position in ((1, "0/100008"), (2, "0/100010")):
+            evidence = simulate(TINY)
+            xid = self.records(evidence, "TIMEOUT")[0]["xid"]
+            next(commit for commit in evidence["commits"] if commit[0] == str(xid))[place] = position
+            self.assert_finds(evidence, "other-record", "check_core")
+        evidence = simulate(TINY)
+        xid = self.records(evidence, "TIMEOUT")[0]["xid"]
+        evidence["commits"] = [commit for commit in evidence["commits"] if commit[0] != str(xid)]
+        self.assert_finds(evidence, "no-record", "check_core")
+
+    def test_a_token_of_another_history_than_the_declared_one(self):
+        for changes in (dict(timeline=2), dict(forks=[[3, 0x100000]]), dict(system=8), dict(database=6)):
+            with self.subTest(**changes):
+                evidence = dict(simulate(TINY), declared=dict(whole.DECLARED, **changes))
+                self.assert_finds(evidence, "other-origin", "check_core")
+
+    def test_a_token_of_another_request_or_transaction_than_the_writer_saw(self):
+        """The steps of the write changed with it, so only the record of the request and the row show it."""
+        for other in (("another", None), (None, 4242)):
+            evidence = simulate(TINY)
+            record = self.records(evidence, "TIMEOUT")[0]
+            request, xid = other[0] or record["request"], other[1] or record["xid"]
+            steps = whole.write_steps(request, xid, 6, commit_record(record["index"]))
+            record.update(token=steps[-1]["token"], write_trace=[
+                dict(step, t=taken["t"]) for step, taken in zip(steps, record["write_trace"])])
+            with self.subTest(request=other[0], xid=other[1]):
+                self.assert_finds(evidence, "token-differs", "check_core")
+
+    def test_a_row_released_by_a_node_that_had_not_replayed_its_commit(self):
+        evidence = simulate(TINY)
+        record = self.records(evidence, "SATISFIED")[0]
+        record["read_trace"][-1]["observation"]["completed"] = text_lsn(commit_record(record["index"])[1] - 1)
+        self.assert_finds(evidence, "not-covered", "check_core")
+
+    def test_only_an_arm_without_a_gate_has_no_connection_for_a_read(self):
+        """A read that lost its decision, its steps and its backend would pass for one without a session."""
+        lost = dict(whole.unopened("AUTHORITY_UNKNOWN", reason="CONNECTION"), value=None)
+        for name, expected in (("paused", True), ("no-gate", False)):
+            for reason, found in (("CONNECTION", expected), ("DESIGNATION", True)):
+                evidence = simulate(dict(TINY, name=name))
+                record = next(r for r in self.records(evidence, "TIMEOUT") if "reader_pid" in r)
+                record.update(lost, reason=reason)
+                for key in ("reader_pid", "opened", "read_trace"):
+                    del record[key]
+                with self.subTest(arm=name, reason=reason):
+                    codes = self.audit_of(evidence)[0]["arms"][evidence["meta"]["tag"]]["findings"]
+                    self.assertEqual(found, "no-cycle" in codes, codes)
+
+    def test_a_write_without_a_result_that_left_a_row(self):
+        evidence = simulate(TINY)
+        del self.records(evidence, "TIMEOUT")[0]["write"]
+        self.assert_finds(evidence, "state-untrue", "check_core")
 
     def test_a_simulated_slow_arm_under_capacity_is_clean(self):
         evidence = simulate(SLOW_UNDER)
@@ -805,7 +930,8 @@ class AuditTests(unittest.TestCase):
     def test_a_read_observed_on_another_backend(self):
         evidence = simulate(TINY)
         record = self.records(evidence, "SATISFIED")[0]
-        record["read_trace"][0]["observation"] = dict(record["read_trace"][0]["observation"], backend=4242)
+        look = next(step for step in record["read_trace"] if step["phase"] == "replay")
+        look["observation"] = dict(look["observation"], backend=4242)
         self.assert_finds(evidence, "exclusive", "check_exclusive")
 
     def test_a_satisfied_read_released_from_another_endpoint(self):
@@ -820,6 +946,14 @@ class AuditTests(unittest.TestCase):
         record = self.records(evidence, "SATISFIED")[0]
         next(p for p in record["read_trace"] if p["phase"] == "snapshot")["receipts"] = {}
         self.assert_finds(evidence, "false-satisfied", "check_satisfied")
+
+    def test_a_satisfied_read_with_the_row_of_another_write(self):
+        for caller in ("receipt", "application"):
+            with self.subTest(caller=caller):
+                evidence = simulate(TINY, caller=caller)
+                first, second = self.records(evidence, "SATISFIED")[:2]
+                first["value"] = second["value"]
+                self.assert_finds(evidence, "false-satisfied", "check_satisfied")
 
     def test_a_satisfied_read_before_replay_covered_it(self):
         evidence = simulate(TINY)
@@ -896,6 +1030,15 @@ class AuditTests(unittest.TestCase):
             reader=[row if row[0] != "max_connections" else ["max_connections", "200", None] for row in READER_SETTINGS],
             writer=WRITER_SETTINGS)
         self.assert_finds(evidence, "settings", "check_settings")
+
+    def test_a_read_without_a_time_that_the_checks_need(self):
+        for outcome, times in (("SATISFIED", ("captured", "submitted", "opened", "released", "closed")),
+                               ("REJECTED", ("captured",))):
+            for name in times:
+                with self.subTest(outcome=outcome, time=name):
+                    evidence = simulate(TINY)
+                    del self.records(evidence, outcome)[0][name]
+                    self.assert_finds(evidence, "harness", "check_harness")
 
     def test_a_failed_capture_is_a_harness_problem(self):
         evidence = simulate(TINY)

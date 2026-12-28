@@ -82,6 +82,8 @@ def wait_promotion(fixture, node, token, barrier, case):
 
 
 def replay_barriers(fixture):
+    # The SQL driver of the lineage scenarios captures all tokens but one.
+    fixture.client.unbound_tokens = True
     old_writer, base, stale, prefix, _, common, lost, _ = initial_writer(fixture, random.Random(42001), 4, 2)
     fork = common[-1]
     marker = lost[0]

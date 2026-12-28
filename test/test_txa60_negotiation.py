@@ -84,6 +84,12 @@ class NegotiationVectorTests(unittest.TestCase):
                     negotiation.parse(answer(without_incarnation(state)))
                 self.assertEqual("UNSUPPORTED:NEGOTIATION_MALFORMED", refused.exception.outcome)
 
+    def test_an_error_value_that_is_no_sqlstate_has_no_meaning(self):
+        """What a driver gives instead of an SQLSTATE says nothing of the connection or of a cancel."""
+        for value in ("08 text", "57014x", "", 57014, b"08006", ["40001"]):
+            with self.subTest(value=value):
+                self.assertEqual("UNSUPPORTED:SQLSTATE_UNKNOWN", negotiation.error_outcome(value))
+
     def test_only_a_ready_result_is_kept(self):
         for vector in self.vectors:
             with self.subTest(vector=vector["name"]):
@@ -114,7 +120,7 @@ class NegotiationVectorTests(unittest.TestCase):
                                                  "00112233445566778899aabbccddeeff"),
                          result.incarnation)
         self.assertEqual(("txa_writer", "txa_writer"), (result.session_user, result.current_user))
-        self.assertEqual(frozenset({"validate", "arm", "take"}), result.privileges)
+        self.assertEqual(frozenset({"validate", "arm", "take", "report"}), result.privileges)
 
     def test_key_is_the_incarnation_and_both_users(self):
         key = negotiation.parse(answer(self.current)).key
@@ -141,6 +147,55 @@ class NegotiationVectorTests(unittest.TestCase):
             with self.assertRaises(Refusal) as refused:
                 negotiation.parse(answer(self.current))
         self.assertEqual("UNSUPPORTED:NEGOTIATION_MALFORMED", refused.exception.outcome)
+
+    def test_the_bound_of_the_document(self):
+        """The server withholds a longer document and says how long it was; the client measures too."""
+        document = json.loads(self.current["document"])
+        document["diagnostics"]["padding"] = ""
+        document["diagnostics"]["padding"] = "x" * (negotiation.LIMIT - len(json.dumps(document)))
+        longest = json.dumps(document)
+        self.assertEqual(negotiation.LIMIT, len(longest))
+        rest = answer(self.current)[2:]
+        self.assertEqual("ready", negotiation.parse((longest, negotiation.LIMIT, *rest)).state)
+        self.assertIsNotNone(negotiation.incarnation_of(longest))
+        self.assertIsNone(negotiation.incarnation_of(longest + " "))
+        for row, outcome in (((None, negotiation.LIMIT + 1), "NEGOTIATION_LIMIT"),
+                             ((longest, negotiation.LIMIT + 1), "NEGOTIATION_LIMIT"),
+                             ((longest + " ", negotiation.LIMIT), "NEGOTIATION_LIMIT"),
+                             ((None, negotiation.LIMIT), "NEGOTIATION_MALFORMED"),
+                             ((None, None), "NEGOTIATION_MALFORMED")):
+            with self.subTest(outcome=outcome, octets=row[1]), self.assertRaises(Refusal) as refused:
+                negotiation.parse((*row, *rest))
+            self.assertEqual("UNSUPPORTED:" + outcome, refused.exception.outcome)
+
+    def test_a_row_of_another_shape(self):
+        whole = answer(self.current)
+        for row in (None, (), whole[:-1], (*whole, True), 7):
+            with self.subTest(columns=row and len(row) if isinstance(row, tuple) else row):
+                with self.assertRaises(Refusal) as refused:
+                    negotiation.parse(row)
+                self.assertEqual("UNSUPPORTED:NEGOTIATION_MALFORMED", refused.exception.outcome)
+
+    def test_an_incarnation_is_read_with_every_state(self):
+        """A state that allows null does not allow anything else in its place."""
+        incarnation = negotiation.parse(answer(self.current)).incarnation
+        for state in negotiation.WITHOUT_INCARNATION:
+            document = json.loads(self.current["document"])
+            document["contracts"][negotiation.CONTRACT]["state"] = state
+            with self.subTest(state=state):
+                result = negotiation.parse(answer(dict(self.current, document=json.dumps(document))))
+                self.assertEqual((state, incarnation), (result.state, result.incarnation))
+                document["incarnation"]["backend_pid"] = 0
+                with self.assertRaises(Refusal) as refused:
+                    negotiation.parse(answer(dict(self.current, document=json.dumps(document))))
+                self.assertEqual("UNSUPPORTED:NEGOTIATION_MALFORMED", refused.exception.outcome)
+
+    def test_both_users_have_a_name(self):
+        for user in ("", None, 7):
+            for name in ("session_user", "current_user"):
+                with self.subTest(user=user, name=name), self.assertRaises(Refusal) as refused:
+                    negotiation.parse(answer(dict(self.current, **{name: user})))
+                self.assertEqual("UNSUPPORTED:NEGOTIATION_MALFORMED", refused.exception.outcome)
 
     def test_refusals_that_end_a_kept_result(self):
         for reply in ("UNSUPPORTED:SERVER_VERSION_UNQUALIFIED", "UNSUPPORTED:PROTOCOL_UNPROVED",
@@ -185,11 +240,12 @@ class NegotiationStatementTests(unittest.TestCase):
         # A name in front of a parenthesis is a function with its schema, or one of two keywords.
         calls = re.findall(r"([A-Za-z_][A-Za-z_0-9.]*)\s*\(", bare)
         self.assertEqual({"MATERIALIZED", "OPERATOR", "txanchor.negotiate", "pg_catalog.octet_length",
-                          "pg_catalog.has_function_privilege"}, set(calls))
+                          "pg_catalog.has_function_privilege", "pg_catalog.to_regprocedure"}, set(calls))
         # Every cast names a type of pg_catalog.
         self.assertEqual({"pg_catalog.text"}, set(re.findall(r"::\s*([A-Za-z_0-9.]+)", bare)))
         # The functions that the privilege columns name carry their schema and that of their argument.
         self.assertEqual({"EXECUTE", "txanchor.validate(pg_catalog.text)", "txanchor.arm(pg_catalog.text)",
+                          "txanchor.arm(pg_catalog.text, pg_catalog.text)",
                           "txanchor.take_commit_token(pg_catalog.text)"}, set(literals))
 
     def test_statement_does_not_use_the_experimental_identifiers(self):

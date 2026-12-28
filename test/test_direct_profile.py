@@ -128,6 +128,7 @@ class IssuingLineagePhaseTests(unittest.TestCase):
                       binaries=[dict(postgres_sha256=self.POSTGRES, extension_sha256=self.EXTENSION)],
                       reads=152, satisfied=88, refused=64, false_satisfied=0, false_diverged=0, eligible_refusals=0,
                       not_as_required=0, limitation_witnesses=dict(reads=48, satisfied_without_commit=32),
+                      callers={name: dict(reads=76, satisfied=44, refused=32) for name in ("application", "receipt")},
                       findings=[], gaps=[], inconsistencies=[],
                       groups=[dict(seed=59001, group="siblings", build=dict(configure="--prefix=/private/prefix"))])
         result.update(changes)
@@ -147,17 +148,18 @@ class IssuingLineagePhaseTests(unittest.TestCase):
         for changes in (dict(source_manifest_sha256="d" * 64), dict(seeds=[59001]), dict(seeds=[59002, 59001]),
                         dict(step="sensitivity"), dict(binaries=[]), dict(binaries=[other]),
                         dict(false_satisfied=1), dict(false_diverged=1), dict(eligible_refusals=1),
-                        dict(not_as_required=1), dict(satisfied=0), dict(refused=0)):
+                        dict(not_as_required=1), dict(satisfied=0), dict(refused=0),
+                        dict(callers={"application": dict(reads=152, satisfied=88, refused=64)}), dict(callers={})):
             with self.subTest(changes=changes), self.assertRaisesRegex(RuntimeError, "issuing lineage audit"):
                 self.summary(**changes)
 
     def test_the_qualification_runs_the_suite_and_its_audit_before_the_models(self):
         source = inspect.getsource(profile.qualification)
         phases = re.findall(r'phase\("([a-z-]+)"', source)
-        self.assertEqual(phases[phases.index("fault-timing-audit") + 1:phases.index("tlc-model")],
+        self.assertEqual(phases[phases.index("fault-timing-audit") + 1:phases.index("shared-core")],
                          ["issuing-lineage", "issuing-lineage-audit"])
         self.assertEqual(len(phases), len(set(phases)))
-        self.assertIn('suite("issuing-lineage", "verify_issuing_lineage"', source)
+        self.assertIn('observed_suite("issuing-lineage", "verify_issuing_lineage"', source)
         self.assertIn('"lab/audit_issuing_lineage.py"', source)
         self.assertIn('public / "issuing-lineage-audit.json"', source)
         self.assertIn('"lineage_seeds": LINEAGE_SEEDS', source)
@@ -166,6 +168,45 @@ class IssuingLineagePhaseTests(unittest.TestCase):
         import issuing_lineage_schedule
         self.assertEqual(profile.LINEAGE_SEEDS, issuing_lineage_schedule.SEEDS)
         self.assertEqual(profile.LINEAGE_SEEDS, (59001, 59002))
+
+
+class SharedCorePhaseTests(unittest.TestCase):
+    """The shared-core suite and its audit as phases of the qualification."""
+
+    SOURCE, POSTGRES, EXTENSION = "c" * 64, "a" * 64, "b" * 64
+
+    def summary(self, **changes):
+        result = dict(result="PASS", source_manifest_sha256=self.SOURCE, findings=[], untrue_results=0,
+                      core_disagreements=0,
+                      binaries=[dict(postgres_sha256=self.POSTGRES, extension_sha256=self.EXTENSION)],
+                      writes={"EXACT": 42, "COMMIT_UNKNOWN": 24}, reads={"SATISFIED": 30, "TOPOLOGY_CHANGED": 28},
+                      topology={"SATISFIED": 25}, endpoints_without_proof=20,
+                      limitation_witnesses=[dict(case="witness-twin", caller="application")])
+        result.update(changes)
+        return profile.core_summary(result, self.SOURCE,
+                                    {"postgres": self.POSTGRES, "pg_txanchor.so": self.EXTENSION})
+
+    def test_the_public_summary_is_the_report_of_the_audit(self):
+        summary = self.summary()
+        self.assertEqual(summary["writes"], {"EXACT": 42, "COMMIT_UNKNOWN": 24})
+        self.assertEqual(summary["limitation_witnesses"], [dict(case="witness-twin", caller="application")])
+
+    def test_the_audit_must_prove_the_configured_inputs_and_outcomes(self):
+        other = dict(postgres_sha256="d" * 64, extension_sha256=self.EXTENSION)
+        for changes in (dict(source_manifest_sha256="d" * 64), dict(binaries=[]), dict(binaries=[other]),
+                        dict(findings=[dict(code="other-case")]), dict(untrue_results=1), dict(core_disagreements=1),
+                        dict(writes={"COMMIT_UNKNOWN": 24}), dict(reads={"TOPOLOGY_CHANGED": 28})):
+            with self.subTest(changes=changes), self.assertRaisesRegex(RuntimeError, "shared core audit"):
+                self.summary(**changes)
+
+    def test_the_qualification_runs_the_suite_and_its_audit_before_the_models(self):
+        source = inspect.getsource(profile.qualification)
+        phases = re.findall(r'phase\("([a-z-]+)"', source)
+        self.assertEqual(phases[phases.index("issuing-lineage-audit") + 1:phases.index("tlc-model")],
+                         ["shared-core", "shared-core-audit"])
+        self.assertIn('observed_suite("shared-core", "verify_shared_core"', source)
+        self.assertIn('"lab/audit_shared_core.py"', source)
+        self.assertIn('public / "shared-core-audit.json"', source)
 
 
 class DirectProfileWorkflowTests(unittest.TestCase):

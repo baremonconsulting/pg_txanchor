@@ -16,14 +16,14 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "test"))
 
-from test_txa28_timeout_diagnostics import load  # noqa: E402  (the psycopg2 stand-in loader)
+import scripted_backend as sb  # noqa: E402  (the loader of the lab modules)
 
-statement_log, unqualified, negotiation, direct, checks, matrix, matrix_audit = load(
-    "statement_log", "verify_unqualified_client", "negotiation", "direct_client", "verify_negotiation",
+statement_log, unqualified, negotiation, contract, checks, matrix, matrix_audit = sb.load(
+    "statement_log", "verify_unqualified_client", "negotiation", "contract_sql", "verify_negotiation",
     "verify_candidate_matrix", "audit_candidate_matrix")
 
-NEGOTIATE = " ".join(negotiation.NEGOTIATE_SQL.split())
-IDENTITY = " ".join(direct.IDENTITY_SQL.split())
+SESSION, NEGOTIATE, IDENTITY = (" ".join(sql.split()) for sql in (
+    contract.SESSION_SQL, contract.NEGOTIATE_SQL, contract.IDENTITY_SQL))
 
 
 def logged(pid, sql, prefix=""):
@@ -40,7 +40,7 @@ class StatementLogTests(unittest.TestCase):
                          statement_log.statements(text))
 
     def test_a_statement_of_several_lines_is_one_statement(self):
-        text = logged(4242, negotiation.NEGOTIATE_SQL) + logged(4242, direct.IDENTITY_SQL)
+        text = logged(4242, contract.NEGOTIATE_SQL) + logged(4242, contract.IDENTITY_SQL)
         self.assertEqual([(4242, NEGOTIATE), (4242, IDENTITY)], statement_log.statements(text))
 
     def test_the_application_name_field_of_the_lab_prefix_is_accepted(self):
@@ -56,6 +56,8 @@ class StatementLogTests(unittest.TestCase):
                 "2026-12-27 09:00:00.003 UTC [4242] DETAIL:  statement: not one\n"
                 "TRAP: failed Assert(\"statement: no\"), File: \"x.c\", Line: 1, PID: 4242\n")
         self.assertEqual([], statement_log.statements(text))
+        self.assertEqual([(4242, "function txanchor.negotiate() does not exist at character 8")],
+                         statement_log.errors(text))
 
     def test_a_continuation_line_belongs_only_to_a_statement(self):
         text = ("2026-12-27 09:00:00.001 UTC [4242] ERROR:  syntax error\n"
@@ -74,37 +76,50 @@ class UnqualifiedClientTests(unittest.TestCase):
 
     REFUSED = "UNSUPPORTED:SERVER_VERSION_UNQUALIFIED"
 
-    def test_a_session_refused_by_its_only_statement_passes(self):
-        unqualified.judge("writer", self.REFUSED, [NEGOTIATE])
+    def test_a_session_refused_by_its_negotiation_passes(self):
+        unqualified.judge("writer", self.REFUSED, [SESSION, NEGOTIATE])
 
     def test_a_session_that_opened_fails(self):
         with self.assertRaisesRegex(RuntimeError, "writer session: expected .*UNQUALIFIED, got None"):
-            unqualified.judge("writer", None, [NEGOTIATE, IDENTITY])
+            unqualified.judge("writer", None, [SESSION, NEGOTIATE, IDENTITY])
 
     def test_another_refusal_fails(self):
         # The refusal of arm, which a session reaches only after its negotiation.
         with self.assertRaisesRegex(RuntimeError, "reader session: expected .*UNQUALIFIED, got UNSUPPORTED$"):
-            unqualified.judge("reader", "UNSUPPORTED", [NEGOTIATE])
+            unqualified.judge("reader", "UNSUPPORTED", [SESSION, NEGOTIATE])
 
     def test_a_failure_names_the_error_behind_the_refusal(self):
         with self.assertRaisesRegex(RuntimeError, r"got AUTHORITY_UNKNOWN \(connection refused\)$"):
             unqualified.judge("writer", "AUTHORITY_UNKNOWN", [], cause="connection refused\n")
 
     def test_a_session_that_sent_another_statement_fails(self):
-        for sent in ([NEGOTIATE, IDENTITY], [IDENTITY], [], [NEGOTIATE, NEGOTIATE]):
+        for sent in ([SESSION, NEGOTIATE, IDENTITY], [SESSION, IDENTITY], [SESSION], [], [NEGOTIATE],
+                     [NEGOTIATE, SESSION], [SESSION, NEGOTIATE, NEGOTIATE]):
             with self.subTest(statements=len(sent)):
                 with self.assertRaisesRegex(RuntimeError, "writer session: sent"):
                     unqualified.judge("writer", self.REFUSED, sent)
 
     def test_another_expected_refusal_is_judged_the_same_way(self):
-        unqualified.judge("reader", "UNSUPPORTED:42883", [NEGOTIATE], want="UNSUPPORTED:42883")
+        unqualified.judge("reader", "UNSUPPORTED:42883", [SESSION, NEGOTIATE], want="UNSUPPORTED:42883")
         with self.assertRaisesRegex(RuntimeError, "reader session: expected UNSUPPORTED:42883, got UNSUPPORTED:58P01"):
-            unqualified.judge("reader", "UNSUPPORTED:58P01", [NEGOTIATE], want="UNSUPPORTED:42883")
+            unqualified.judge("reader", "UNSUPPORTED:58P01", [SESSION, NEGOTIATE], want="UNSUPPORTED:42883")
 
     def test_the_identity_statement_calls_validate(self):
-        # The reason the negotiation comes first: the next statement of a session calls validate.
+        # The reason the negotiation comes before it.  The settings call nothing of the extension.
         self.assertIn("txanchor.validate(", IDENTITY)
         self.assertNotIn("txanchor.validate(NULL", NEGOTIATE)
+        self.assertNotIn("txanchor", SESSION)
+
+    def test_the_cause_of_a_refusal_keeps_the_code_alone(self):
+        # The text of a server's error may name objects and values; the checks read it in the log.
+        failure = sb.sql_error("42883", "function txanchor.negotiate() does not exist")
+        backend = sb.Backend(writer=True, answers={contract.NEGOTIATE_SQL: failure})
+        self.addCleanup(backend.dispose)
+        with self.assertRaises(sb.Refusal) as refused, sb.Client(backend).open(writer=True):
+            self.fail("the session opened")
+        self.assertEqual("UNSUPPORTED:42883", refused.exception.outcome)
+        self.assertEqual("42883", refused.exception.__cause__.sqlstate)
+        self.assertNotIn("negotiate", str(refused.exception.__cause__))
 
 
 class NegotiationCheckTests(unittest.TestCase):
@@ -220,17 +235,19 @@ class NegotiationCheckTests(unittest.TestCase):
                 checks.link_libraries(installed, node, without="pg_txanchor.so")
 
     def test_the_error_behind_a_refusal_names_what_the_case_is_about(self):
-        cause = Exception('could not find function "pg_txanchor_negotiate_0_7" in file "/lib/pg_txanchor.so"\n')
-        self.assertEqual('could not find function "pg_txanchor_negotiate_0_7" in file "/lib/pg_txanchor.so"',
-                         checks.explained("old-library-in-session", cause, 'could not find function "pg_txanchor_'))
+        message = 'could not find function "pg_txanchor_negotiate_0_7" in file "/lib/pg_txanchor.so"'
+        self.assertEqual(message, checks.explained("old-library-in-session", [message],
+                                                   'could not find function "pg_txanchor_'))
 
     def test_a_refusal_for_another_reason_with_the_same_sqlstate_fails(self):
         # A catalogue without the function and a library without the symbol both give 42883.
-        cause = Exception("function txanchor.negotiate() does not exist\nLINE 2: ...")
+        other, about = "function txanchor.negotiate() does not exist", 'could not find function "pg_txanchor_'
         with self.assertRaisesRegex(RuntimeError, "standby-with-older-library: the refusal does not name"):
-            checks.explained("standby-with-older-library", cause, 'could not find function "pg_txanchor_')
-        with self.assertRaisesRegex(RuntimeError, "node-without-library: the refusal does not name"):
-            checks.explained("node-without-library", None, 'could not access file "pg_txanchor"')
+            checks.explained("standby-with-older-library", [other], about)
+        # Nor does a refusal without an error, or with a second one that this case does not know.
+        for messages in ([], [about, other]):
+            with self.assertRaisesRegex(RuntimeError, "node-without-library: the refusal does not name"):
+                checks.explained("node-without-library", messages, about)
 
     def test_an_update_in_a_session_with_the_previous_library_must_fail_and_change_nothing(self):
         class Failure(Exception):
@@ -250,6 +267,26 @@ class NegotiationCheckTests(unittest.TestCase):
         Failure.pgcode = "42883"
         with self.assertRaisesRegex(RuntimeError, "does not name"):
             checks.update_refused(case, Failure("function txanchor.negotiate() does not exist"), "0.6.0", "0.6.0")
+
+    def test_the_authority_file_supplies_an_incarnation_for_the_writer(self):
+        """The client starts no write without one.  Each cluster is a branch of its own and keeps its value."""
+        written = []
+
+        class Connection:
+            __enter__ = lambda self: self  # noqa: E731
+            __exit__ = lambda self, *error: None  # noqa: E731
+
+        run = checks.Run.__new__(checks.Run)
+        run.fixture = SimpleNamespace(endpoint=lambda node: {}, replace_declaration=written.append, incarnations={})
+        primary, standby, other = (SimpleNamespace(name=name, db="postgres", connection=Connection)
+                                   for name in ("primary", "standby", "other"))
+        with mock.patch.object(checks, "value", lambda conn, sql: 1):
+            for writer, readers in ((primary, [standby]), (primary, []), (other, [])):
+                run.declare(writer, readers)
+        first, again, second = (document["lineage"]["1"] for document in written)
+        self.assertRegex(first, "^[0-9a-f]{32}$")
+        self.assertEqual(first, again)
+        self.assertNotEqual(first, second)
 
     def test_every_case_runs_with_an_older_installation_and_injection_points(self):
         self.assertEqual({}, checks.unavailable(old_installation=True, injection_points=True))
@@ -302,7 +339,7 @@ class CandidateMatrixTests(unittest.TestCase):
 
         def refuse(name):
             dials.append(name)
-            raise direct.Refusal(outcome)
+            raise sb.Refusal(outcome)
 
         with tempfile.TemporaryDirectory() as path:
             document = Path(path) / "authority.json"
@@ -338,10 +375,10 @@ class CandidateMatrixTests(unittest.TestCase):
         self.assertIn(self.CLIENT, matrix_audit.WIRE_OUTCOMES)
         self.assertNotIn("UNSUPPORTED:42883", matrix_audit.WIRE_OUTCOMES)
 
-    def audited(self, outcome):
+    def audited(self, outcome, **changes):
         """The counters of the audit for a seed that holds only the row that the matrix saved for T34."""
         (_, row), = self.read(self.CLIENT)
-        row["observations"][0]["actual"] = outcome
+        row["observations"][0].update(changes, actual=outcome)
         result = dict(seed=1, result="PASS", outcomes={outcome: 1}, cases={"T34": 1})
         fork = 2 ** 24 + 8192
         records = {
@@ -371,6 +408,12 @@ class CandidateMatrixTests(unittest.TestCase):
         self.assertEqual(1, self.audited("UNSUPPORTED")["outcome_mismatches"])
         with self.assertRaisesRegex(RuntimeError, "T34: invalid read outcome"):
             self.audited("UNSUPPORTED:42883")
+
+    def test_the_audit_asks_whether_the_cycle_itself_refused(self):
+        # The matrix records whole results, also of a session that was refused.
+        self.assertEqual(0, self.audited(self.CLIENT)["core_disagreements"])
+        # The outcome is as required, and only the workload's own check of the rows gave it.
+        self.assertEqual(1, self.audited(self.CLIENT, core="SATISFIED", in_time=True)["core_disagreements"])
 
 
 if __name__ == "__main__":

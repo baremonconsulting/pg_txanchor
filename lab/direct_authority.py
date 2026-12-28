@@ -12,20 +12,13 @@ from types import MappingProxyType
 from typing import Mapping
 
 from lineage import MAX_LSN, MAX_TLI, Authority, parse_history
+from outcomes import Refusal
 
 DECLARATION_LIMIT = 65536
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
 DNS_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}")
 # A lineage incarnation: at least 96 bits, which the operator generates.
 INCARNATION = re.compile(r"[0-9a-f]{24,64}")
-
-
-class Refusal(Exception):
-    """A typed refusal of the current attempt."""
-
-    def __init__(self, outcome):
-        super().__init__(outcome)
-        self.outcome = outcome
 
 
 @dataclass(frozen=True)
@@ -52,11 +45,11 @@ class Declaration:
     def endpoint(self, label, *, writer=False):
         endpoint = self.endpoints.get(label)
         if endpoint is None:
-            raise Refusal("AUTHORITY_UNKNOWN")
+            raise Refusal("AUTHORITY_UNKNOWN", "DESIGNATION")
         if endpoint.route != "direct":
-            raise Refusal("UNSUPPORTED")
+            raise Refusal("UNSUPPORTED", "ROUTE")
         if writer and label != self.writer or not writer and label not in self.authority.endpoints:
-            raise Refusal("AUTHORITY_UNKNOWN")
+            raise Refusal("AUTHORITY_UNKNOWN", "DESIGNATION")
         return endpoint
 
 
@@ -118,6 +111,9 @@ def _lineage(value, history):
 class AuthorityFile:
     """Load a bounded, atomically replaced file from a trusted operator directory."""
 
+    # The identifier of this topology provider in the active profile of a client.
+    provider = "operator-declaration"
+
     def __init__(self, path, *, operator_uid):
         self.path = Path(path).absolute()
         self.operator_uid = operator_uid
@@ -165,5 +161,5 @@ class AuthorityFile:
             lineage = _lineage(document.get("lineage", {}), history)
             return Declaration(writer, database, authority, MappingProxyType(endpoints), revision, lineage)
         except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
-            raise Refusal("AUTHORITY_UNKNOWN") from error
+            raise Refusal("AUTHORITY_UNKNOWN", "DECLARATION") from error
 

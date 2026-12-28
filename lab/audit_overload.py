@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Independent audit of the evidence of TXA-27, scenario O2.
 
-The audit reads only the evidence files of a run; it imports nothing from the driver.  It
+The audit reads only the evidence files of a run; it imports nothing from the driver.  One run
+goes through one caller of the client, the receipt workload or the application profile.  The audit
 regenerates every arrival schedule from its seed, replays the admission gate's event log,
 and compares the client's records with the servers' own samples, with the COMMIT records
-found by pg_walinspect on the writer and with the server logs.
+found by pg_walinspect on the writer, with the rows that the writer holds for each request and
+with the server logs.  The result of every read has to follow from the outcome of the cycle, and
+the state of every write has to agree with its steps and with the writer (audit_core.py).
 
 Every arm is checked by every check.  A bounded arm passes only without findings.  A
 control arm must produce findings of exactly the codes listed in CONTROL_FAILURES, at
@@ -30,6 +33,11 @@ import re
 from datetime import datetime
 from pathlib import Path
 
+from audit_core import (origin_findings, own_write_findings, read_findings, record_findings, timing_findings,
+                        write_findings)
+from lineage import ancestry_digest
+
+CALLERS = ("receipt", "application")
 LINGER_S = 0.5          # a backend may outlive its client's close by this much
 LAG_MAX_S = 0.25        # the latest start of a request after its scheduled arrival
 LAG_P99_S = 0.05
@@ -42,13 +50,16 @@ HARD_GRACE_S = 1.0      # TXA-57: the client returns within the deadline and thi
 ANCHOR_SLACK_S = 0.001  # TXA-57: the deadline starts between the request's start and its capture
 REJECT_SLACK_S = 0.25   # a rejection comes at once, without a wait in the queue
 MAX_WAIT_MS = 60000
+# The times that the checks need of a read, and of one that had a session.
+READ_TIMES, SESSION_TIMES = ("captured", "submitted", "finished"), ("opened", "released", "closed")
 BOUNDED_OUTCOMES = {"SATISFIED", "TIMEOUT", "REJECTED", "QUEUE_TIMEOUT", "BUDGET_EXHAUSTED"}
 CONTROL_FAILURES = {
     "no-gate": {"gate-over-limit", "server-waits-over-limit", "server-backends-over-limit",
                 "refused-connections", "bystander", "server-log"},
     "writer-held": {"writer-held", "writer-backend-beyond-capture"},
     "unbounded": {"gate-over-limit", "server-waits-over-limit", "server-backends-over-limit"},
-    # Without the client's limits there is no gate to log: only the servers see the excess.
+    # The client's limits are out of reach here, and its gate is not logged: only the servers see
+    # the excess.
     "deadline-unbounded": {"server-waits-over-limit", "server-backends-over-limit"},
 }
 # Every arm of the driver's plan.  Only a run of all of them, the controls included, can PASS;
@@ -116,7 +127,7 @@ def phase(record, name, trace="read_trace", stage=None):
 class Arm:
     """The evidence of one arm of one repetition."""
 
-    def __init__(self, meta, events, samples, commits, requests, logs, timeline, reference_limit):
+    def __init__(self, meta, events, samples, commits, requests, logs, origin, reference_limit):
         self.meta = meta
         self.arm = meta["arm"]
         self.tag = meta["tag"]
@@ -133,7 +144,7 @@ class Arm:
             if record.get("writer_pid") is not None:
                 self.by_writer_pid.setdefault(record["writer_pid"], []).append(record)
         self.logs = logs
-        self.timeline = timeline
+        self.origin = origin
         self.limit = self.arm["limit"] if self.arm["limit"] is not None else reference_limit
         self.findings = []
         self.marks = {mark["event"]: mark for mark in meta.get("marks", [])}
@@ -147,12 +158,29 @@ class Arm:
     def deadline(self):
         return self.arm.get("admission") == "client"
 
+    def early(self, record):
+        """What a read can get before its cycle.  One that has a session has a cycle, unless its time ends
+        between the two.  The client turns a read away when its queue is full or takes too long, and then its
+        gate did not let it in, or when the time that is left is not enough for a cycle.  Without a gate the
+        server may have no connection left for it."""
+        if "reader_pid" in record:
+            return {"TIMEOUT:DEADLINE"} if self.deadline else set()
+        if not self.deadline:
+            return {"AUTHORITY_UNKNOWN:CONNECTION"} if self.arm["name"] == "no-gate" else set()
+        if record.get("gate") in ("rejected", "expired"):
+            return {"REJECTED:READ_QUEUE", "TIMEOUT:READ_QUEUE"}
+        return {"TIMEOUT:CONNECTION", "TIMEOUT:DEADLINE"}
+
     def find(self, code, detail):
         self.findings.append((code, detail))
 
+    def commit_record(self, record):
+        """Where the COMMIT record of the request's own transaction starts and ends on the writer."""
+        xid = record.get("xid")
+        return (None, None) if xid is None else self.commits.get(int(xid) & 0xFFFFFFFF, (None, None))
+
     def commit_end(self, record):
-        found = self.commits.get(int(record["xid"]) & 0xFFFFFFFF) if record.get("xid") is not None else None
-        return found[1] if found else None
+        return self.commit_record(record)[1]
 
     def replay_after(self, t, stamp=None):
         """The replay position of the first reader sample taken at or after t.
@@ -180,6 +208,9 @@ class Arm:
                 self.find("harness", f"{record['request']}: {record.get('error')}")
             elif record.get("capture") != "EXACT" or record["outcome"] == "NO_TOKEN":
                 self.find("harness", f"{record['request']}: capture {record.get('capture')}")
+            elif missing := [name for name in READ_TIMES + SESSION_TIMES * ("reader_pid" in record)
+                             if not isinstance(record.get(name), (int, float))]:
+                self.find("harness", f"{record['request']}: a read without {missing}")
         if not self.reader or not self.writer:
             self.find("harness", "no server samples")
 
@@ -375,13 +406,12 @@ class Arm:
             if record["outcome"] != "SATISFIED":
                 continue
             name = record["request"]
-            snapshot = phase(record, "snapshot")
-            receipt = (snapshot or {}).get("receipts", {}).get(name)
-            if receipt is None or int(receipt[2]) != record.get("xid") or receipt[0] != name:
-                self.find("false-satisfied", f"{name}: receipt {receipt} for XID {record.get('xid')}")
+            snapshot = phase(record, "snapshot") or phase(record, "application_snapshot")
+            for code, detail in own_write_findings(record, record.get("read_trace"), record.get("effects") or [],
+                                                   record.get("xid")):
+                self.find(code, f"{name}: {detail}")
+            if snapshot is None:
                 continue
-            if record.get("receipt") != receipt:
-                self.find("false-satisfied", f"{name}: released {record.get('receipt')}, snapshot had {receipt}")
             end = self.commit_end(record)
             if end is None:
                 self.find("false-satisfied", f"{name}: no COMMIT record for XID {record.get('xid')}")
@@ -394,9 +424,45 @@ class Arm:
             # The client's last observation before it releases the result.
             release = phase(record, "replay", stage="release")
             observation = (release or {}).get("observation") or {}
-            if observation.get("completed_tli") != self.timeline or observation.get("endpoint") != self.meta.get("reader", "reader"):
+            if (observation.get("completed_tli"), observation.get("endpoint")) != (
+                    self.origin["timeline"], self.meta.get("reader", "reader")):
                 self.find("false-satisfied", f"{name}: released from {observation.get('endpoint')} "
                                              f"on timeline {observation.get('completed_tli')}")
+
+    def check_core(self):
+        """The result follows from the cycle, and the state of the write from its steps and the writer."""
+        for record in self.requests:
+            found, effects = [], record.get("effects") or []
+            if "write" in record:
+                write = dict(record["write"], outcome=record["capture"], token=record["token"],
+                             request=record["request"])
+                found += write_findings(write, record.get("write_trace"), effects, backend=record["writer_pid"],
+                                        timed=self.deadline)
+                if record["capture"] == "EXACT":
+                    found += record_findings(record["token"], *self.commit_record(record))
+                    found += origin_findings(record["token"], **self.origin)
+                if self.deadline:
+                    found += timing_findings(write, record["captured"], record["deadline_at"], BUDGET_SLACK_S,
+                                             self.arm["reserve_s"])
+            elif "writer_pid" in record:
+                found.append(("no-state", "a write in an open session has no result"))
+            if "write" not in record and effects:
+                found.append(("state-untrue", f"a write without a result left {len(effects)} rows"))
+            if "submitted" in record and record["outcome"] is not None and not self.deadline and \
+                    record.get("gate") != "admitted":
+                # The gate of the harness refused this read, so the client has no result of it.
+                if record["core"] is not None or "reader_pid" in record:
+                    found.append(("no-decision", f"a read that the gate left out: {record.get('gate')}"))
+            elif "submitted" in record and record["outcome"] is not None:
+                # Without a session there was no cycle, and so no steps.
+                steps = record.get("read_trace") if "reader_pid" in record else []
+                found += read_findings(record, steps, backend=record.get("reader_pid"), timed=self.deadline,
+                                       early=self.early(record))
+                if self.deadline:
+                    found += timing_findings(record, record["finished"], record["deadline_at"], BUDGET_SLACK_S,
+                                             self.arm["reserve_s"])
+            for code, detail in found:
+                self.find(code, f"{record['request']}: {detail}")
 
     # --- C8: outcomes ----------------------------------------------------------------------
     def check_outcomes(self):
@@ -511,6 +577,7 @@ class Arm:
     def run(self):
         for check in (self.check_harness, self.check_schedule, self.check_gate, self.check_server_bound,
                       self.check_budget, self.check_writer, self.check_exclusive, self.check_satisfied,
+                      self.check_core,
                       self.check_outcomes, self.check_bystander, self.check_stall, self.check_wakeups,
                       self.check_logs, self.check_settings):
             check()
@@ -629,22 +696,24 @@ def audit(path):
     if metas:
         for record in read_jsonl(root / "o2-requests.jsonl"):
             requests.setdefault(record["tag"], []).append(record)
-    authority = read_jsonl(root / "authority.jsonl")[-1] if (root / "authority.jsonl").exists() else {}
+    # The declaration never changes in this suite.
+    declared, = read_jsonl(root / "authority.jsonl")
+    origin = dict(system=declared["system"], database=declared["database"], timeline=declared["timeline"],
+                  ancestry=ancestry_digest(declared["forks"]))
     logs = {node: (root / f"{node}.log").read_bytes() if (root / f"{node}.log").exists() else b""
             for node in ("writer", "reader")}
     expected = [f"r{repetition}-{arm['name']}" for repetition in range(1, plan["repeat"] + 1)
                 for arm in plan["plan"]]
-    problems = []
+    problems = [] if plan.get("caller") in CALLERS else [f"unknown caller {plan.get('caller')}"]
     if [meta["tag"] for meta in metas] != expected:
         problems.append(f"arms run {[meta['tag'] for meta in metas]}, planned {expected}")
-    summary = dict(arms={})
+    summary = dict(arms={}, caller=plan.get("caller"))
     for meta in metas:
         tag = meta["tag"]
         arm_logs = {node: logs[node][meta["logs_before"][node]:meta["logs_after"][node]].decode(errors="replace")
                     for node in logs}
         arm = Arm(meta, gates.get(tag, []), samples.get(tag, dict(samples=[], bystander=[])),
-                  commits.get(tag, []), requests.get(tag, []), arm_logs, authority.get("timeline"),
-                  reference_limit)
+                  commits.get(tag, []), requests.get(tag, []), arm_logs, origin, reference_limit)
         findings = arm.run()
         arm_problems = judge(meta["arm"], findings)
         problems += [f"{tag} {problem}" for problem in arm_problems]

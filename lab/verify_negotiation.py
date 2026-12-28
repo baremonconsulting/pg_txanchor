@@ -2,7 +2,8 @@
 
 The check builds disposable clusters with the installation that PG_CONFIG names. Each
 case records what the server answered and how a session of the laboratory client ended.
-A session that is refused must have sent one statement, the negotiation statement.
+A session that is refused must have sent its settings and the negotiation statement, and
+no other statement.
 
   database-not-updated          the library of this version, the SQL objects of the previous one
   no-extension                  a database without the extension
@@ -28,6 +29,7 @@ import copy
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -40,15 +42,15 @@ import psycopg2
 
 from capture_boundaries import configure
 from capture_oracle import Evidence, query, require, value
-from direct_authority import Refusal
-from direct_client import IDENTITY_SQL, _send
-from direct_fixture import PROBE_USER, ProtocolFixture
+from contract_sql import IDENTITY_SQL
+from direct_fixture import PROBE_USER, READER_USER, ProtocolFixture
 from lineage_lab import Node
-import negotiation
-from statement_log import shape, statements
+from outcomes import Refusal
+from request_bounds import Deadline
+from statement_log import errors, shape, statements
 from verify_candidate import candidate_version
 from verify_lineage import check_loopback_ports
-from verify_unqualified_client import judge
+from verify_unqualified_client import NEGOTIATE, SESSION, SESSION_S, judge
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 CASES = ("database-not-updated", "no-extension", "no-privilege", "after-pg-upgrade", "old-library-in-session",
@@ -63,15 +65,16 @@ SETTINGS = dict(listen_addresses="127.0.0.1", unix_socket_directories="", wal_le
 DURABILITY = ("fsync", "wal_level", "synchronous_commit")
 FUNCTIONS = ("txanchor.validate(text), txanchor.arm(text), txanchor.capture_write(text, text, text), "
              "txanchor.take_commit_token(text)")
-NEGOTIATE = " ".join(negotiation.NEGOTIATE_SQL.split())
 IDENTITY = " ".join(IDENTITY_SQL.split())
+GRANT_NEGOTIATE = "GRANT EXECUTE ON FUNCTION txanchor.negotiate() TO txanchor_client, txanchor_reader"
 STATE_SQL = "SELECT txanchor.negotiate()::jsonb #>> '{contracts,txa-physical/1,state}'"
 RANDOM_POINT = "pg-txanchor-incarnation-random"
 # What one write cycle of an open session sends, with every literal replaced: no negotiation,
 # and between BEGIN and the delivery of the token the arm call, the write and COMMIT.
-WRITE_CYCLE = (IDENTITY, "BEGIN", "SELECT txanchor.arm('?')", "SELECT txanchor.capture_write('?', '?', '?')",
+WRITE_CYCLE = ("BEGIN", "SELECT txanchor.arm('?')", "SELECT txanchor.capture_write('?', '?', '?')",
                "SELECT pg_catalog.pg_current_xact_id_if_assigned()", "COMMIT",
-               "SELECT txanchor.take_commit_token('?')", IDENTITY)
+               "SELECT txanchor.take_commit_token('?')")
+ASYNCHRONOUS = "SET LOCAL synchronous_commit = off"
 PROTOCOL_FIELDS = ("first", "second", "after_simple", "arm", "take")
 # The fields of the cases negotiate-report-simple and negotiate-report-extended.
 REPORT_FIELDS = ("state", "word", "report")
@@ -129,11 +132,11 @@ def report_offered(name, answer, state):
             f"{name}: the capability word and the report arm were answered with {answer}")
 
 
-def explained(case, cause, about):
-    """The first line of the error behind a refusal, which must name what the case is about."""
-    message = str(cause).strip().splitlines()[0] if cause is not None else ""
-    require(about in message, f"{case}: the refusal does not name {about!r}: {message!r}")
-    return message
+def explained(case, messages, about):
+    """The one error behind a refusal, which must name what the case is about."""
+    require(len(messages) == 1 and about in messages[0],
+            f"{case}: the refusal does not name {about!r}: {messages!r}")
+    return messages[0]
 
 
 def update_refused(case, error, version, previous):
@@ -145,7 +148,7 @@ def update_refused(case, error, version, previous):
     require(error is not None, f"{case}: a session with the previous library updated the extension")
     sqlstate = getattr(error, "pgcode", None)
     require(sqlstate == "42883", f"{case}: the update failed with {sqlstate}: {error}")
-    message = explained(case, error, MISSING_SYMBOL)
+    message = explained(case, str(error).strip().splitlines()[:1], MISSING_SYMBOL)
     require(version == previous, f"{case}: the failed update left version {version}")
     return message
 
@@ -242,40 +245,45 @@ class Run:
 
     def roles(self, node):
         with node.connection() as conn:
-            query(conn, f"CREATE ROLE {PROBE_USER} LOGIN PASSWORD %s", self.fixture.password)
-            query(conn, "CREATE ROLE txanchor_client NOLOGIN")
-            query(conn, f"GRANT txanchor_client TO {PROBE_USER}")
-            # Only the sessions of the client log their statements.
-            query(conn, f"ALTER ROLE {PROBE_USER} SET log_statement = 'all'")
+            for user, role in ((PROBE_USER, "txanchor_client"), (READER_USER, "txanchor_reader")):
+                query(conn, f"CREATE ROLE {user} LOGIN PASSWORD %s", self.fixture.passwords[user])
+                query(conn, f"CREATE ROLE {role} NOLOGIN")
+                query(conn, f"GRANT {role} TO {user}")
+                # Only the sessions of the client log their statements.
+                query(conn, f"ALTER ROLE {user} SET log_statement = 'all'")
 
     def install(self, node, version, *, negotiate=True):
-        """Create the extension in the node's database and give the client role its grants."""
+        """Create the extension in the node's database and give the roles of the client their grants."""
         with node.connection() as conn:
             query(conn, f"CREATE EXTENSION pg_txanchor VERSION '{version}'")
-            query(conn, "GRANT USAGE ON SCHEMA txanchor TO txanchor_client")
+            query(conn, "GRANT USAGE ON SCHEMA txanchor TO txanchor_client, txanchor_reader")
             query(conn, f"GRANT EXECUTE ON FUNCTION {FUNCTIONS} TO txanchor_client")
+            query(conn, "GRANT EXECUTE ON FUNCTION txanchor.validate(text) TO txanchor_reader")
             if negotiate:
-                query(conn, "GRANT EXECUTE ON FUNCTION txanchor.negotiate() TO txanchor_client")
+                query(conn, GRANT_NEGOTIATE)
             query(conn, "VACUUM (FREEZE, DISABLE_PAGE_SKIPPING)")
 
     def update(self, node):
         """What an administrator runs in a database after the packages of this version are installed."""
         with node.connection() as conn:
             query(conn, f"ALTER EXTENSION pg_txanchor UPDATE TO '{self.candidate}'")
-            query(conn, "GRANT EXECUTE ON FUNCTION txanchor.negotiate() TO txanchor_client")
+            query(conn, GRANT_NEGOTIATE)
             query(conn, "VACUUM (FREEZE, DISABLE_PAGE_SKIPPING)")
             return value(conn, STATE_SQL)
 
     def declare(self, writer, readers=()):
+        """Every cluster of this check is a branch of its own, on its first timeline."""
         with writer.connection() as conn:
             system = int(value(conn, "SELECT system_identifier FROM pg_control_system()"))
             database = value(conn, "SELECT oid FROM pg_database WHERE datname = current_database()")
             require(value(conn, "SELECT timeline_id FROM pg_control_checkpoint()") == 1,
                     f"{writer.name} is not on its first timeline")
         endpoints = {node.name: self.fixture.endpoint(node) for node in (writer, *readers)}
+        incarnation = self.fixture.incarnations.setdefault((writer.name, 1), secrets.token_hex(16))
         self.fixture.replace_declaration(dict(
             format=1, system=system, database=writer.db, database_oid=database, timeline=1, history="",
-            writer=writer.name, readers=[node.name for node in readers], endpoints=endpoints))
+            writer=writer.name, readers=[node.name for node in readers], endpoints=endpoints,
+            lineage={"1": incarnation}))
 
     def standby(self, base, name, primary, **settings):
         node = self.fixture.standby(base, name, upstream=primary, start=False)
@@ -304,8 +312,9 @@ class Run:
     # Sessions of the client.
 
     @contextmanager
-    def logged(self, node, sent):
-        """Collect the statements that the client role sends to the node meanwhile."""
+    def logged(self, node, sent, failed=None):
+        """Collect the statements that the client role sends to the node meanwhile, and the errors that
+        the node answers with.  The client receives their codes alone."""
         log = self.evidence.path / f"{node.name}.log"
         offset = log.stat().st_size
         try:
@@ -313,17 +322,20 @@ class Run:
         finally:
             with log.open("rb") as stream:
                 stream.seek(offset)
-                sent.extend(sql for _, sql in statements(stream.read().decode("utf-8", "replace")))
+                text = stream.read().decode("utf-8", "replace")
+            sent.extend(sql for _, sql in statements(text))
+            if failed is not None:
+                failed.extend(message for _, message in errors(text))
 
     def refused(self, case, node, want, about, *, writer=True, attempt=None):
-        """A session that the negotiation must refuse with `want`, after that one statement.
+        """A session that the negotiation must refuse with `want`, before any later statement.
 
-        `about` is what the error of the statement must name; None stands for a refusal by
-        the answer of the function, which has no error behind it.
+        `about` is what the error of the statement must name in the server's log; None stands for a
+        refusal by the answer of the function, which has no error behind it.
         """
         kind = "writer" if writer else "reader"
-        sent, outcome, cause = [], None, None
-        with self.logged(node, sent):
+        sent, failed, outcome, cause = [], [], None, None
+        with self.logged(node, sent, failed):
             try:
                 if attempt is not None:
                     attempt()
@@ -334,25 +346,25 @@ class Run:
                 outcome, cause = refusal.outcome, refusal.__cause__
         judge(f"{case}: {kind}", outcome, sent, cause, want=want)
         if about is None:
-            require(cause is None, f"{case}: the refusal has an error behind it: {cause}")
+            require(cause is None and not failed, f"{case}: the refusal has an error behind it: {cause} {failed}")
             message = None
         else:
-            message = explained(case, cause, about)
-        sqlstate = getattr(cause, "pgcode", None)
+            message = explained(case, failed, about)
+        sqlstate = getattr(cause, "sqlstate", None)
         self.evidence.save("sessions", dict(case=case, node=node.name, session=kind, outcome=outcome,
                                             sqlstate=sqlstate, message=message, statements=sent))
         return dict(sqlstate=sqlstate, outcome=outcome)
 
     def accepted(self, case, node, *, writer=True):
-        """A session that opens: its negotiation, then its identity statement."""
+        """A session that opens: its settings, its negotiation, then its identity statement."""
         kind = "writer" if writer else "reader"
         sent = []
         with self.logged(node, sent):
             with self.fixture.client.open(None if writer else node.name, writer=writer) as session:
                 result = session._negotiation
-        require(sent == [NEGOTIATE, IDENTITY],
-                f"{case}: the {kind} session opened with {len(sent)} statement(s), expected its negotiation "
-                "and its identity statement")
+        require(sent == [SESSION, NEGOTIATE, IDENTITY],
+                f"{case}: the {kind} session opened with {len(sent)} statement(s), expected its settings, "
+                "its negotiation and its identity statement")
         require(result is not None and result.state == "ready", f"{case}: the {kind} session did not keep ready")
         self.evidence.save("sessions", dict(case=case, node=node.name, session=kind, outcome=None,
                                             state=result.state, statements=sent))
@@ -439,8 +451,8 @@ class Run:
         endpoint = declaration.endpoint(declaration.writer, writer=True)
         held = fixture.client._connect(endpoint, declaration)
         held.autocommit = True
-        # The identity statement calls validate(), which loads the library that the file is now.
-        _send(held, IDENTITY_SQL)
+        # validate() loads the library that the file is now.  negotiate() does not exist yet.
+        query(held, "SELECT outcome FROM txanchor.validate(NULL)")
         with node.connection() as stale:
             # The session of an administrator loads that library as well.
             query(stale, "SELECT txanchor.capabilities()")
@@ -460,7 +472,8 @@ class Run:
         # Another session, which loads the new file, updates the catalogue.
         state = self.update(node)
         refusal = self.refused("old-library-in-session", node, "UNSUPPORTED:42883", MISSING_SYMBOL,
-                               attempt=lambda: fixture.client._new_session(held, endpoint, declaration, True))
+                               attempt=lambda: fixture.client.session_class(
+                                   fixture.client, held, endpoint, declaration, True, Deadline(SESSION_S)))
         # A new backend loads the new file.
         self.accepted("old-library-in-session", node)
         self.passed("old-library-in-session", **refusal, update_in_old_session=error.pgcode, other_session=state)
@@ -524,14 +537,13 @@ class Run:
                     control = session.capture(request, f"op-{request}")
                 require(control.outcome == "EXACT", f"the control write returned {control.outcome}")
 
-            def write():
-                _send(session._bound(), "SET LOCAL synchronous_commit = off")
-                captured, = _send(session._bound(), "SELECT txanchor.capture_write(%s, %s, %s)",
-                                  "txa60-asynchronous", "op-txa60-asynchronous", "txa60")
-                require(captured == "CAPTURED", f"the write returned {captured}")
+            def commit_asynchronously(session, name, _):
+                if name == "before_write":
+                    query(session._connection, ASYNCHRONOUS)
 
+            session.handler = commit_asynchronously
             with self.logged(primary, asynchronous):
-                result = session._capture_cycle("txa60-asynchronous", write)
+                result = session.capture("txa60-asynchronous", "op-txa60-asynchronous", "txa60")
             fixture.trace("durability-not-in-state", session)
             refusals = [event["outcome"] for event in session.trace if event["phase"] == "take_refused"]
         self.evidence.save("cycles", dict(case="durability-not-in-state", first=first, later=later,
@@ -540,11 +552,11 @@ class Run:
         # The session negotiated once, when it opened; its write cycles send no negotiation.
         for sent in (first, later):
             require(tuple(map(shape, sent)) == WRITE_CYCLE, f"a write cycle sent: {sent}")
-        require(tuple(map(shape, asynchronous)) == (*WRITE_CYCLE[:3], "SET LOCAL synchronous_commit = off",
-                                                    *WRITE_CYCLE[3:7]),
+        require(tuple(map(shape, asynchronous)) == (*WRITE_CYCLE[:2], ASYNCHRONOUS, *WRITE_CYCLE[2:]),
                 f"the asynchronous write cycle sent: {asynchronous}")
-        require(result.outcome == "COMMITTED_NO_TOKEN" and result.token is None,
-                f"the asynchronous write returned {result.outcome}")
+        require((result.outcome, result.reason, result.state, result.token) ==
+                ("COMMITTED_NO_TOKEN", "DURABILITY_UNPROVED", "COMMITTED", None),
+                f"the asynchronous write returned {result}")
         require(refusals == ["UNAVAILABLE:DURABILITY_UNPROVED"], f"take refused with {refusals}")
         with primary.connection() as conn:
             require(value(conn, "SELECT count(*) FROM txanchor.capture_receipts WHERE request_id = %s",

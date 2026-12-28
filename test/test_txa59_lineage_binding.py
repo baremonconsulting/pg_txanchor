@@ -3,7 +3,7 @@
 The operator's declaration supplies one lineage incarnation for every timeline of the
 designated history.  The capturing client records the incarnation of the writer's timeline
 with the dependency and does not start a write without one.  These tests cover the
-declaration, the capture cycle, the application session and the fixture that plays the
+declaration, the write cycle, the application session and the fixture that plays the
 operator.  They need no server.
 """
 
@@ -20,15 +20,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "test"))
 sys.path.insert(0, str(ROOT / "lab"))
 
-from direct_authority import AuthorityFile, Refusal  # noqa: E402
-from lineage import Authority, History  # noqa: E402
-from test_txa28_timeout_diagnostics import load  # noqa: E402  (the psycopg2 stand-in loader)
-from test_txa57_deadline import (  # noqa: E402
-    ANCHOR, POLICY, TOKEN, ScriptConnection, build_session, capture_answers, client,
-)
+import scripted_backend as sb  # noqa: E402
 
-profile, fixtures, protocol = load("application_profile", "application_fixture", "direct_fixture")
+AuthorityFile, Refusal = sb.declared.AuthorityFile, sb.Refusal
+Authority, History = sb.lineage.Authority, sb.lineage.History
+fixtures, protocol = sb.application_fixture, sb.traced
 
+ISSUER = object()
 SYSTEM, FORK = 7400000000000000059, 0x3000070
 FIRST, SECOND, THIRD = "a1" * 16, "b2" * 16, "c3" * 16
 
@@ -70,102 +68,82 @@ class DeclarationTests(unittest.TestCase):
         for name, lineage in malformed.items():
             with self.subTest(name), self.assertRaises(Refusal) as refused:
                 self.load(lineage=lineage)
-            self.assertEqual(refused.exception.outcome, "AUTHORITY_UNKNOWN")
+            self.assertEqual((refused.exception.outcome, refused.exception.reason),
+                             ("AUTHORITY_UNKNOWN", "DECLARATION"))
 
 
 class CaptureCycleTests(unittest.TestCase):
-    """The capture cycle of the client, against scripted answers of a writer."""
+    """The write cycle of the client, against the scripted answers of a writer."""
 
-    def writer(self, lineage):
-        connection = ScriptConnection(capture_answers())
-        session = build_session(self, connection, writer=True)
-        policy = types.SimpleNamespace(authority=POLICY.authority, revision=POLICY.revision, lineage=lineage)
-        session._policy = lambda: policy
-        anchor = types.SimpleNamespace(request=ANCHOR.request, xid=ANCHOR.xid, system=ANCHOR.system,
-                                       database=ANCHOR.database, timeline=ANCHOR.timeline, ancestry="anc",
-                                       token=TOKEN)
-        for name, value in (("parse_exact_token", lambda token: anchor), ("ancestry_digest", lambda forks: "anc")):
-            patcher = mock.patch.object(client, name, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        return session, connection
+    def writer(self, issued):
+        backend, declarations = sb.Backend(writer=True), sb.Declarations(issued=issued)
+        session, direct = sb.opened(self, backend, declarations=declarations)
+        backend.statements()
+        return sb.application._ApplicationSession(session, ISSUER), backend, declarations
+
+    def capture(self, facade):
+        return facade.capture("request", "insert", sb.KEY, 7)
 
     def test_the_incarnation_of_the_writers_timeline_is_recorded_with_the_token(self):
-        session, connection = self.writer({ANCHOR.timeline: SECOND, ANCHOR.timeline + 1: THIRD})
-        result = session._capture_cycle(ANCHOR.request, lambda: None, bind_lineage=True)
-        self.assertEqual(result, client.CaptureResult("EXACT", TOKEN, lineage=SECOND))
-        self.assertIn("COMMIT", connection.statements())
+        facade, backend, _ = self.writer({2: SECOND, 1: THIRD})
+        result = self.capture(facade)
+        self.assertEqual((result.outcome, result.dependency),
+                         ("EXACT", sb.application._Dependency(sb.exact_token("request"), ISSUER, SECOND)))
+        self.assertIn("COMMIT", backend.statements())
 
     def test_the_incarnation_is_the_one_of_the_load_that_the_cycle_holds(self):
         # From its second load on the provider supplies another incarnation, under the same revision.
-        session, _ = self.writer({})
-        supplied = []
+        facade, _, declarations = self.writer({2: SECOND})
+        supplied, load = [], declarations.load
 
-        def load():
-            supplied.append(THIRD if supplied else SECOND)
-            return types.SimpleNamespace(authority=POLICY.authority, revision=POLICY.revision,
-                                         lineage={ANCHOR.timeline: supplied[-1]})
+        def later():
+            declaration = load()
+            supplied.append(declaration.lineage[2])
+            declarations.issued = {2: THIRD}
+            return declaration
 
-        session._policy, session._authority_file = load, types.SimpleNamespace(load=load)
-        # The session's own check of the revision, which loads the declaration again.
-        del session._same_policy
-        result = session._capture_cycle(ANCHOR.request, lambda: None, bind_lineage=True)
-        self.assertEqual(result, client.CaptureResult("EXACT", TOKEN, lineage=SECOND))
+        declarations.load = later
+        result = self.capture(facade)
+        self.assertEqual((result.outcome, result.dependency.lineage), ("EXACT", SECOND))
         self.assertEqual((supplied[0], set(supplied[1:])), (SECOND, {THIRD}))
 
     def test_without_an_incarnation_for_its_timeline_the_write_does_not_start(self):
-        for lineage in ({}, {ANCHOR.timeline + 1: THIRD}):
-            with self.subTest(lineage=lineage):
-                session, connection = self.writer(lineage)
-                result = session._capture_cycle(ANCHOR.request, lambda: None, bind_lineage=True)
-                self.assertEqual(result, client.CaptureResult("AUTHORITY_UNKNOWN"))
-                self.assertEqual(connection.statements(), [])
-                self.assertFalse(connection.closed)
+        for issued in ({}, {1: THIRD}):
+            with self.subTest(issued=issued):
+                facade, backend, _ = self.writer(issued)
+                result = self.capture(facade)
+                self.assertEqual((result.outcome, result.state, result.dependency),
+                                 ("AUTHORITY_UNKNOWN", "NOT_STARTED", None))
+                self.assertEqual((backend.statements(), backend.closed), ([], 0))
 
-    def test_a_capture_that_binds_nothing_asks_for_no_incarnation(self):
+    def test_a_capture_that_binds_nothing_needs_no_incarnation(self):
         # The receipt workload: its declaration need not supply incarnations.
-        session, _ = self.writer({})
-        del session._policy().lineage
-        self.assertEqual(session._capture_cycle(ANCHOR.request, lambda: None),
-                         client.CaptureResult("EXACT", TOKEN, lineage=None))
+        facade, _, _ = self.writer({})
+        result = facade._session.capture("request", "op")
+        self.assertEqual((result.outcome, result.token, result.lineage), ("EXACT", sb.exact_token("request"), None))
 
-    def test_the_receipt_read_presents_no_binding(self):
-        session = client.DirectSession.__new__(client.DirectSession)
-        session._writer, session._lease = False, mock.MagicMock()
-        session._guard = mock.MagicMock()
-        session._read_cycle = mock.Mock(return_value=client._ReadCycle("BEHIND"))
-        self.assertEqual(session.protected_read(ANCHOR.request, TOKEN).outcome, "BEHIND")
-        self.assertNotIn("issuing_lineage", session._read_cycle.call_args.kwargs)
+    def test_a_receipt_read_compares_the_lineage_only_when_the_token_comes_with_one(self):
+        for lineage, compared in ((None, []), (sb.LINEAGE[2], [True]), (sb.SIBLING, [False])):
+            with self.subTest(lineage=lineage):
+                session, _ = sb.opened(self, sb.Backend())
+                result = session.protected_read("dependency", sb.exact_token("dependency"), lineage=lineage)
+                self.assertEqual(result.outcome, "AUTHORITY_UNKNOWN" if compared == [False] else "SATISFIED")
+                self.assertEqual(result.envelope.binding, "issuing-lineage" if compared else "none")
+                self.assertEqual([event["matched"] for event in session.trace if event["phase"] == "issuing_lineage"],
+                                 compared)
 
 
 class ApplicationSessionTests(unittest.TestCase):
-    def session(self, writer):
-        inner, issuer = mock.Mock(), object()
-        application = profile._ApplicationSession(inner, issuer, writer)
-        application._negotiate = mock.Mock()
-        return application, inner, issuer
-
-    def test_a_capture_binds_the_dependency_to_the_incarnation_of_its_cycle(self):
-        application, inner, issuer = self.session(True)
-        inner._capture_cycle.return_value = types.SimpleNamespace(outcome="EXACT", token=TOKEN, lineage=SECOND)
-        result = application.capture("request", "insert", 1, 2)
-        self.assertEqual(result.dependency, profile._Dependency(TOKEN, issuer, SECOND))
-        self.assertIs(inner._capture_cycle.call_args.kwargs["bind_lineage"], True)
-
-    def test_a_read_presents_the_recorded_incarnation_to_the_cycle(self):
-        application, inner, issuer = self.session(False)
-        inner._read_cycle.return_value = types.SimpleNamespace(outcome="BEHIND", revision=None, observation=None)
-        self.assertEqual(application.read(profile._Dependency(TOKEN, issuer, SECOND), 1).outcome, "BEHIND")
-        self.assertEqual(inner._read_cycle.call_args.kwargs["issuing_lineage"], SECOND)
-
     def test_a_dependency_without_its_binding_is_refused_before_the_session_is_used(self):
-        application, inner, issuer = self.session(False)
+        backend = sb.Backend()
+        session, direct = sb.opened(self, backend)
+        backend.statements()
+        facade = sb.application._ApplicationSession(session, ISSUER)
         for lineage in (None, 7, b"a1" * 16):
             with self.subTest(lineage=lineage):
-                self.assertEqual(application.read(profile._Dependency(TOKEN, issuer, lineage), 1),
-                                 profile.ApplicationRead("INVALID_TOKEN"))
-        self.assertEqual(inner.mock_calls, [])
-        application._negotiate.assert_not_called()
+                result = facade.read(sb.application._Dependency(sb.exact_token("dependency"), ISSUER, lineage), 1)
+                self.assertEqual((result.outcome, result.rows), ("INVALID_TOKEN", None))
+        self.assertEqual((backend.statements(), session.trace), ([], []))
 
 
 class Operator(fixtures.ApplicationFixture):
@@ -247,12 +225,8 @@ class ProviderTests(unittest.TestCase):
         self.fixture.incarnations["restored", 1] = designated[1]
         self.assertEqual(self.declare("restored", History(1)), designated)
 
-    def test_the_protocol_fixture_declares_no_incarnations_of_its_own(self):
-        writer = types.SimpleNamespace(name="writer", port=27001, data=self.fixture.path / "writer", db="postgres")
-        document = protocol.ProtocolFixture.declare(self.fixture, Authority(SYSTEM, 5, History(1), frozenset()),
-                                                    writer, [])
-        self.assertNotIn("lineage", document)
-        self.assertEqual(dict(AuthorityFile(self.fixture.document, operator_uid=os.getuid()).load().lineage), {})
+    def test_every_direct_fixture_declares_them(self):
+        self.assertIs(fixtures.ApplicationFixture.declare, protocol.ProtocolFixture.declare)
 
 
 if __name__ == "__main__":

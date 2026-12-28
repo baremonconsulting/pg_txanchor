@@ -2,8 +2,9 @@
 
 Laboratory only.  A writer and one asynchronous standby whose replication connection
 passes through a relay (replication_relay.py).  Each case induces one condition, takes
-an exact token through the reference client (or, for the not-flushed case, a numeric
-target), lets a protected read with a short wait time out and keeps the record that the
+an exact token through one caller of the reference client, the receipt workload or the
+application profile (callers.py), or, for the not-flushed case, a numeric target.  It then
+lets a protected read with a short wait time out and keeps the record that the
 diagnostics wrote.  The stall cases run with diagnostics that have the privileges of
 pg_read_all_stats ("monitor") and with diagnostics without them ("basic"), and all but
 the not-flushed case also without diagnostics ("off"); the case whose diagnostics cannot
@@ -31,11 +32,13 @@ import time
 from contextlib import ExitStack
 from datetime import datetime, timezone
 
+from application_fixture import ApplicationFixture
 from audit_timeout_record import PLAN
+from callers import CALLERS, write
 from capture_boundaries import configure
 from capture_oracle import query, require, value
-from direct_client import IDENTITY_SQL, WAIT_SQL
-from direct_fixture import PROBE_USER, ProtocolFixture
+from contract_sql import IDENTITY_SQL, WAIT_SQL
+from direct_fixture import commit_record, decided
 from lineage import parse_exact_token, parse_lsn
 from replication_relay import Relay
 import timeout_diagnostics
@@ -89,8 +92,8 @@ def _secret_file(path, line):
         stream.write(line)
 
 
-class TimeoutFixture(ProtocolFixture):
-    """The protocol fixture with diagnostic logins of their own."""
+class TimeoutFixture(ApplicationFixture):
+    """The fixture of both callers with diagnostic logins of their own."""
 
     def __init__(self, path, evidence, port):
         super().__init__(path, evidence, port)
@@ -102,6 +105,9 @@ class TimeoutFixture(ProtocolFixture):
         _secret_file(self.basic_passfile, f"*:*:*:{BASIC_USER}:{self.basic_password}\n")
         self.broken_passfile = self.path / "broken.passfile"
         _secret_file(self.broken_passfile, f"*:*:*:{DIAG_USER}:{secrets.token_hex(24)}\n")
+
+    def secrets(self):
+        return [*super().secrets(), self.diag_password, self.basic_password]
 
     def start(self, node):
         auth = node.data / "pg_hba.conf"
@@ -145,8 +151,9 @@ def topology(fixture):
 
 
 class O3:
-    def __init__(self, fixture, writer, reader, relay):
+    def __init__(self, fixture, writer, reader, relay, caller="receipt"):
         self.fixture = fixture
+        self.caller = CALLERS[caller](fixture)
         self.evidence = fixture.evidence
         self.writer, self.reader, self.relay = writer, reader, relay
         self.declaration_file = fixture.client.authority_file
@@ -247,8 +254,9 @@ class O3:
         self.await_state(self.streaming, "a streaming walsender")
         target = self.flush_lsn()
         self.await_state(lambda: self.reader_lsn("pg_last_wal_replay_lsn") >= target, "the writer's flushed WAL")
+        logins = [self.caller.user, self.caller.reader_user, DIAG_USER, BASIC_USER]
         for conn in (self.watch, self.control):
-            self.await_state(lambda: value(conn, CLIENT_BACKENDS_SQL, [PROBE_USER, DIAG_USER, BASIC_USER]) == 0,
+            self.await_state(lambda: value(conn, CLIENT_BACKENDS_SQL, logins) == 0,
                              "no client or diagnostic sessions")
 
     # The conditions.
@@ -312,8 +320,11 @@ class O3:
         elif case == "c3b-apply-delay":
             self.set_delay(APPLY_DELAY_MS)
             condition = dict(recovery_min_apply_delay_ms=APPLY_DELAY_MS)
-        token = self.fixture.capture(request)
+        since = value(self.watch, "SELECT pg_catalog.pg_current_wal_flush_lsn()::text")
+        captured = write(self.caller, request)
+        token = self.caller.token(captured)
         anchor = parse_exact_token(token)
+        commit = commit_record(self.watch, since, anchor.xid)
         if case == "c2c-in-flight":
             condition = self.await_sent(anchor)
         elif case.startswith(("c3", "c4", "c5")):
@@ -326,16 +337,17 @@ class O3:
                                  "replay of the commit", 10)
                 observations.append(self.observe("pre_sample"))
         try:
-            entry = self.read(request, token, arm, on_timeout)
+            entry = self.read(request, captured, arm, on_timeout)
         finally:
             self.release(case)
         entry.update(case=case, arm=arm, rep=rep, request=request, condition=condition, captures=1,
                      target=dict(kind="exact", lsn=timeout_record.lsn_text(anchor.end), timeline=anchor.timeline),
-                     token=token, token_sha256=timeout_record.fingerprint(token),
+                     token=token, token_sha256=timeout_record.fingerprint(token), xid=anchor.xid, commit=commit,
+                     write=dict(decided(captured), outcome=captured.outcome, token=token),
                      forbidden=entry["forbidden"] + [f"op-{request}", "txa4-receipt"])
         return entry
 
-    def read(self, request, token, arm, on_timeout=None):
+    def read(self, request, captured, arm, on_timeout=None):
         diagnostics = self.arms[arm]
         before = diagnostics.stats() if diagnostics else None
         observations, marks = [], {}
@@ -348,29 +360,31 @@ class O3:
                     on_timeout(observations)
 
         started = now()
-        self.fixture.client.diagnostics = diagnostics
+        client = self.caller.client
+        client.diagnostics = diagnostics
         try:
-            with self.fixture.client.open(self.reader.name) as session:
+            with client.open(self.reader.name) as session:
                 session.handler = handler
                 # Also a read that never finishes a wait is observed before and after it.
                 observations.append(self.observe("before_read"))
-                result = session.protected_read(request, token, wait_ms=WAIT_MS)
-                pid = session._identity[2]
+                result = self.caller.read(session, request, captured, wait_ms=WAIT_MS)
+                pid, trace = session._identity[2], list(session.trace)
         finally:
-            self.fixture.client.diagnostics = None
+            client.diagnostics = None
         if diagnostics is not None:
             require(diagnostics.drain(30), "BLOCKED: the diagnostics did not finish")
         observations.append(self.observe("post_sample"))
         after = diagnostics.stats() if diagnostics else None
-        return dict(outcome=result.outcome, wait_status=marks.get("wait_status"), reader_pid=pid,
-                    started=stamp(started), ended=stamp(now()), observations=observations,
+        return dict(decided(result), outcome=result.outcome, value=self.caller.returned(result), trace=trace,
+                    effects=self.caller.effects(self.watch, request), wait_status=marks.get("wait_status"),
+                    reader_pid=pid, started=stamp(started), ended=stamp(now()), observations=observations,
                     stats=None if before is None else {key: after[key] - before[key] for key in after},
                     forbidden=self.forbidden())
 
     def forbidden(self):
         declaration = self.declaration_file.load()
-        values = [str(self.fixture.path), str(self.fixture.passfile), str(self.fixture.diag_passfile),
-                  str(self.fixture.basic_passfile)]
+        values = [str(path) for path in (self.fixture.path, self.fixture.passfile, self.fixture.app_passfile,
+                                         self.fixture.diag_passfile, self.fixture.basic_passfile)]
         for endpoint in declaration.endpoints.values():
             values += [endpoint.host, endpoint.address, str(endpoint.ca)]
         return sorted(set(values))
@@ -397,12 +411,12 @@ class O3:
         before = diagnostics.stats()
         declaration = self.declaration_file.load()
         endpoint = declaration.endpoint(self.reader.name)
-        connection = self.fixture.client._connect(endpoint, declaration)
+        connection = self.caller.client._connect(endpoint, declaration, user=self.caller.reader_user)
         try:
             connection.autocommit = True
             with connection.cursor() as cursor:
                 cursor.execute(IDENTITY_SQL)
-                system, database, pid, backend_start, recovery = cursor.fetchone()
+                _, system, database, pid, backend_start, recovery = cursor.fetchone()
                 started = now()
                 cursor.execute(WAIT_SQL, (timeout_record.lsn_text(target), f"{WAIT_MS}ms"))
                 status, = cursor.fetchone()
@@ -432,16 +446,16 @@ class O3:
                     token=None, token_sha256=None, forbidden=self.forbidden())
 
 
-def o3(fixture, *, repeat, cases=None):
+def o3(fixture, *, repeat, cases=None, caller="receipt"):
     cases = list(cases or PLAN)
     writer, reader, relay = topology(fixture)
-    (fixture.evidence.path / "plan.json").write_text(json.dumps(dict(cases=cases, repeat=repeat, wait_ms=WAIT_MS,
-                                                                     apply_delay_ms=APPLY_DELAY_MS), sort_keys=True))
+    (fixture.evidence.path / "plan.json").write_text(json.dumps(dict(
+        cases=cases, repeat=repeat, wait_ms=WAIT_MS, apply_delay_ms=APPLY_DELAY_MS, caller=caller), sort_keys=True))
     (fixture.evidence.path / "diagnostic-sql.json").write_text(json.dumps(dict(
         writer=timeout_diagnostics.WRITER_SQL, walsender=timeout_diagnostics.WALSENDER_SQL,
         standby=timeout_diagnostics.STANDBY_SQL), sort_keys=True))
     try:
-        with O3(fixture, writer, reader, relay) as lab:
+        with O3(fixture, writer, reader, relay, caller) as lab:
             for entry in lab.settings():
                 fixture.evidence.save("settings", entry)
             for rep in range(1, repeat + 1):
@@ -453,4 +467,4 @@ def o3(fixture, *, repeat, cases=None):
     finally:
         relay.close()
     fixture.evidence.save("diagnostics", stats)
-    return [fixture.diag_password, fixture.password]
+    return fixture.secrets()

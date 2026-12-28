@@ -31,12 +31,21 @@ def token(request):
     return TOKEN.format(ancestry_digest(()), request)
 
 
+# The backend that the cycle had leased, as the client names it and as the evidence keeps it.
+HOME = SimpleNamespace(pid=4242)
+
+
 @dataclass(frozen=True)
 class Answer:
     outcome: str
     rows: tuple | None = None
     revision: tuple | None = None
     validity: object = None
+
+    @property
+    def envelope(self):
+        return SimpleNamespace(reason=None, core=self.outcome, in_time=True, binding="issuing-lineage", state=None,
+                               warnings=(), incarnation=HOME)
 
 
 class Evidence:
@@ -71,7 +80,7 @@ class ReadCaseTests(unittest.TestCase):
         session = SimpleNamespace(
             _session=SimpleNamespace(handler=None, trace=[dict(phase="before_history", stage="initial")],
                                      _identity=(1, 5, 4242, None, True),
-                                     _bound=lambda: SimpleNamespace(info=SimpleNamespace(transaction_status=0))),
+                                     _connection=SimpleNamespace(info=SimpleNamespace(transaction_status=0))),
             read=lambda dependency, key, **options: answer)
         policy = SimpleNamespace(authority_file=SimpleNamespace(load=lambda: SimpleNamespace(revision=(1, 2, "ab"))))
         fixture = SimpleNamespace(
@@ -87,6 +96,10 @@ class ReadCaseTests(unittest.TestCase):
     def test_without_an_expectation_a_released_read_is_recorded(self):
         row, evidence = self.read(Answer("SATISFIED", ((7, 1),)), None)
         self.assertEqual((row["outcome"], row["expected"], row["rows"]), ("SATISFIED", None, ((7, 1),)))
+        # The audit compares the outcome with the one that the cycle had before the workload's own check,
+        # and the backend of the cycle with the one that the case saw.
+        self.assertEqual((row["core"], row["in_time"], row["binding"]), ("SATISFIED", True, "issuing-lineage"))
+        self.assertEqual((row["incarnation"], row["backend"]), (HOME, 4242))
         self.assertEqual(evidence.saved["app-reads"], [row])
 
     def test_without_an_expectation_a_refusal_is_recorded(self):

@@ -46,10 +46,10 @@ from direct_fixture import PROBE_USER, READER_USER, ProtocolFixture
 from lineage_lab import Node
 from outcomes import Refusal
 from request_bounds import Deadline
-from statement_log import shape, statements
+from statement_log import errors, shape, statements
 from verify_candidate import candidate_version
 from verify_lineage import check_loopback_ports
-from verify_unqualified_client import NEGOTIATE, SESSION, SESSION_S, driver_error, judge
+from verify_unqualified_client import NEGOTIATE, SESSION, SESSION_S, judge
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 CASES = ("database-not-updated", "no-extension", "no-privilege", "after-pg-upgrade", "old-library-in-session",
@@ -131,11 +131,11 @@ def report_offered(name, answer, state):
             f"{name}: the capability word and the report arm were answered with {answer}")
 
 
-def explained(case, cause, about):
-    """The first line of the error behind a refusal, which must name what the case is about."""
-    message = str(cause).strip().splitlines()[0] if cause is not None else ""
-    require(about in message, f"{case}: the refusal does not name {about!r}: {message!r}")
-    return message
+def explained(case, messages, about):
+    """The one error behind a refusal, which must name what the case is about."""
+    require(len(messages) == 1 and about in messages[0],
+            f"{case}: the refusal does not name {about!r}: {messages!r}")
+    return messages[0]
 
 
 def update_refused(case, error, version, previous):
@@ -147,7 +147,7 @@ def update_refused(case, error, version, previous):
     require(error is not None, f"{case}: a session with the previous library updated the extension")
     sqlstate = getattr(error, "pgcode", None)
     require(sqlstate == "42883", f"{case}: the update failed with {sqlstate}: {error}")
-    message = explained(case, error, MISSING_SYMBOL)
+    message = explained(case, str(error).strip().splitlines()[:1], MISSING_SYMBOL)
     require(version == previous, f"{case}: the failed update left version {version}")
     return message
 
@@ -308,8 +308,9 @@ class Run:
     # Sessions of the client.
 
     @contextmanager
-    def logged(self, node, sent):
-        """Collect the statements that the client role sends to the node meanwhile."""
+    def logged(self, node, sent, failed=None):
+        """Collect the statements that the client role sends to the node meanwhile, and the errors that
+        the node answers with.  The client receives their codes alone."""
         log = self.evidence.path / f"{node.name}.log"
         offset = log.stat().st_size
         try:
@@ -317,17 +318,20 @@ class Run:
         finally:
             with log.open("rb") as stream:
                 stream.seek(offset)
-                sent.extend(sql for _, sql in statements(stream.read().decode("utf-8", "replace")))
+                text = stream.read().decode("utf-8", "replace")
+            sent.extend(sql for _, sql in statements(text))
+            if failed is not None:
+                failed.extend(message for _, message in errors(text))
 
     def refused(self, case, node, want, about, *, writer=True, attempt=None):
         """A session that the negotiation must refuse with `want`, before any later statement.
 
-        `about` is what the error of the statement must name; None stands for a refusal by
-        the answer of the function, which has no error behind it.
+        `about` is what the error of the statement must name in the server's log; None stands for a
+        refusal by the answer of the function, which has no error behind it.
         """
         kind = "writer" if writer else "reader"
-        sent, outcome, cause = [], None, None
-        with self.logged(node, sent):
+        sent, failed, outcome, cause = [], [], None, None
+        with self.logged(node, sent, failed):
             try:
                 if attempt is not None:
                     attempt()
@@ -335,14 +339,14 @@ class Run:
                     with self.fixture.client.open(None if writer else node.name, writer=writer):
                         pass
             except Refusal as refusal:
-                outcome, cause = refusal.outcome, driver_error(refusal)
+                outcome, cause = refusal.outcome, refusal.__cause__
         judge(f"{case}: {kind}", outcome, sent, cause, want=want)
         if about is None:
-            require(cause is None, f"{case}: the refusal has an error behind it: {cause}")
+            require(cause is None and not failed, f"{case}: the refusal has an error behind it: {cause} {failed}")
             message = None
         else:
-            message = explained(case, cause, about)
-        sqlstate = getattr(cause, "pgcode", None)
+            message = explained(case, failed, about)
+        sqlstate = getattr(cause, "sqlstate", None)
         self.evidence.save("sessions", dict(case=case, node=node.name, session=kind, outcome=outcome,
                                             sqlstate=sqlstate, message=message, statements=sent))
         return dict(sqlstate=sqlstate, outcome=outcome)

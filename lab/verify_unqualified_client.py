@@ -28,7 +28,6 @@ from contract_sql import NEGOTIATE_SQL, SESSION_SQL
 from direct_authority import AuthorityFile
 from direct_client import DirectClient
 from outcomes import Refusal
-from protected_cycle import StatementFailed
 from request_bounds import Deadline
 from statement_log import statements
 
@@ -37,12 +36,6 @@ HOST = "unqualified.txa60.invalid"
 REFUSED = "UNSUPPORTED:SERVER_VERSION_UNQUALIFIED"
 SESSION, NEGOTIATE = (" ".join(sql.split()) for sql in (SESSION_SQL, NEGOTIATE_SQL))
 SESSION_S = 60
-
-
-def driver_error(refusal):
-    """The driver's error behind a refusal, or None.  The refusal itself keeps only the SQLSTATE."""
-    cause = refusal.__cause__
-    return cause.__cause__ if isinstance(cause, StatementFailed) else cause
 
 
 def judge(kind, outcome, sent, cause=None, want=REFUSED):
@@ -113,7 +106,7 @@ def sessions(args):
             with client.open(label, writer=writer, deadline=Deadline(SESSION_S)):
                 outcome, cause = None, None
         except Refusal as refusal:
-            outcome, cause = refusal.outcome, driver_error(refusal)
+            outcome, cause = refusal.outcome, refusal.__cause__
         with args.log.open("rb") as log:
             log.seek(offset)
             sent = [sql for _, sql in statements(log.read().decode("utf-8", "replace"))]

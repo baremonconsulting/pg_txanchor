@@ -1,4 +1,4 @@
-"""Read the statements that a PostgreSQL server logged with log_statement = all."""
+"""Read the statements that a PostgreSQL server logged with log_statement = all, and its errors."""
 
 import re
 
@@ -25,6 +25,13 @@ def statements(text):
         else:
             current = None
     return [(pid, " ".join(sql.split())) for pid, sql in found]
+
+
+def errors(text):
+    """The (backend PID, message) pairs of the errors in a server log, in log order.  A client that
+    asks for error codes alone never receives these messages."""
+    entries = [ENTRY.fullmatch(line) for line in text.splitlines()]
+    return [(int(entry[1]), entry[3]) for entry in entries if entry is not None and entry[2] in ("ERROR", "FATAL")]
 
 
 def shape(statement):

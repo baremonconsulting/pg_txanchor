@@ -56,6 +56,8 @@ class StatementLogTests(unittest.TestCase):
                 "2026-12-27 09:00:00.003 UTC [4242] DETAIL:  statement: not one\n"
                 "TRAP: failed Assert(\"statement: no\"), File: \"x.c\", Line: 1, PID: 4242\n")
         self.assertEqual([], statement_log.statements(text))
+        self.assertEqual([(4242, "function txanchor.negotiate() does not exist at character 8")],
+                         statement_log.errors(text))
 
     def test_a_continuation_line_belongs_only_to_a_statement(self):
         text = ("2026-12-27 09:00:00.001 UTC [4242] ERROR:  syntax error\n"
@@ -108,16 +110,16 @@ class UnqualifiedClientTests(unittest.TestCase):
         self.assertNotIn("txanchor.validate(NULL", NEGOTIATE)
         self.assertNotIn("txanchor", SESSION)
 
-    def test_the_error_behind_a_refusal_is_the_one_of_the_driver(self):
-        # The client keeps the SQLSTATE; what the server said is for the check alone.
+    def test_the_cause_of_a_refusal_keeps_the_code_alone(self):
+        # The text of a server's error may name objects and values; the checks read it in the log.
         failure = sb.sql_error("42883", "function txanchor.negotiate() does not exist")
         backend = sb.Backend(writer=True, answers={contract.NEGOTIATE_SQL: failure})
         self.addCleanup(backend.dispose)
         with self.assertRaises(sb.Refusal) as refused, sb.Client(backend).open(writer=True):
             self.fail("the session opened")
         self.assertEqual("UNSUPPORTED:42883", refused.exception.outcome)
-        self.assertIs(failure, unqualified.driver_error(refused.exception))
-        self.assertIsNone(unqualified.driver_error(sb.Refusal("UNSUPPORTED:PROTOCOL_UNPROVED")))
+        self.assertEqual("42883", refused.exception.__cause__.sqlstate)
+        self.assertNotIn("negotiate", str(refused.exception.__cause__))
 
 
 class NegotiationCheckTests(unittest.TestCase):
@@ -233,17 +235,19 @@ class NegotiationCheckTests(unittest.TestCase):
                 checks.link_libraries(installed, node, without="pg_txanchor.so")
 
     def test_the_error_behind_a_refusal_names_what_the_case_is_about(self):
-        cause = Exception('could not find function "pg_txanchor_negotiate_0_7" in file "/lib/pg_txanchor.so"\n')
-        self.assertEqual('could not find function "pg_txanchor_negotiate_0_7" in file "/lib/pg_txanchor.so"',
-                         checks.explained("old-library-in-session", cause, 'could not find function "pg_txanchor_'))
+        message = 'could not find function "pg_txanchor_negotiate_0_7" in file "/lib/pg_txanchor.so"'
+        self.assertEqual(message, checks.explained("old-library-in-session", [message],
+                                                   'could not find function "pg_txanchor_'))
 
     def test_a_refusal_for_another_reason_with_the_same_sqlstate_fails(self):
         # A catalogue without the function and a library without the symbol both give 42883.
-        cause = Exception("function txanchor.negotiate() does not exist\nLINE 2: ...")
+        other, about = "function txanchor.negotiate() does not exist", 'could not find function "pg_txanchor_'
         with self.assertRaisesRegex(RuntimeError, "standby-with-older-library: the refusal does not name"):
-            checks.explained("standby-with-older-library", cause, 'could not find function "pg_txanchor_')
-        with self.assertRaisesRegex(RuntimeError, "node-without-library: the refusal does not name"):
-            checks.explained("node-without-library", None, 'could not access file "pg_txanchor"')
+            checks.explained("standby-with-older-library", [other], about)
+        # Nor does a refusal without an error, or with a second one that this case does not know.
+        for messages in ([], [about, other]):
+            with self.assertRaisesRegex(RuntimeError, "node-without-library: the refusal does not name"):
+                checks.explained("node-without-library", messages, about)
 
     def test_an_update_in_a_session_with_the_previous_library_must_fail_and_change_nothing(self):
         class Failure(Exception):

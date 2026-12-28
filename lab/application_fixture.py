@@ -167,7 +167,7 @@ class ApplicationFixture(ProtocolFixture):
             item = dict(request=request, token=result.dependency.token, key=key, operation=operation,
                         value=amount, before=before, after=after, returned=returned,
                         relation=relation, writer=writer.name, backend=backend, origin=asdict(origin.history),
-                        system=origin.system, database=origin.database,
+                        system=origin.system, database=origin.database, outcome=result.outcome, state=result.state,
                         commit=asdict(record), heap=heap, begun_ns=begun_ns, captured_ns=captured_ns)
         with self.writes_lock:
             item["observed_ns"] = time.monotonic_ns()

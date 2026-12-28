@@ -9,13 +9,15 @@ import psycopg2
 from psycopg2 import sql
 
 from capture_oracle import FLUSH_SQL, INSERT_SQL, Lab, lsn, lsn_text, query, require, value
-from direct_authority import Refusal
-from direct_client import WAIT_SQL
-from direct_fixture import pooler
+from backend_lease import BackendLease
+from contract_sql import WAIT_SQL
+from direct_fixture import decided, pooler
 from lineage import COVERED, coverage, parse_exact_token
 from lineage_lab import observe
+from outcomes import Refusal
 
-NO_TOKEN = "UNAVAILABLE:NO_TOKEN"
+NO_TOKEN_REASON = "NO_TOKEN"
+NO_TOKEN = f"UNAVAILABLE:{NO_TOKEN_REASON}"
 
 
 def read_case(fixture, node, case, token, wanted="SATISFIED", *, handler=None, isolation="read committed",
@@ -37,8 +39,8 @@ def read_case(fixture, node, case, token, wanted="SATISFIED", *, handler=None, i
                                         authority=dict(system=declared.system, database=declared.database,
                                                        history=asdict(declared.history),
                                                        readers=sorted(declared.endpoints)),
-                                        policy_before=before_policy.revision,
-                                        policy_after=after_policy.revision, **asdict(result)))
+                                        policy_before=before_policy.revision, policy_after=after_policy.revision,
+                                        outcome=result.outcome, receipt=result.receipt, **decided(result)))
     require((result.outcome, result.receipt) == (wanted, expected_receipt),
             f"{case}: expected {wanted}/{expected_receipt}, got {result}")
     fixture.evidence.status(case, outcome=result.outcome, request=request)
@@ -143,7 +145,8 @@ def transport(fixture, writer, reader, cycles):
             expected = (attempt.request, attempt.operation, attempt.top)
             fixture.evidence.save("reads", dict(case="G1-C5", request=attempt.request, token=attempt.token,
                                                 expected="SATISFIED", expected_receipt=expected,
-                                                isolation=isolation, **asdict(found)))
+                                                isolation=isolation, outcome=found.outcome, receipt=found.receipt,
+                                                **decided(found)))
             require((found.outcome, found.receipt) == ("SATISFIED", expected), f"wrong transport receipt {found}")
             reader_client.trace.clear()
     require(len({a.token for a in attempts}) == cycles, "transport exposed duplicate anchors")
@@ -182,7 +185,9 @@ def interleaving(fixture):
 
         second.handler = mismatched
         refused = second.capture("interleaved-c", "op-interleaved-c")
-        require(refused.outcome == "COMMITTED_NO_TOKEN" and refused.token is None, refused)
+        # The client reads NO_TOKEN and cannot know that its own connection consumed the token: the same
+        # answer comes from a backend that never ran the transaction.
+        require((refused.outcome, refused.reason, refused.token) == ("COMMIT_UNKNOWN", NO_TOKEN_REASON, None), refused)
         require(witnesses["mismatch"].startswith("UNAVAILABLE:") and
                 witnesses["after_mismatch"] == NO_TOKEN, witnesses)
         fixture.evidence.status("T28-mismatch", wrong_request=witnesses["mismatch"],
@@ -408,7 +413,7 @@ def stale_snapshots(fixture, writer, reader):
         before = value(connection, "SELECT pg_current_snapshot()::text")
         fixture.resume(reader)
         fixture.await_replay(reader, anchor.end, anchor.timeline)
-        observation, local = session._observe("stale_control", token)
+        observation, local = BackendLease(session._backend).observe(token)
         declaration = fixture.client.authority_file.load()
         ready = coverage(declaration.authority, observation, anchor)
         require(ready == local == COVERED, (ready, local))

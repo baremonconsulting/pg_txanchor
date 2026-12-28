@@ -34,10 +34,11 @@ from datetime import datetime, timezone
 
 from application_fixture import ApplicationFixture
 from audit_timeout_record import PLAN
-from callers import CALLERS, decided, write
+from callers import CALLERS, write
 from capture_boundaries import configure
 from capture_oracle import query, require, value
 from contract_sql import IDENTITY_SQL, WAIT_SQL
+from direct_fixture import decided
 from lineage import parse_exact_token, parse_lsn
 from replication_relay import Relay
 import timeout_diagnostics

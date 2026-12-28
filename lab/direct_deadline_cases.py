@@ -46,11 +46,11 @@ from datetime import datetime, timezone
 import psycopg2.extensions
 
 from audit_deadline import HARD_GRACE_S, PLAN
-from callers import CALLERS, decided, write
+from callers import CALLERS, write
 from capture_boundaries import configure
 from capture_oracle import query, require, value
 from direct_authority import Refusal
-from direct_fixture import TracedClient, TracedSession
+from direct_fixture import TracedClient, TracedSession, decided
 from direct_timeout_cases import DIAG_USER, STREAM, TimeoutFixture
 from lineage import parse_exact_token, parse_lsn
 from replication_relay import Relay

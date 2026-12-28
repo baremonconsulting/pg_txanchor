@@ -49,12 +49,12 @@ import psycopg2.extensions
 
 from admission_gate import AdmissionGate
 from audit_overload import audit
-from callers import CALLERS, decided
+from callers import CALLERS
 from capture_boundaries import configure
 from capture_oracle import lsn_text, query, require, value
 from contract_sql import MAX_WAIT_MS
 from direct_authority import Refusal
-from direct_fixture import TracedClient, TracedSession
+from direct_fixture import TracedClient, TracedSession, decided
 from lineage import Observation, parse_lsn
 from request_bounds import Deadline
 

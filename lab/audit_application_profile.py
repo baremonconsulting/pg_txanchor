@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from audit_core import read_findings, write_findings
 from audit_direct_protocol import branch_interval, check_replay_prefix
 from audit_lineage import MissingEvidence, audit_command, check, keyed, rows
 from lineage import ancestry_digest, parse_exact_token
@@ -109,6 +110,12 @@ def verify_write(row):
     else:
         raise RuntimeError(f"{label}: unknown write operation")
     return a
+
+
+def verify_state(row):
+    """The state that the client reported for a write, against its decoded COMMIT."""
+    differs = write_findings(row, [row["commit"]])
+    check(not differs, f"{row['request']}: {differs}")
 
 
 def in_authoritative_history(a, origin_history, authority):
@@ -331,6 +338,8 @@ def audit_group(root, expected, source_hash):
     ], f"{root.name}: application role isolation differs")
     writes = keyed(rows(root, "app-writes"), "request")
     anchors = {request: verify_write(row) for request, row in writes.items()}
+    for row in writes.values():
+        verify_state(row)
     reads = keyed(rows(root, "app-reads"), "case")
     cases = keyed(rows(root, "cases"), "case")
     need(reads.keys() == cases.keys() == expected.keys(), f"{root.name}: required read cases missing or extra")
@@ -350,6 +359,8 @@ def audit_group(root, expected, source_hash):
               f"{case}: required operation or isolation witness differs")
         check(row["token"] == writes[row["request"]]["token"], f"{case}: dependency was not genuinely captured")
         check_known_writes(row, writes)
+        differs = read_findings(dict(row, value=row["rows"]))
+        check(not differs, f"{case}: the result does not follow from its cycle: {differs}")
         check(row["outcome"] == "SATISFIED" or row["rows"] is None, f"{case}: rows escaped on refusal")
         if row["outcome"] == "SATISFIED":
             audit_satisfied(row, writes, anchors, counts, expectation.latest)

@@ -16,8 +16,7 @@ from psycopg2.extensions import TRANSACTION_STATUS_IDLE, TRANSACTION_STATUS_INTR
 
 from application_fixture import ApplicationFixture
 from capture_oracle import Evidence, FLUSH_SQL, LOW_XID, lsn, lsn_text, need_oracle, query, require, value
-from direct_client import _send
-from direct_fixture import REPLAY_BARRIER
+from direct_fixture import REPLAY_BARRIER, decided
 from lineage import parse_exact_token
 from lineage_lab import observe
 from record_verification import record_verified
@@ -65,9 +64,10 @@ def read_case(fixture, writer, reader, case, dependency, key, expected="SATISFIE
     started = time.monotonic_ns()
     with fixture.app_client.open(reader.name) as session:
         session._session.handler = instrument
+        connection = session._session._connection
         if held_transaction:
-            _send(session._session._bound(), "BEGIN READ ONLY")
-        transaction_status = session._session._bound().info.transaction_status
+            query(connection, "BEGIN READ ONLY")
+        transaction_status = connection.info.transaction_status
         require(transaction_status == (TRANSACTION_STATUS_INTRANS if held_transaction else TRANSACTION_STATUS_IDLE),
                 "unexpected initial transaction state")
         result = session.read(dependency, key, isolation=isolation, wait_ms=wait_ms)
@@ -85,7 +85,9 @@ def read_case(fixture, writer, reader, case, dependency, key, expected="SATISFIE
                policy_before=declared.revision, policy_after=after_policy.revision,
                write_cutoff_ns=write_cutoff, write_requests=[item["request"] for item in known], observations=observations,
                record_checks=record_checks, events=trace, timing=timeline_events,
-               started_ns=started, finished_ns=finished, **asdict(result))
+               started_ns=started, finished_ns=finished, outcome=result.outcome, rows=result.rows,
+               revision=result.revision, validity=asdict(result.validity) if result.validity else None,
+               **decided(result))
     fixture.evidence.save("app-reads", row)
     # Without an expected outcome the read is only recorded: its own audit decides what it shows.
     require(expected is None or result.outcome == expected, f"{case}: expected {expected}, got {result.outcome}")
@@ -177,13 +179,13 @@ def concurrent_read(fixture, writer, reader, dependency):
 
             def at_write(session, phase, _details):
                 if phase == "application_write":
-                    status = session._bound().info.transaction_status
+                    status = session._connection.info.transaction_status
                     require(status == TRANSACTION_STATUS_INTRANS, "writer transaction is not active")
                     active.append(dict(active_ns=time.monotonic_ns(), backend=session._identity[2],
                                        status_before=status))
                     ready[index].set()
                     require(snapshot_seen.wait(timeout=20), "no snapshot during active write")
-                    status = session._bound().info.transaction_status
+                    status = session._connection.info.transaction_status
                     require(status == TRANSACTION_STATUS_INTRANS, "writer did not stay in its transaction")
                     active[0].update(gate_released_ns=time.monotonic_ns(), status_after=status)
 

@@ -5,6 +5,7 @@ import hashlib
 from collections import Counter
 from pathlib import Path
 
+from audit_core import read_findings
 from audit_lineage import READ_OUTCOMES, audit_command, check, keyed, required_bytes, rows
 from lineage import parse_exact_token, parse_lsn
 
@@ -126,7 +127,7 @@ def audit_reads(directory, expected, cases):
         trace_cases |= {"T20b", "T28-interleave", "T28-interleave-nested"}
     check(traces.keys() == trace_cases, f"{directory.name}: missing or unexpected protocol traces")
     errors = []
-    false_satisfied = false_diverged = 0
+    false_satisfied = false_diverged = differs = 0
     for row in records:
         case = row["case"]
         anchor = parse_exact_token(row["token"])
@@ -137,6 +138,10 @@ def audit_reads(directory, expected, cases):
             check(row["request"] == anchor.request, f"{case}: observed request does not match the token")
         false_satisfied += row["outcome"] == "SATISFIED" and (want != "SATISFIED" or row["receipt"] != receipt)
         false_diverged += row["outcome"] == "DIVERGED" and want != "DIVERGED"
+        # The cycle decides without the receipt.  A read that only the check of the receipt refused
+        # would have reached a caller that has no such check.  These cases read tokens without their
+        # lineage; the lineage cases read them with it.
+        differs += bool(read_findings(dict(row, value=row["receipt"]), bound=False))
         if (row["outcome"], row["receipt"]) != (want, receipt):
             errors.append(case)
         check((row["expected"], row["expected_receipt"]) == (want, receipt),
@@ -150,7 +155,8 @@ def audit_reads(directory, expected, cases):
                   "cross-request token reached the protocol")
     verdicts = dict(false_satisfied=false_satisfied, false_diverged=false_diverged,
                     eligible_refusals=sum(expected[row["case"]] == "SATISFIED" and row["outcome"] != "SATISFIED"
-                                          for row in records), outcome_mismatches=len(errors))
+                                          for row in records), outcome_mismatches=len(errors),
+                    core_disagreements=differs)
     return records, {case: by_case[case] for case in sorted(cases)}, verdicts
 
 

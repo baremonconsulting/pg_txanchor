@@ -37,6 +37,15 @@ def _jsonable(item):
     return item
 
 
+def decided(result):
+    """What every audit keeps of a result besides its outcome: the reason, the outcome of the cycle
+    before the workload looked at its rows, and what the result says about its deadline and its
+    write."""
+    envelope = result.envelope
+    return dict(reason=envelope.reason, core=envelope.core, in_time=envelope.in_time, binding=envelope.binding,
+                state=envelope.state, warnings=list(envelope.warnings))
+
+
 class TracedSession(DirectSession):
     def __init__(self, *args):
         self.trace = []

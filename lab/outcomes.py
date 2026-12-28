@@ -17,6 +17,7 @@ WRITE_STATES = frozenset({NOT_STARTED, NOT_COMMITTED, UNKNOWN, COMMITTED})
 
 PROVENANCE = "trusted-origin"
 REASON = re.compile(r"(?=.{1,64}\Z)[A-Za-z0-9_]+(?::[A-Za-z0-9_]+)*")
+SQLSTATE = re.compile(r"[0-9A-Z]{5}")
 
 
 def split(outcome):
@@ -45,6 +46,14 @@ def known_refusal(value):
                 (REASON.fullmatch(reason) if reason else value == code)):
             return value
     return "HISTORY_UNKNOWN"
+
+
+def error_reason(sqlstate):
+    """The reason of a result whose statement ended with this SQLSTATE, or with none because its
+    connection was lost.  Only a value that is an SQLSTATE is passed on."""
+    if sqlstate is None:
+        return "CONNECTION_LOST"
+    return sqlstate if isinstance(sqlstate, str) and SQLSTATE.fullmatch(sqlstate) else "SQLSTATE_UNKNOWN"
 
 
 def failed_statement(sqlstate, otherwise):

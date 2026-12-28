@@ -100,6 +100,7 @@ class ApplicationProfileTests(unittest.TestCase):
         backend = sb.Backend()
         facade = self.facade(backend)
         for options, reason in ((dict(isolation="serializable"), "ISOLATION"), (dict(isolation=None), "ISOLATION"),
+                                (dict(isolation=["read committed"]), "ISOLATION"),
                                 (dict(wait_ms=0), "WAIT_LIMIT"), (dict(wait_ms=True), "WAIT_LIMIT")):
             for dependency in (self.dependency(), None):
                 with self.subTest(options=options, dependency=dependency is not None):

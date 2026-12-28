@@ -429,16 +429,17 @@ class ReadCycleTests(CycleTests):
         self.assertEqual(["ERROR"], self.lease.ended)
 
     def test_errors_have_one_table(self):
-        for sqlstate, outcome in ((None, "TOPOLOGY_CHANGED"), ("57P01", "TOPOLOGY_CHANGED"),
-                                  ("08006", "TOPOLOGY_CHANGED"), ("40001", "TOPOLOGY_CHANGED"),
-                                  ("57014", "CANCELLED"), ("42501", "HISTORY_UNKNOWN")):
+        for sqlstate, outcome, reason in ((None, "TOPOLOGY_CHANGED", "CONNECTION_LOST"),
+                                          *((code, "TOPOLOGY_CHANGED", code) for code in ("57P01", "08006", "40001")),
+                                          ("57014", "CANCELLED", "57014"), ("42501", "HISTORY_UNKNOWN", "42501"),
+                                          # No other text of the server becomes a reason.
+                                          ("a text", "HISTORY_UNKNOWN", "SQLSTATE_UNKNOWN")):
             for step in ("observe0", "read", "observe1"):
                 with self.subTest(sqlstate=sqlstate, step=step):
                     self.setUp()
                     self.lease.fail[step] = cycle.StatementFailed(sqlstate)
                     decision = self.run_cycle()
-                    self.assertEqual((outcome, sqlstate or "CONNECTION_LOST", None),
-                                     (decision.outcome, decision.reason, decision.held))
+                    self.assertEqual((outcome, reason, None), (decision.outcome, decision.reason, decision.held))
                     self.assertEqual("read_error", self.events[-1])
 
     def test_a_target_that_moved_away_after_the_read_releases_nothing(self):
@@ -600,7 +601,7 @@ class WriteCycleTests(CycleTests):
 
     def test_errors_before_commit_are_not_committed(self):
         for step in ("begin", "arm", "write", "transaction_id"):
-            for sqlstate, reason in (("23505", "23505"), (None, "CONNECTION_LOST")):
+            for sqlstate, reason in (("23505", "23505"), (None, "CONNECTION_LOST"), ("a text", "SQLSTATE_UNKNOWN")):
                 with self.subTest(step=step, sqlstate=sqlstate):
                     self.setUp()
                     self.lease.fail[step] = cycle.StatementFailed(sqlstate)

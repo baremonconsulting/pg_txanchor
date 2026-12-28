@@ -122,12 +122,14 @@ class OpeningTests(unittest.TestCase):
         for sent, sql in enumerate(OPENING, 1):
             for code, outcome in (("57014", "CANCELLED"), ("57P01", "TOPOLOGY_CHANGED"), (None, "TOPOLOGY_CHANGED"),
                                   ("42501", "UNSUPPORTED"), ("42883", "UNSUPPORTED"), ("3F000", "UNSUPPORTED"),
-                                  ("XX000", "UNSUPPORTED")):
+                                  ("XX000", "UNSUPPORTED"), ("a text", "UNSUPPORTED")):
+                # A code that is none is not passed on as a reason.
+                reason = dict([(None, "CONNECTION_LOST"), ("a text", "SQLSTATE_UNKNOWN")]).get(code, code)
                 with self.subTest(sql=sent, code=code):
                     backend = Backend(answers={sql: sb.sql_error(code)})
                     result = sb.Client(backend).read_once("reader", "dependency", DEPENDENCY, deadline=sb.Deadline(5))
                     self.addCleanup(backend.dispose)
-                    self.assertEqual((outcome, code or "CONNECTION_LOST"), (result.envelope.code, result.reason))
+                    self.assertEqual((outcome, reason), (result.envelope.code, result.reason))
                     self.assertEqual(OPENING[:sent], backend.statements())
                     self.assertTrue(backend.closed)
 

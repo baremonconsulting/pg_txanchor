@@ -17,7 +17,7 @@ from threading import Lock
 import contract_sql
 import negotiation
 from lineage import PG_EPOCH, HistoryError, Observation, Point, parse_history, parse_lsn
-from outcomes import Refusal, split
+from outcomes import Refusal
 from protected_cycle import Designation, RoleAnswer, StatementFailed
 
 
@@ -49,8 +49,7 @@ class VerifiedBackend:
         try:
             return self.transport.send(sql)
         except StatementFailed as failure:
-            outcome = negotiation.error_outcome(failure.sqlstate)
-            raise Refusal(outcome, split(outcome)[1] or failure.reason) from failure
+            raise Refusal(negotiation.error_outcome(failure.sqlstate), failure.reason) from failure
 
     def _negotiate(self):
         """Negotiate the contract on this backend: the result, or a refusal.

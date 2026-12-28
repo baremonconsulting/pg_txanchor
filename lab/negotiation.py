@@ -18,7 +18,7 @@ import re
 from dataclasses import dataclass
 
 from contract_sql import NEGOTIATE_SQL, NEGOTIATION_LIMIT as LIMIT, REPEAT_SQL  # noqa: F401
-from outcomes import Refusal, failed_statement
+from outcomes import Refusal, error_reason, failed_statement
 
 # The contract identifier and the arming mode that this client implements.
 CONTRACT = "txa-physical/1"
@@ -40,7 +40,6 @@ REPEAT = "REPEAT"
 MALFORMED = "UNSUPPORTED:NEGOTIATION_MALFORMED"
 SYSTEM = re.compile(r"0|[1-9][0-9]{0,19}")
 RANDOM = re.compile(r"[0-9a-f]{32}")
-SQLSTATE = re.compile(r"[0-9A-Z]{5}")
 
 
 @dataclass(frozen=True)
@@ -200,9 +199,9 @@ def error_outcome(sqlstate):
     cycle.  Every other error, such as a missing function, schema, privilege
     or library file, is UNSUPPORTED with the SQLSTATE as the reason.
     """
-    if sqlstate is not None and (type(sqlstate) is not str or not SQLSTATE.fullmatch(sqlstate)):
-        return "UNSUPPORTED:SQLSTATE_UNKNOWN"
-    return failed_statement(sqlstate, f"UNSUPPORTED:{sqlstate}")
+    reason = error_reason(sqlstate)
+    unsupported = f"UNSUPPORTED:{reason}"
+    return unsupported if reason == "SQLSTATE_UNKNOWN" else failed_statement(sqlstate, unsupported)
 
 
 def ends_kept_result(reply):

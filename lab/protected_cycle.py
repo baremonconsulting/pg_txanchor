@@ -19,7 +19,9 @@ from lineage import (
     COVERED, Observation, TokenError, ancestry_digest, coverage, eligibility, parse_exact_token, release,
 )
 from negotiation import ends_kept_result
-from outcomes import Refusal, WriteProgress, active_profile, failed_statement, failed_write, known_refusal, split
+from outcomes import (
+    Refusal, WriteProgress, active_profile, error_reason, failed_statement, failed_write, known_refusal, split,
+)
 
 # The refusals of arm and take that the server can give; any other answer is unknown.
 ARM_REASONS = frozenset({
@@ -55,7 +57,7 @@ class StatementFailed(Exception):
 
     @property
     def reason(self):
-        return self.sqlstate or "CONNECTION_LOST"
+        return error_reason(self.sqlstate)
 
 
 @dataclass(frozen=True)

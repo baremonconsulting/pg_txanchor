@@ -5,7 +5,7 @@ import hashlib
 from collections import Counter
 from pathlib import Path
 
-from audit_core import read_findings
+from audit_core import UNTRACED, read_findings
 from audit_lineage import READ_OUTCOMES, audit_command, check, keyed, required_bytes, rows
 from lineage import parse_exact_token, parse_lsn
 
@@ -141,8 +141,12 @@ def audit_reads(directory, expected, cases):
         false_satisfied += row["outcome"] == "SATISFIED" and (want != "SATISFIED" or row["receipt"] != receipt)
         false_diverged += row["outcome"] == "DIVERGED" and want != "DIVERGED"
         # The cycle decides without the receipt.  A read that only the check of the receipt refused
-        # would have reached a caller that has no such check.
-        differs += bool(read_findings(dict(row, value=row["receipt"]), bound=case not in UNBOUND_READS))
+        # would have reached a caller that has no such check.  The thousand reads of G1-C5 are kept
+        # without their steps, so none of them can be a read that no cycle decided.
+        steps, backend = ((UNTRACED, {}) if case == "G1-C5" else
+                          (traces[case]["events"], dict(backend=traces[case]["backend"])))
+        differs += bool(read_findings(dict(row, value=row["receipt"]), steps, bound=case not in UNBOUND_READS,
+                                      **backend))
         if (row["outcome"], row["receipt"]) != (want, receipt):
             errors.append(case)
         check((row["expected"], row["expected_receipt"]) == (want, receipt),

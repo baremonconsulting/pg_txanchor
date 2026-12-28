@@ -90,7 +90,8 @@ class ReadTests(unittest.TestCase):
                 session.handler(session, "wait_finished", dict(status="timeout"))
             outcome = "TIMEOUT" if waits else "SATISFIED"
             return types.SimpleNamespace(outcome=outcome, envelope=types.SimpleNamespace(
-                core=outcome, reason=None, in_time=True, binding="issuing-lineage", state=None, warnings=()))
+                core=outcome, reason=None, in_time=True, binding="issuing-lineage", state=None, warnings=(),
+                incarnation=dict(pid=4242)))
 
         lab.caller = types.SimpleNamespace(
             read=read, returned=lambda result: None if waits else ["r1", "op-r1", 7],
@@ -109,6 +110,7 @@ class ReadTests(unittest.TestCase):
         # What the audit compares: the decision of the cycle, the value and the writer's own row.
         self.assertEqual(("SATISFIED", ["r1", "op-r1", 7], [dict(value=["r1", "op-r1", 7], xid="7")]),
                          (entry["core"], entry["value"], entry["effects"]))
+        self.assertEqual((dict(pid=4242), 4242), (entry["incarnation"], entry["reader_pid"]))
         self.assertEqual([dict(phase="replay")], entry["trace"])
 
     def test_a_read_that_timed_out_is_observed_at_the_timeout(self):

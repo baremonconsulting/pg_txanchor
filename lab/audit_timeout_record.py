@@ -7,8 +7,9 @@ samples, that the outcome is the same with and without diagnostics, and, from th
 server logs, that diagnostics ran only their own read-only statements on their own
 connections and never between a COMMIT and its take.  One run goes through one caller of
 the client, the receipt workload or the application profile; the result of every read has
-to follow from the outcome of the cycle, and the state of every write has to agree with
-what the writer holds (audit_core.py).
+to follow from the outcome of the cycle, which ran on the backend that the run names, and
+the state of every write has to agree with what the writer holds (audit_core.py).  Every
+write of this suite has to be EXACT, so the run keeps no steps of it.
 
 Incomplete evidence or a condition the lab did not hold is BLOCKED; evidence that
 contradicts the contract is FAIL.  An unexpected outcome or record class counts against
@@ -22,7 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import timeout_record
-from audit_core import own_write_findings, read_findings, write_findings
+from audit_core import UNTRACED, own_write_findings, read_findings, write_findings
 
 APPLICATION = "txa28-diagnostics"
 CLIENT_APPLICATION = "txa4-direct"
@@ -240,9 +241,10 @@ class Audit:
 
     def check_core(self, label, run):
         """The result follows from the cycle, and the row that went out is the request's own."""
-        found = read_findings(run) + write_findings(run["write"], run["effects"])
+        found = (read_findings(run, run["trace"], backend=run["reader_pid"]) +
+                 write_findings(run["write"], UNTRACED, run["effects"], state="COMMITTED"))
         if run["outcome"] == "SATISFIED":
-            found += own_write_findings(run, run["effects"], run["xid"])
+            found += own_write_findings(run, run["trace"], run["effects"], run["xid"])
         for code, detail in found:
             self.problem("core", "FAIL", f"{label}: {code}: {detail}")
 

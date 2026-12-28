@@ -128,7 +128,8 @@ class Envelope:
     `profile` is the active profile of the client, qualified or not.  `core` is the outcome of the
     protected cycle before the workload looked at its rows.  `authority` and `validity` name the
     generation and the observation that a SATISFIED or a DIVERGED rests on; no other outcome has them.
-    `binding` says how the caller's token was bound to its issuing lineage."""
+    `binding` says how the caller's token was bound to its issuing lineage, and `incarnation` names
+    the backend that served the request, if a cycle ran."""
     request: object
     code: str
     reason: object
@@ -141,10 +142,11 @@ class Envelope:
     validity: object = field(default=None, repr=False)
     state: object = None
     warnings: tuple = ()
+    incarnation: object = field(default=None, repr=False)
 
     @classmethod
     def of(cls, request, outcome, *, profile, in_time, core, reason=None, binding=None, authority=None,
-           validity=None, state=None, warnings=()):
+           validity=None, state=None, warnings=(), incarnation=None):
         code, inline = split(outcome)
         reason = reason or inline
         if code not in READ_OUTCOMES and code not in WRITE_OUTCOMES:
@@ -157,4 +159,4 @@ class Envelope:
         if decided != (validity is not None) or decided != (authority is not None):
             raise ValueError("SATISFIED and DIVERGED, and only they, name their generation and observation")
         return cls(request, code, reason, profile, PROVENANCE, in_time, core, binding, authority, validity,
-                   state, tuple(warnings))
+                   state, tuple(warnings), incarnation)

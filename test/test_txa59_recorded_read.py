@@ -31,6 +31,10 @@ def token(request):
     return TOKEN.format(ancestry_digest(()), request)
 
 
+# The backend that the cycle had leased, as the client names it and as the evidence keeps it.
+HOME = SimpleNamespace(pid=4242)
+
+
 @dataclass(frozen=True)
 class Answer:
     outcome: str
@@ -41,7 +45,7 @@ class Answer:
     @property
     def envelope(self):
         return SimpleNamespace(reason=None, core=self.outcome, in_time=True, binding="issuing-lineage", state=None,
-                               warnings=())
+                               warnings=(), incarnation=HOME)
 
 
 class Evidence:
@@ -92,8 +96,10 @@ class ReadCaseTests(unittest.TestCase):
     def test_without_an_expectation_a_released_read_is_recorded(self):
         row, evidence = self.read(Answer("SATISFIED", ((7, 1),)), None)
         self.assertEqual((row["outcome"], row["expected"], row["rows"]), ("SATISFIED", None, ((7, 1),)))
-        # The audit compares the outcome with the one that the cycle had before the workload's own check.
+        # The audit compares the outcome with the one that the cycle had before the workload's own check,
+        # and the backend of the cycle with the one that the case saw.
         self.assertEqual((row["core"], row["in_time"], row["binding"]), ("SATISFIED", True, "issuing-lineage"))
+        self.assertEqual((row["incarnation"], row["backend"]), (HOME, 4242))
         self.assertEqual(evidence.saved["app-reads"], [row])
 
     def test_without_an_expectation_a_refusal_is_recorded(self):

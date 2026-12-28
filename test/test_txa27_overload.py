@@ -239,10 +239,15 @@ class PlanTests(unittest.TestCase):
             self.assertLessEqual(arm["delay_ms"] / 1000, arm["budget_s"] - arm["reserve_s"])
 
 
-def envelope(core, state=None):
+def home(pid):
+    """The whole identity of the backend with this process ID."""
+    return dict(system=7, database=5, pid=pid, started_us=81, random="ab" * 16)
+
+
+def envelope(core, pid, state=None):
     """What the client says about a finished request besides its outcome."""
     return types.SimpleNamespace(core=core, reason=None, in_time=True, binding="issuing-lineage", state=state,
-                                 warnings=())
+                                 warnings=(), incarnation=home(pid))
 
 
 class FakeSession:
@@ -257,7 +262,7 @@ class FakeSession:
         self.trace.append(dict(phase="before_commit", request=request, xid=700))
         outcome = self.client.capture_outcome
         return types.SimpleNamespace(outcome=outcome, token=f"TXA2:token-{request}" if outcome == "EXACT" else None,
-                                     lineage="b2", expired=False, envelope=envelope(outcome, "COMMITTED"))
+                                     lineage="b2", expired=False, envelope=envelope(outcome, self.pid, "COMMITTED"))
 
     def protected_read(self, request, token, *, lineage, wait_ms=None):
         self.client.log.append(("read", request, wait_ms, self.client.now()))
@@ -265,7 +270,7 @@ class FakeSession:
         self.client.hold.wait(5)
         self.trace.append(dict(phase="snapshot", receipts={request: [request, "op", 700]}))
         return types.SimpleNamespace(outcome=self.client.read_outcome, receipt=(request, "op", 700),
-                                     envelope=envelope(self.client.read_outcome))
+                                     envelope=envelope(self.client.read_outcome, self.pid))
 
 
 class FakeClient:
@@ -465,10 +470,13 @@ def simulate(arm, repetition=1, caller="receipt"):
                       writer_opened=offset + 0.001, writer_pid=10000 + index, captured=offset + 0.011,
                       capture="EXACT", token=f"TXA2:{name}", xid=1000 + index, writer_closed=offset + 0.012,
                       submitted=offset + 0.013, core=None, end=0x100000 + index * 0x100,
-                      write=dict(core="EXACT", state="COMMITTED", reason=None, in_time=True, binding="issuing-lineage"))
+                      write=dict(core="EXACT", state="COMMITTED", reason=None, in_time=True,
+                                 binding="issuing-lineage", incarnation=home(10000 + index)))
         row, record["snapshot"] = own_row(caller, name, index, record["xid"])
         record["effects"] = [dict(value=row, xid=str(record["xid"]))]
         record["write_trace"] = [dict(phase="before_commit", t=offset + 0.010, request=name, xid=record["xid"]),
+                                 *(dict(phase=step, t=offset + 0.0105, request=name, xid=record["xid"])
+                                   for step in ("committed", "before_take")),
                                  dict(phase="captured", t=offset + 0.011, request=name, token=record["token"],
                                       xid=record["xid"])]
         visible = record["captured"] + 0.002
@@ -492,7 +500,8 @@ def simulate(arm, repetition=1, caller="receipt"):
             record.update(outcome="BUDGET_EXHAUSTED", finished=decided, left=decided + 0.0001)
         else:
             observation = dict(completed="0/0", completed_tli=1, started="0/0", started_tli=1,
-                               backend=20000 + record["index"], recovery=True, endpoint="reader")
+                               backend=20000 + record["index"], recovery=True, endpoint="reader",
+                               incarnation=home(20000 + record["index"]))
             record.update(wait_ms=wait_ms, reader_pid=20000 + record["index"], opened=decided + 0.002)
             trace = [dict(phase="replay", t=decided + 0.003, stage="initial", observation=observation)]
             start = decided + 0.004
@@ -513,6 +522,7 @@ def simulate(arm, repetition=1, caller="receipt"):
                 slow = 0.25 if record["index"] % 2 == 0 else 0.001
                 record.update(outcome="TIMEOUT", value=None, released=finish + slow)
             record.update(core=record["outcome"], reason=None, in_time=True, binding="issuing-lineage",
+                          incarnation=home(record["reader_pid"]),
                           finished=record["released"], closed=record["released"] + 0.001,
                           left=record["released"] + 0.0015, read_trace=trace)
         record["queued_s"] = round(decided - record["submitted"], 6)
@@ -664,6 +674,39 @@ class AuditTests(unittest.TestCase):
         evidence = simulate(TINY)
         del self.records(evidence, "TIMEOUT")[0]["core"]
         self.assert_finds(evidence, "no-decision", "check_core")
+
+    def test_a_refused_read_that_hides_the_decision_of_its_cycle(self):
+        evidence = simulate(TINY)
+        next(r for r in self.records(evidence, "TIMEOUT") if "reader_pid" in r).update(
+            core=None, binding=None, incarnation=None)
+        self.assert_finds(evidence, "no-decision", "check_core")
+
+    def test_a_read_in_an_open_session_without_its_steps(self):
+        for outcome in ("SATISFIED", "TIMEOUT"):
+            evidence = simulate(TINY)
+            del next(r for r in self.records(evidence, outcome) if "reader_pid" in r)["read_trace"]
+            self.assert_finds(evidence, "no-trace", "check_core")
+
+    def test_a_result_of_another_backend_than_the_one_that_the_suite_saw(self):
+        for change in (lambda r: r["write"].update(incarnation=home(r["writer_pid"] + 1)),
+                       lambda r: r.update(incarnation=home(r["reader_pid"] + 1))):
+            evidence = simulate(TINY)
+            change(next(r for r in self.records(evidence, "TIMEOUT") if "reader_pid" in r))
+            self.assert_finds(evidence, "other-backend", "check_core")
+
+    def test_a_write_state_that_its_own_steps_contradict(self):
+        evidence = simulate(TINY)
+        record = self.records(evidence, "SATISFIED")[0]
+        record.update(outcome="NO_TOKEN", capture="COMMIT_UNKNOWN", token=None)
+        record["write"].update(core="COMMIT_UNKNOWN", state="NOT_COMMITTED", reason="CONNECTION_LOST")
+        self.assert_finds(evidence, "state-differs", "check_core")
+
+    def test_a_write_in_an_open_session_without_a_result(self):
+        evidence = simulate(TINY)
+        record = self.records(evidence, "TIMEOUT")[0]
+        del record["write"]
+        record["effects"] = []
+        self.assert_finds(evidence, "no-state", "check_core")
 
     def test_a_write_state_that_the_writer_contradicts(self):
         evidence = simulate(TINY)

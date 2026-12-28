@@ -344,7 +344,7 @@ def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys
     committed = write["commit"]["observed"]
     answered, events, waiting = read["outcome"], read["events"], read["wait_ms"] is not None
     # What the protected cycle decided.  A read that was refused before its cycle has that refusal only,
-    # and the recorded runs knew no other outcome than the final one.
+    # and the sensitivity run knew no other outcome than the final one.
     outcome = read["core"] or answered if judged else answered
     need(read["token"] == write["token"] and read["key"] == entry["key"] and
          read["isolation"] == entry["isolation"] and waiting == entry["wait"] and
@@ -491,7 +491,8 @@ def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys
                                              presented == current["document"]["lineage"].get(timeline)),
                   f"{case}: the traced comparison differs from the declared and the presented incarnation")
             if judged:
-                differs = [code for code, _ in read_findings(dict(read, value=returned))]
+                differs = [code for code, _ in read_findings(dict(read, value=returned), events,
+                                                             backend=read["backend"])]
                 # The cycle releases a limitation witness, and the receipt client misses its receipt.
                 expected = ["workload-refusal"] if entry["kind"] == "witness" and answered != outcome else []
                 check(differs == expected, f"{case}: {answered} does not follow from {outcome} of the cycle: {differs}")
@@ -631,7 +632,7 @@ def summary(run, source_hash, groups, gaps, inconsistencies):
         binaries=[dict(postgres_sha256=postgres, extension_sha256=extension) for postgres, extension in binaries],
         reads=len(counted), satisfied=sum(row["outcome"] == "SATISFIED" for row in counted),
         refused=sum(row["outcome"] != "SATISFIED" for row in counted),
-        callers={name: caller(name) for name in run.get("callers", [APPLICATION])},
+        callers={name: caller(name) for name in dict.fromkeys(group["caller"] for group in groups)},
         false_satisfied=len(false(counted, "false SATISFIED")), false_diverged=len(false(counted, "false DIVERGED")),
         eligible_refusals=len(eligible), not_as_required=len(unrequired),
         # Every family with what its reads answered; a limitation witness is listed here and judged nowhere.
@@ -662,9 +663,11 @@ def audit(root, source_manifest):
     source_hash = hashlib.sha256(source_manifest.read_bytes()).hexdigest()
     run = read_json(root / "result.json")
     step, seeds = run["step"], run["seeds"]
-    # The recorded runs of the client that had no shared cycle name no caller.  The application profile
-    # read everything in them, and their evidence does not say what the cycle decided.
-    judged, callers = "callers" in run, run.get("callers", [APPLICATION])
+    # The recorded run of the sensitivity step is of the client that had no shared cycle.  It names no
+    # caller, the application profile read everything in it, and it does not say what the cycle decided.
+    judged = step == QUALIFICATION
+    need(not judged or "callers" in run, "the run names no caller of the protected cycle")
+    callers = run["callers"] if judged else [APPLICATION]
     order = [(caller, seed, group) for caller in callers for seed in seeds for group in GROUPS.get(step, ())]
     need(run["result"] == "COMPLETE" and run["source_manifest_sha256"] == source_hash and order and
          len(set(order)) == len(order) and

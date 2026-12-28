@@ -13,8 +13,9 @@ here:
   its snapshot held, that is the one row which the writer holds for the request's own write,
   written by the transaction of the capture, the writer has the COMMIT record of that
   transaction, and the release observation came from the standby;
-- the result of every read follows from the outcome of the cycle: a read that only the
-  workload's own check refused is a finding (audit_core.py);
+- the result of every read and of every write follows from the outcome of the cycle, which ran
+  on the one backend that the record names: a read that only the workload's own check refused is
+  a finding (audit_core.py), and a result that was in time returned by its deadline;
 - each capture reports the state of its write and never guesses it: EXACT when the
   server's WARNING shows that a cancel ended COMMIT's wait for the synchronous standby,
   TIMEOUT only when COMMIT was never sent and nothing committed, COMMIT_UNKNOWN when
@@ -33,7 +34,7 @@ import argparse
 import json
 from pathlib import Path
 
-from audit_core import own_write_findings, read_findings, write_findings
+from audit_core import own_write_findings, read_findings, timing_findings, write_findings
 
 CALLERS = ("receipt", "application")
 HARD_GRACE_S = 1.0       # the client shuts the socket down this long after the deadline
@@ -41,6 +42,7 @@ RETURN_SLACK_S = 0.25    # scheduling slack on top of that bound
 GRACE_EARLY_S = 0.05     # a return through the socket shutdown comes no sooner than this before it
 DEADLINE_SLACK_S = 0.01  # the deadline starts with the case
 CHARGE_SLACK_MS = 5      # the WAIT asks for the time left before the reserve
+CLOCK_SLACK_S = 0.05     # between the client's last look at its clock and the driver's
 CANCEL_WARNING = "canceling wait for synchronous replication due to user request"
 
 PLAN = {
@@ -76,6 +78,8 @@ PLAN = {
         capture="EXACT", expired=False, read="TIMEOUT", control=None),
 }
 WRITTEN = ("a-commit-cancelled", "c-connection-lost", "d-network-held")
+# The state that each capture has to report.  The one that is TIMEOUT had sent its write.
+STATES = {"EXACT": "COMMITTED", "COMMIT_UNKNOWN": "UNKNOWN", "TIMEOUT": "NOT_COMMITTED"}
 
 
 def read_jsonl(path):
@@ -150,11 +154,18 @@ class Run:
             if got != self.plan[part]:
                 self.find("outcome", f"{part} {got}, planned {self.plan[part]}")
             if got is not None:
-                for code, detail in read_findings(entry):
+                for code, detail in read_findings(entry, entry["trace"], backend=entry["pid"]):
                     self.find(code, f"{part}: {detail}")
         if capture.get("outcome") is not None:
-            for code, detail in write_findings(capture, self.run["server"]["effects"] or []):
+            for code, detail in write_findings(capture, capture["trace"], self.run["server"]["effects"] or [],
+                                               state=STATES[self.plan["capture"]], backend=capture["pid"]):
                 self.find(code, f"capture: {detail}")
+        for part in ("capture", "read", "control"):
+            entry = self.run.get(part)
+            if entry and entry.get("finished") is not None:
+                for code, detail in timing_findings(entry, entry["finished"], entry.get(
+                        "deadline_at", self.run["deadline_at"]), CLOCK_SLACK_S):
+                    self.find(code, f"{part}: {detail}")
 
     # --- zero false SATISFIED --------------------------------------------------------------
     def check_satisfied(self):
@@ -168,7 +179,7 @@ class Run:
             if entry["finished"] > entry["deadline_at"]:
                 self.find("satisfied-after-deadline", f"{part} released {entry['finished'] - entry['deadline_at']:.3f} s "
                                                       f"after its deadline")
-            for code, detail in own_write_findings(dict(entry, request=request),
+            for code, detail in own_write_findings(dict(entry, request=request), entry["trace"],
                                                    self.run["server"]["effects"] or [], xid):
                 self.find(code, f"{part}: {detail}")
             if self.run["server"].get("commit") is None:

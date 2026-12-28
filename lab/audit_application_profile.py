@@ -117,7 +117,7 @@ def verify_write(row, *, receipt=False):
 
 def verify_state(row):
     """The state that the client reported for a write, against its decoded COMMIT."""
-    differs = write_findings(row, [row["commit"]])
+    differs = write_findings(row, row["trace"], [row["commit"]], backend=row["backend"])
     check(not differs, f"{row['request']}: {differs}")
 
 
@@ -362,7 +362,7 @@ def audit_group(root, expected, source_hash):
               f"{case}: required operation or isolation witness differs")
         check(row["token"] == writes[row["request"]]["token"], f"{case}: dependency was not genuinely captured")
         check_known_writes(row, writes)
-        differs = read_findings(dict(row, value=row["rows"]))
+        differs = read_findings(dict(row, value=row["rows"]), row["events"], backend=row["backend"])
         check(not differs, f"{case}: the result does not follow from its cycle: {differs}")
         check(row["outcome"] == "SATISFIED" or row["rows"] is None, f"{case}: rows escaped on refusal")
         if row["outcome"] == "SATISFIED":

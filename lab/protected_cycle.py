@@ -179,24 +179,27 @@ class Lease(Protocol):
 class ReadDecision:
     """The outcome of a read cycle.  `held` is set only with SATISFIED.
 
-    `revision` is the generation that the cycle was bound to and `observation` its last one,
-    whatever the outcome."""
+    `revision` is the generation that the cycle was bound to, `observation` its last one and
+    `incarnation` its leased backend, whatever the outcome."""
     outcome: str
     reason: object = None
     held: object = None
     revision: object = None
     observation: Observation | None = None
+    incarnation: object = None
 
 
 @dataclass(frozen=True)
 class WriteDecision:
-    """The outcome of a write cycle, its write state, and the token of a dependency if there is one."""
+    """The outcome of a write cycle, its write state, the token of a dependency if there is one, and
+    the leased backend."""
     outcome: str
     state: str
     reason: object = None
     token: str | None = None
     lineage: str | None = None
     warnings: tuple = ()
+    incarnation: object = None
 
 
 def _silent(name, **details):
@@ -287,7 +290,8 @@ def read_cycle(lease, operation, anchor, *, lineage, wait_ms=None, phase=_silent
             raise Refusal("HISTORY_UNKNOWN", "UNKNOWN_ANSWER")
 
     def decision(outcome, reason=None, held=None):
-        return ReadDecision(outcome, reason, held, designation.revision if designation else None, last)
+        return ReadDecision(outcome, reason, held, designation.revision if designation else None, last,
+                            lease.incarnation)
 
     try:
         if lineage is not UNBOUND and (not isinstance(lineage, str) or not lineage):
@@ -506,7 +510,8 @@ def write_cycle(lease, operation, request, *, report=False, require_lineage=Fals
         anchor = _deliver(lease, progress, designation.authority, request, xid, sequence, phase)
         _unchanged(lease, designation)
         phase("captured", request=request, token=anchor.token, xid=anchor.xid)
-        return WriteDecision("EXACT", progress.state, token=anchor.token, lineage=lineage, warnings=warnings)
+        return WriteDecision("EXACT", progress.state, token=anchor.token, lineage=lineage, warnings=warnings,
+                             incarnation=lease.incarnation)
     except Refusal as failure:
         refusal, reason = failure.outcome, failure.reason
     except StatementFailed as failure:
@@ -522,4 +527,4 @@ def write_cycle(lease, operation, request, *, report=False, require_lineage=Fals
         lease.invalidate("ERROR")
     outcome = failed_write(progress.state, refusal)
     return WriteDecision(outcome, progress.state, reason or (refusal if refusal != outcome else None),
-                         warnings=warnings)
+                         warnings=warnings, incarnation=lease.incarnation)

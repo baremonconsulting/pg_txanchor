@@ -106,6 +106,18 @@ class EnvelopeTests(unittest.TestCase):
         self.assertEqual(exact_token("request"), caller.token(result))
 
     @both
+    def test_a_result_names_the_backend_that_served_it(self, caller):
+        """Whatever the outcome.  Without a cycle no backend served the request."""
+        for writer, validations in ((False, [sb.COVERED]), (False, [sb.BEHIND]), (True, [sb.COVERED])):
+            session, _ = opened(self, Backend(writer=writer, validations=validations))
+            call = caller.write if writer else caller.read
+            result = call(session)
+            self.assertIsNotNone(session._backend.incarnation)
+            self.assertEqual(session._backend.incarnation, result.envelope.incarnation)
+            with session._backend.lease(Deadline(5)):
+                self.assertIsNone(call(session).envelope.incarnation)
+
+    @both
     def test_a_write_with_an_answer_of_the_workload_that_is_not_its_own(self, caller):
         for answer in (None, ("UNAVAILABLE:REQUEST_MISMATCH", 0, 0), (0, 0, 0), ("text with spaces: x", 1, 1)):
             backend = Backend(writer=True)

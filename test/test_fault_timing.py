@@ -94,12 +94,14 @@ class IndependentWitnessTests(unittest.TestCase):
 class CycleTests(unittest.TestCase):
     """What the audit asks of a result besides its outcome."""
 
+    HOME = dict(system=7, database=5, pid=4242, started_us=81, random="ab" * 16)
+
     def read(self, **changes):
         results, row = Results(), dict(outcome="HISTORY_UNKNOWN", core="HISTORY_UNKNOWN", reason=None, in_time=True,
-                                       binding="issuing-lineage", receipt=None)
+                                       binding="issuing-lineage", receipt=None, incarnation=self.HOME)
         row.update(changes)
         results.compare("sibling", row["outcome"], equal_fork_oracle(row["outcome"]), "SATISFIED", lost="sibling")
-        results.follows("sibling", row, row["receipt"])
+        results.follows("sibling", row, row["receipt"], [dict(phase="issuing_lineage")], 4242)
         return results.summary()
 
     def test_a_refusal_of_the_cycle_passes(self):
@@ -117,10 +119,27 @@ class CycleTests(unittest.TestCase):
     def test_a_read_of_a_token_without_its_lineage_fails(self):
         self.assertEqual("unbound-read", self.read(binding="none")["disagreements"][0]["finding"])
 
-    def written(self, state, wanted, rows, outcome="COMMIT_UNKNOWN", token=None):
+    def test_a_refusal_without_the_decision_of_its_cycle_or_of_another_backend_fails(self):
+        for changes, finding in ((dict(core=None, binding=None, incarnation=None), "no-decision"),
+                                 (dict(incarnation=dict(self.HOME, random=None)), "no-incarnation"),
+                                 (dict(incarnation=dict(self.HOME, pid=4243)), "other-backend")):
+            with self.subTest(finding=finding):
+                self.assertEqual(finding, self.read(**changes)["disagreements"][0]["finding"])
+
+    def written(self, state, wanted, rows, outcome="COMMIT_UNKNOWN", token=None, **changes):
         results = Results()
-        results.wrote("during", dict(outcome=outcome, state=state, token=token), wanted, rows)
+        reached = dict(NOT_COMMITTED=1, UNKNOWN=2, COMMITTED=3)[wanted]
+        steps = [dict(phase=name) for name in ("before_write", "before_commit", "committed")[:reached]]
+        results.wrote("during", dict(dict(outcome=outcome, core=outcome, state=state, token=token, reason="WHY",
+                                          in_time=True, incarnation=self.HOME), **changes), wanted, rows, steps, 4242)
         return [found["finding"] for found in results.disagreements]
+
+    def test_a_refused_write_says_why_and_where(self):
+        for changes, finding in ((dict(reason=None), "no-reason"), (dict(core=None), "no-decision"),
+                                 (dict(incarnation=None), "no-incarnation")):
+            with self.subTest(finding=finding):
+                self.assertEqual([finding], self.written("NOT_COMMITTED", "NOT_COMMITTED", [],
+                                                         outcome="WRITE_FAILED", **changes))
 
     def test_a_write_reports_the_state_of_its_last_completed_step(self):
         row = [["r1", "op-r1", "700"]]

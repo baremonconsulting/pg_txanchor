@@ -7,7 +7,7 @@ regenerates every arrival schedule from its seed, replays the admission gate's e
 and compares the client's records with the servers' own samples, with the COMMIT records
 found by pg_walinspect on the writer, with the rows that the writer holds for each request and
 with the server logs.  The result of every read has to follow from the outcome of the cycle, and
-the state of every write has to agree with the writer (audit_core.py).
+the state of every write has to agree with its steps and with the writer (audit_core.py).
 
 Every arm is checked by every check.  A bounded arm passes only without findings.  A
 control arm must produce findings of exactly the codes listed in CONTROL_FAILURES, at
@@ -33,7 +33,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from audit_core import own_write_findings, read_findings, write_findings
+from audit_core import own_write_findings, read_findings, timing_findings, write_findings
 
 CALLERS = ("receipt", "application")
 LINGER_S = 0.5          # a backend may outlive its client's close by this much
@@ -383,9 +383,8 @@ class Arm:
                 continue
             name = record["request"]
             snapshot = phase(record, "snapshot") or phase(record, "application_snapshot")
-            unlike = own_write_findings(dict(record, trace=record.get("read_trace")), record.get("effects") or [],
-                                        record.get("xid"))
-            for code, detail in unlike:
+            for code, detail in own_write_findings(record, record.get("read_trace"), record.get("effects") or [],
+                                                   record.get("xid")):
                 self.find(code, f"{name}: {detail}")
             if snapshot is None:
                 continue
@@ -406,18 +405,26 @@ class Arm:
                                              f"on timeline {observation.get('completed_tli')}")
 
     def check_core(self):
-        """The result follows from the cycle, and the state of the write from the writer."""
+        """The result follows from the cycle, and the state of the write from its steps and the writer."""
         for record in self.requests:
-            effects = record.get("effects") or []
+            found, effects = [], record.get("effects") or []
             if "write" in record:
-                for code, detail in write_findings(dict(record["write"], outcome=record["capture"],
-                                                        token=record["token"]), effects):
-                    self.find(code, f"{record['request']}: {detail}")
-            elif effects:
-                self.find("state-untrue", f"{record['request']}: a write without a result left {len(effects)} rows")
+                write = dict(record["write"], outcome=record["capture"], token=record["token"])
+                found += write_findings(write, record.get("write_trace"), effects, backend=record["writer_pid"])
+                if self.deadline:
+                    found += timing_findings(write, record["captured"], record["deadline_at"], BUDGET_SLACK_S)
+            elif "writer_pid" in record:
+                found.append(("no-state", "a write in an open session has no result"))
+            if "write" not in record and effects:
+                found.append(("state-untrue", f"a write without a result left {len(effects)} rows"))
             if "submitted" in record and record["outcome"] is not None:
-                for code, detail in read_findings(record):
-                    self.find(code, f"{record['request']}: {detail}")
+                # Without a session there was no cycle, and so no steps.
+                steps = record.get("read_trace") if "reader_pid" in record else []
+                found += read_findings(record, steps, backend=record.get("reader_pid"))
+                if self.deadline:
+                    found += timing_findings(record, record["finished"], record["deadline_at"], BUDGET_SLACK_S)
+            for code, detail in found:
+                self.find(code, f"{record['request']}: {detail}")
 
     # --- C8: outcomes ----------------------------------------------------------------------
     def check_outcomes(self):

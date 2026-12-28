@@ -5,9 +5,10 @@ dependency, names the check that refused a read and reports a SATISFIED read who
 does not hold the commit.  These tests need no server: the evidence of a run is generated
 by following the seeded schedule on a small model of the writers and their standbys.
 
-The evidence has the form of the recorded runs, which name no caller, or that of a run through
-the callers of the shared cycle (TXA-61).  test_txa61_lineage_callers.py runs the tests of the
-qualification on the second form as well.
+The evidence of the sensitivity step has the form of its recorded run, which names no caller.
+That of the qualification names the callers of the shared cycle (TXA-61) and says what the cycle
+decided.  The tests of the qualification run here for the application profile, and in
+test_txa61_lineage_callers.py for the receipt client as well.
 """
 
 import contextlib
@@ -34,7 +35,11 @@ from lineage import Authority, History, ancestry_digest, parse_exact_token
 SYSTEM, DATABASE = 7400000000000000059, 5
 SEGMENT = 1 << 20
 LOW = 0xFFFFFFFF
-READER_BACKEND, OBSERVER_BACKEND = 4242, 99
+READER_BACKEND, OBSERVER_BACKEND, WRITER_BACKEND = 4242, 99, 7
+
+
+def incarnation(pid):
+    return dict(system=SYSTEM, database=DATABASE, pid=pid, started_us=81, random="ab" * 16)
 
 
 def lsn_text(value):
@@ -82,7 +87,8 @@ def seen(entry, history, end, *, backend=READER_BACKEND):
     endpoint = entry["reader"] if backend == READER_BACKEND else 27003
     return dict(endpoint=endpoint, system=SYSTEM, database=DATABASE, history=history,
                 completed=dict(end=end, tli=history["tli"]), started=dict(end=end, tli=history["tli"]),
-                receiver_tli=history["tli"], recovery=True, backend=backend, unsupported=False)
+                receiver_tli=history["tli"], recovery=True, backend=backend, unsupported=False,
+                incarnation=incarnation(backend) if backend == READER_BACKEND else None)
 
 
 def observed(entry, history, stage, end, local="COVERED"):
@@ -235,11 +241,15 @@ class Group:
         self.writes[request] = dict(
             request=request, token=token, key=key, operation=entry["operation"], value=entry["value"],
             before=before, after=cluster.row(key), returned=[key, entry["value"], "(0,1)"], relation=16400,
-            writer=writer, backend=7, origin=cluster.history(), system=SYSTEM, database=DATABASE,
+            writer=writer, backend=WRITER_BACKEND, origin=cluster.history(), system=SYSTEM, database=DATABASE,
             commit=dict(outcome="VERIFIED", observed=dict(record), differences=[], sqlstate=None),
             heap=[dict(operation=entry["operation"], ctid="(0,1)", start=heap_start, end=start, xid=xid)],
             begun_ns=begun, captured_ns=self.now(), observed_ns=self.now(),
-            **(dict(outcome="EXACT", state="COMMITTED") if self.judged else {}))
+            **(dict(outcome="EXACT", core="EXACT", state="COMMITTED", reason=None, in_time=True,
+                    binding="issuing-lineage", warnings=[], incarnation=incarnation(WRITER_BACKEND),
+                    trace=[dict(phase=name) for name in ("before_arm", "before_write", "before_commit",
+                                                         "committed", "before_take", "captured")])
+               if self.judged else {}))
         self.save("app-writes", self.writes[request])
         # The capture binds the dependency to the incarnation that the declaration in force supplies.
         self.issued[request] = self.declared["document"].get("lineage", {}).get(str(cluster.timeline))
@@ -372,6 +382,7 @@ class Group:
             began = not unopened and (presented is not None or self.receipt)
             cycle = dict(core=outcome if began else None, in_time=None if unopened else True, state=None, warnings=[],
                          binding="issuing-lineage" if began and presented is not None else None,
+                         incarnation=incarnation(READER_BACKEND) if began else None,
                          reason=None if answered == outcome else "RECEIPT_MISMATCH")
         self.save("app-reads", dict(dict(
             case=entry["case"], token=write["token"], request=entry["request"], key=entry["key"], expected=None,
@@ -1139,8 +1150,8 @@ REVISION = [64768, 131, 640, 1, 1, "ab" * 32]
 
 
 class Qualified(unittest.TestCase):
-    # The callers of the audited run.  The recorded runs name none.
-    callers = None
+    # The callers of the audited run.
+    callers = (APPLICATION,)
 
     @classmethod
     def qualified(cls, **options):

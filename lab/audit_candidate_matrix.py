@@ -173,7 +173,7 @@ def candidate_seed(path, summary):
             verdicts["outcome_mismatches"] += mismatch
             # The SQL driver of the scenarios captured these tokens, and it binds them to no lineage.
             verdicts["core_disagreements"] += bool(
-                read_findings(dict(observed, outcome=actual, value=receipt), bound=False))
+                read_findings(dict(observed, outcome=actual, value=receipt), observed["trace"], bound=False))
             if refused_route:
                 route_refusals[name] += actual == "AUTHORITY_UNKNOWN" and receipt is None
             if mismatch:

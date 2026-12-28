@@ -191,14 +191,20 @@ class SharedCoreFixture(ApplicationFixture):
             yield connection
 
     @contextmanager
-    def recorded(self, kind, **row):
-        """Keep one row, with the part of every server log that was written meanwhile."""
+    def logged(self, row, name):
+        """Keep where in every server log the entries are that were written meanwhile."""
         def sizes():
-            return {name: (self.evidence.path / f"{name}.log").stat().st_size for name in self.running}
+            return {node: (self.evidence.path / f"{node}.log").stat().st_size for node in self.running}
 
         before = sizes()
-        yield row
-        row["logs"] = {name: [before.get(name, 0), size] for name, size in sizes().items()}
+        yield
+        row[name] = {node: [before.get(node, 0), size] for node, size in sizes().items()}
+
+    @contextmanager
+    def recorded(self, kind, **row):
+        """Keep one row, with the part of every server log that belongs to it."""
+        with self.logged(row, "logs"):
+            yield row
         self.evidence.save(kind, row)
 
     def reload(self, node, **options):
@@ -272,7 +278,9 @@ class Sessions:
                 if during is not None:
                     during(session, row, after)
                 begun = time.monotonic()
-                result = caller.capture(session, request, **options)
+                # The statements of the cycle, apart from those of the other client before and after it.
+                with self.fixture.logged(row, "cycle"):
+                    result = caller.capture(session, request, **options)
                 row.update(recorded(result), token=caller.token(result), seconds=time.monotonic() - begun,
                            lineage=caller.lineage(result), trace=list(session.trace))
 

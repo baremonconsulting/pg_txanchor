@@ -581,7 +581,8 @@ class DirectClient:
             request, outcome, profile=self.profile, reason=reason, in_time=in_time,
             core=decision.outcome if decision else None, binding=binding,
             authority=decision.revision if named else None,
-            validity=Validity(seen.endpoint, seen.incarnation, seen.completed, seen.started) if named else None))
+            validity=Validity(seen.endpoint, seen.incarnation, seen.completed, seen.started) if named else None,
+            incarnation=decision.incarnation if decision else None))
 
     def write_result(self, request, outcome, reason=None, *, in_time, decision=None):
         """The Completed write with its state and envelope."""
@@ -589,7 +590,7 @@ class DirectClient:
             request, outcome, profile=self.profile, reason=reason, in_time=in_time,
             core=decision.outcome if decision else None, state=decision.state if decision else NOT_STARTED,
             binding="issuing-lineage" if decision and decision.lineage else None,
-            warnings=decision.warnings if decision else ()))
+            warnings=decision.warnings if decision else (), incarnation=decision.incarnation if decision else None))
 
     def _completed(self, side, outcome, held, decision, envelope):
         # In a forked process another thread may have held the lock of the counters.

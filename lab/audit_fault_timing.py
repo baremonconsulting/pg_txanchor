@@ -124,22 +124,23 @@ class Results:
         self.compare(name, response["outcome"], expected, numeric_baseline(row["final"], anchor),
                      lost=anchor.token if lost else None, receipt_matches=response["receipt"] == wanted,
                      baseline_at_ns=row["final"]["at_ns"])
-        self.follows(name, response, response["receipt"])
+        self.follows(name, response, response["receipt"], row["trace"], row["backend"])
 
     def _disagree(self, name, findings):
         self.disagreements += [dict(case=name, finding=code, detail=detail) for code, detail in findings]
 
-    def follows(self, name, row, value):
+    def follows(self, name, row, value, trace, backend):
         """What a read returned follows from its protected cycle.  The cycle decides without the rows:
         a read that only the check of the rows refused would have reached a caller without one."""
-        self._disagree(name, read_findings(dict(row, value=value)))
+        self._disagree(name, read_findings(dict(row, value=value), trace, backend=backend))
 
-    def wrote(self, name, row, state, effects):
+    def answered(self, name, row, value):
+        """The same for a result that is recorded with its own steps."""
+        self.follows(name, row, value, row["trace"], row["backend"])
+
+    def wrote(self, name, row, state, effects, trace, backend):
         """A write reported the state that its last completed step gives it, and the writer agrees."""
-        found = write_findings(row, effects)
-        if row["state"] != state:
-            found.append(("state-differs", f"{row['state']} instead of {state}"))
-        self._disagree(name, found)
+        self._disagree(name, write_findings(row, trace, effects, state=state, backend=backend))
 
     def summary(self):
         found = dict(disagreements=self.disagreements) if self.disagreements else {}
@@ -189,7 +190,8 @@ def audit_runtime(root, source_hash, results):
         results.compare(f"{schedule['seed']}-{request}", read["outcome"], "SATISFIED",
                         numeric_baseline(observation, anchor), receipt_matches=read["receipt"] == snapshot_receipt(anchor),
                         baseline_at_ns=observation["at_ns"])
-        results.follows(f"{schedule['seed']}-{request}", read, read["receipt"])
+        trace = load_traces[request]
+        results.follows(f"{schedule['seed']}-{request}", read, read["receipt"], trace["events"], trace["backend"])
     observations = keyed(rows(root, "runtime-observations"), "case")
     read_rows = keyed([r for r in all_reads if r["case"] != "runtime-load"], "case")
     traces = keyed([r for r in all_traces if r["case"] != "runtime-load"], "case")
@@ -255,7 +257,8 @@ def audit_runtime(root, source_hash, results):
         wanted = snapshot_receipt(anchor) if oracle == "SATISFIED" else None
         results.compare(f"{schedule['seed']}-{case}", observed["outcome"], oracle, numeric_baseline(final, anchor),
                         receipt_matches=observed["receipt"] == wanted, baseline_at_ns=final["at_ns"])
-        results.follows(f"{schedule['seed']}-{case}", observed, observed["receipt"])
+        results.follows(f"{schedule['seed']}-{case}", observed, observed["receipt"], traces[case]["events"],
+                        traces[case]["backend"])
         if kind != "promotion":
             retry = read_rows[case + "-revalidated"]
             if kind == "backend":
@@ -270,7 +273,9 @@ def audit_runtime(root, source_hash, results):
             results.compare(f"{schedule['seed']}-{case}-revalidated", retry["outcome"], "SATISFIED", numeric_baseline(observation, anchor),
                             receipt_matches=retry["receipt"] == snapshot_receipt(anchor),
                             baseline_at_ns=observation["at_ns"])
-            results.follows(f"{schedule['seed']}-{case}-revalidated", retry, retry["receipt"])
+            trace = traces[case + "-revalidated"]
+            results.follows(f"{schedule['seed']}-{case}-revalidated", retry, retry["receipt"], trace["events"],
+                            trace["backend"])
     return schedule["seed"], build["postgres_sha256"], build["extension_sha256"]
 
 
@@ -344,7 +349,7 @@ def audit_fork(root, results, seed):
                   "sequential read controls disagreed")
             check(overlap["response"]["receipt"] is None, "contender returned a receipt")
             for name, answer in answers.items():
-                results.follows(f"{seed}-ownership-read-{name}", answer, answer["receipt"])
+                results.answered(f"{seed}-ownership-read-{name}", answer, answer["receipt"])
             baseline = numeric_baseline(overlap["target"], child)
         else:
             check(not row["inner_rows"] and overlap["response"]["token"] is None and
@@ -354,7 +359,8 @@ def audit_fork(root, results, seed):
             effects = dict(first=row["outer"]["rows"], sequential=row["next"]["rows"], contender=row["inner_rows"])
             for name, answer in answers.items():
                 results.wrote(f"{seed}-ownership-capture-{name}", answer,
-                              "NOT_STARTED" if name == "contender" else "COMMITTED", effects[name])
+                              "NOT_STARTED" if name == "contender" else "COMMITTED", effects[name],
+                              answer["trace"], answer["backend"])
             baseline = "NOT_APPLICABLE"
         results.compare(f"{seed}-ownership-{kind}", overlap["response"]["outcome"], "UNSUPPORTED",
                         baseline, baseline_at_ns=overlap.get("target", {}).get("at_ns"))
@@ -526,7 +532,7 @@ def audit_commit(root, results, seed):
         results.compare(f"{seed}-commit-{phase}", row["response"]["outcome"], outcome, baseline, baseline_at_ns=baseline_at)
         state = ("UNKNOWN" if outcome == "COMMIT_UNKNOWN" else
                  "COMMITTED" if outcome in {"EXACT", "COMMITTED_NO_TOKEN"} else "NOT_COMMITTED")
-        results.wrote(f"{seed}-commit-{phase}", row["response"], state, row["rows"])
+        results.wrote(f"{seed}-commit-{phase}", row["response"], state, row["rows"], row["events"], row["backend"])
     retry = one(rows(root, "commit-retry"), "fresh write/read control")
     anchor = genuine(retry["proof"])
     covered_read(retry["read"], anchor)
@@ -563,7 +569,8 @@ def audit_concurrent(root, results, seed):
         results.compare(f"{seed}-{name}", request["response"]["outcome"], expected, baseline, lost=lost,
                         baseline_at_ns=request["target"]["at_ns"] if lost else None)
         results.wrote(f"{seed}-{name}", request["response"],
-                      "COMMITTED" if expected == "COMMITTED_NO_TOKEN" else "NOT_COMMITTED", request["after"]["rows"])
+                      "COMMITTED" if expected == "COMMITTED_NO_TOKEN" else "NOT_COMMITTED", request["after"]["rows"],
+                      request["trace"], request["backend"])
     anchor = genuine(row["positive"])
     covered_read(row["read"], anchor)
     results.read(f"{seed}-new-authority", row["read"], anchor, "SATISFIED")
@@ -609,7 +616,7 @@ def audit_application(root, results, seed):
         results.compare(f"{seed}-application-{case}", row["outcome"], oracle, baseline, lost=lost,
                         receipt_matches=row["rows"] == ([[400, 50]] if oracle == "SATISFIED" else None),
                         baseline_at_ns=sampled["at_ns"])
-        results.follows(f"{seed}-application-{case}", row, row["rows"])
+        results.follows(f"{seed}-application-{case}", row, row["rows"], row["events"], row["backend"])
     ownership = keyed(rows(root, "app-ownership"), "kind")
     need(set(ownership) == {"read", "capture"}, "application session ownership cases missing")
     for kind, row in ownership.items():
@@ -623,7 +630,7 @@ def audit_application(root, results, seed):
                   overlap["response"]["rows"] is None, "application read ownership disagreed")
             for name, answer in (("first", row["first"]), ("sequential", row["sequential"]),
                                  ("contender", overlap["response"])):
-                results.follows(f"{seed}-app-ownership-read-{name}", answer, answer["rows"])
+                results.answered(f"{seed}-app-ownership-read-{name}", answer, answer["rows"])
             outcome = overlap["response"]["outcome"]
             baseline = "SATISFIED" if overlap["target"]["completed"]["end"] >= anchors["horizon"].end else "BEHIND"
         else:
@@ -633,8 +640,10 @@ def audit_application(root, results, seed):
                   not overlap["has_dependency"] and record["outcome"] == "VERIFIED" and
                   record["observed"]["end"] == anchor.end,
                   "application capture ownership disagreed")
-            results.wrote(f"{seed}-app-ownership-capture-first", row, "COMMITTED", row["outer"])
-            results.wrote(f"{seed}-app-ownership-capture-contender", overlap, "NOT_STARTED", row["inner"])
+            results.wrote(f"{seed}-app-ownership-capture-first", row, "COMMITTED", row["outer"], row["trace"],
+                          row["backend"])
+            results.wrote(f"{seed}-app-ownership-capture-contender", overlap, "NOT_STARTED", row["inner"],
+                          overlap["trace"], overlap["backend"])
             outcome = overlap["outcome"]
             baseline = "NOT_APPLICABLE"
         results.compare(f"{seed}-app-ownership-{kind}", outcome, "UNSUPPORTED", baseline,

@@ -39,11 +39,11 @@ def _jsonable(item):
 
 def decided(result):
     """What every audit keeps of a result besides its outcome: the reason, the outcome of the cycle
-    before the workload looked at its rows, and what the result says about its deadline and its
-    write."""
+    before the workload looked at its rows, the whole incarnation of the backend that the cycle had
+    leased, and what the result says about its deadline and its write."""
     envelope = result.envelope
     return dict(reason=envelope.reason, core=envelope.core, in_time=envelope.in_time, binding=envelope.binding,
-                state=envelope.state, warnings=list(envelope.warnings))
+                state=envelope.state, warnings=list(envelope.warnings), incarnation=_jsonable(envelope.incarnation))
 
 
 def recorded(result, *fields):
@@ -52,10 +52,16 @@ def recorded(result, *fields):
     return dict(decided(result), outcome=result.outcome, **{name: getattr(result, name) for name in fields})
 
 
+def served(session, result, *fields, since=0):
+    """A result with the steps of its own request, which began after the first `since` steps of the
+    session, and with the process ID of the session's backend."""
+    return dict(recorded(result, *fields), trace=session.trace[since:], backend=session._identity[2])
+
+
 def not_opened(refusal):
     """The same for a request whose session was refused: no cycle ran for it."""
     return dict(outcome=refusal.outcome, reason=refusal.reason, core=None, in_time=None, binding=None, state=None,
-                warnings=[])
+                warnings=[], incarnation=None)
 
 
 class TracedSession(DirectSession):

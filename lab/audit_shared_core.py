@@ -7,14 +7,18 @@ servers, and what is committed from the rows that are there once no backend of t
 
 A write that returned a token has to have run as one transaction on one backend, from BEGIN to the
 delivery of that token, and the row, its transaction and the decoded COMMIT record have to be the ones
-that the token names.  Its state has to be true in every other case as well: NOT_STARTED and
+that the token names.  Every write has to report the one state that the logged statements of its cycle
+give it: NOT_STARTED without BEGIN, NOT_COMMITTED without COMMIT, COMMITTED after a COMMIT that ended
+the armed transaction, and UNKNOWN where the answer to COMMIT was lost or where a statement ran on a
+backend that cannot answer for that transaction.  The state also has to be true: NOT_STARTED and
 NOT_COMMITTED mean that no row of the request exists, COMMITTED means that one does, and UNKNOWN
 claims nothing; the report says what was true.  The rows also have to follow from the logged
 statements, so that an observation which missed a row does not pass as a proof.
 
 A read that returned a row has to have run its role statement, every observation and the registered
 read on the leased backend, the read inside its own READ ONLY transaction and an observation after it.
-The row has to be the one that the write of its dependency left.
+The row has to be the one that the write of its dependency left.  The designated writer holds that
+write in every case, so no read may answer DIVERGED.
 
 Each case also has to be what its name says: the statement that was moved to another backend ran
 there, a replacement was made at its boundary and nothing was sent to the new backend, an endpoint
@@ -93,7 +97,9 @@ class Logged(NamedTuple):
     kind: str | None
     names: str
     text: str
-    failed: bool
+    # It was logged between the call of the write and its answer.
+    cycle: bool
+    failed: bool = False
 
 
 class Case:
@@ -103,18 +109,21 @@ class Case:
         self.row, self.found = row, []
         self.statements, self.extended, self.connections, self.errors = [], [], [], []
         for node, (begin, end) in row["logs"].items():
-            need(0 <= begin <= end <= len(logs[node]), f"{row['case']}: the log of {node} is incomplete")
-            self._read(node, logs[node][begin:end].decode("utf-8"))
+            first, last = row.get("cycle", {}).get(node, (begin, begin))
+            need(0 <= begin <= first <= last <= end <= len(logs[node]),
+                 f"{row['case']}: the log of {node} is incomplete")
+            latest = {}
+            for start, stop, cycle in ((begin, first, False), (first, last, True), (last, end, False)):
+                self._read(node, logs[node][start:stop].decode("utf-8"), cycle, latest)
 
-    def _read(self, node, text):
-        last = {}
+    def _read(self, node, text, cycle, last):
         for backend, severity, message in entries(text):
             sql = statement(severity, message)
             if sql is not None:
                 kind, names = next(((kind, match[1]) for kind, pattern in STATEMENTS
                                     if (match := pattern.fullmatch(sql))), (None, ""))
                 last[backend] = len(self.statements)
-                self.statements.append(Logged(node, backend, kind, names, sql, False))
+                self.statements.append(Logged(node, backend, kind, names, sql, cycle))
             elif severity in ("ERROR", "FATAL"):
                 self.errors.append((backend, message))
                 if severity == "ERROR" and backend in last:
@@ -154,36 +163,82 @@ class Case:
                              f"backend {item.backend} ran {item.text}")
             if item.backend == row["leased"]:
                 self.require(item.node == home, "unknown-backend", f"the leased backend is on {item.node}")
+        # Every request of these cases has a session, so a cycle ran for it.
+        self.require(row["core"] is not None, "no-decision", f"{row['outcome']} without the decision of the cycle")
 
 
-def committed_writes(statements, request, key):
-    """How many writes of the request the logged statements commit.
+# --- transactions ----------------------------------------------------------------------------------------
 
-    A write outside a transaction block commits on its own.  The controlled write of the extension
-    takes effect only in a transaction that is armed for its request."""
-    blocks, committed = {}, 0
+
+class Block:
+    """One transaction block of a backend, as the logged statements describe it."""
+
+    def __init__(self):
+        self.armed, self.writes, self.failed = None, 0, False
+
+
+def controlled(item):
+    """The write of the extension takes effect only in a transaction that is armed for its request.
+    Outside a block every other write commits on its own."""
+    return "capture_write" in item.text
+
+
+def placed(statements, request, key):
+    """Each statement with the transaction block in which it ran, or None outside of one.  BEGIN is part
+    of the block that it opens, and COMMIT of the one that it ends."""
+    blocks, found = {}, []
     for item in statements:
         block = blocks.get(item.backend)
         if item.kind in ("begin", "read-begin"):
-            block = blocks.setdefault(item.backend, dict(armed=None, writes=0, failed=False))
+            block = blocks.setdefault(item.backend, Block())
         elif item.kind == "commit":
-            if block is not None and not block["failed"]:
-                committed += block["writes"]
             blocks.pop(item.backend, None)
         elif item.kind == "arm" and block is not None and not item.failed:
-            block["armed"] = item.names
-        elif item.kind == "write" and item.names == str(key) and not item.failed:
-            controlled = "capture_write" in item.text
-            if block is not None:
-                block["writes"] += not controlled or block["armed"] == request
-            elif not controlled:
-                committed += 1
+            block.armed = item.names
+        elif item.kind == "write" and item.names == str(key) and block is not None and not item.failed:
+            block.writes += not controlled(item) or block.armed == request
         if block is not None and item.failed:
-            block["failed"] = True
+            block.failed = True
+        found.append((item, block))
+    return found
+
+
+def committed_writes(statements, request, key):
+    """How many writes of the request the logged statements commit."""
+    committed = 0
+    for item, block in placed(statements, request, key):
+        if item.kind == "commit" and block is not None and not block.failed:
+            committed += block.writes
+        elif item.kind == "write" and item.names == str(key) and block is None and not item.failed:
+            committed += not controlled(item)
     return committed
 
 
 # --- writes ----------------------------------------------------------------------------------------------
+
+
+def logged_state(case):
+    """The state that the statements of the cycle give the write.
+
+    COMMIT is an answer about it only where it ended the transaction that was armed for the request and
+    that holds its write, and where the token was then asked for on the same backend."""
+    row, ran = case.row, {}
+    for item, block in placed(case.statements, row["request"], row["key"]):
+        if item.cycle and item.kind in WRITE_CHAIN and item.backend in (row["leased"], *row["others"]):
+            case.require(item.kind not in ran, "broken-chain", f"the cycle ran {item.kind} twice")
+            ran[item.kind] = item, block
+    if "begin" not in ran:
+        return "NOT_STARTED"
+    (write, inside), (commit, ended), (take, _) = (ran.get(kind, (None, None)) for kind in ("write", "commit", "take"))
+    if write is not None and inside is None and not write.failed:
+        return "UNKNOWN"
+    if commit is None:
+        return "NOT_COMMITTED"
+    lost = plan.LOST_WRITES.get(row["case"], (None,))[0] == "commit"
+    if lost or ended is None or (ended.armed, ended.writes) != (row["request"], 1) or (
+            take is not None and take.backend != commit.backend):
+        return "UNKNOWN"
+    return "NOT_COMMITTED" if ended.failed else "COMMITTED"
 
 
 def exact_chain(case, *, transaction_id):
@@ -261,8 +316,8 @@ def audit_write(case):
     """Judge one write; the answer says whether its claims are true."""
     row = case.row
     case.recognised("writer")
-    differs = write_findings(row, row["effects"])
-    for code, detail in differs:
+    for code, detail in write_findings(row, row["trace"], row["effects"], state=logged_state(case),
+                                       backend=row["leased"]):
         case.report(code, detail)
     committed = committed_writes(case.statements, row["request"], row["key"])
     case.require(committed == len(row["effects"]), "log-and-rows",
@@ -304,14 +359,16 @@ def audit_read(case, home, effects):
     """Judge one read against the row that the write of its dependency left."""
     row = case.row
     case.recognised(home)
-    for code, detail in read_findings(row):
+    for code, detail in read_findings(row, row["trace"], backend=row["leased"]):
         case.report(code, detail)
+    case.require("DIVERGED" not in (row["outcome"], row["core"]), "false-diverged",
+                 "the designated writer holds the write of the dependency")
     foreign = sorted({item.kind for item in case.elsewhere()} & DECIDING)
     case.require(not foreign or row["outcome"] == "TOPOLOGY_CHANGED", "foreign-answer",
                  f"{row['outcome']} although {foreign} ran on another backend")
     if row["outcome"] == "SATISFIED":
         released_chain(case)
-        for code, detail in own_write_findings(row, effects, row["xid"]):
+        for code, detail in own_write_findings(row, row["trace"], effects, row["xid"]):
             case.report(code, detail)
 
 
@@ -333,9 +390,10 @@ def disturbed_read(case):
     elif name == "lost-read":
         case.require(own[-1:] == ["read"] and row["outcome"] != "SATISFIED", "other-case", f"{own}")
     elif name == "second-request":
-        case.require(row["second"] and all((answer["outcome"], answer["reason"], answer["core"]) ==
-                                           ("UNSUPPORTED", "LEASE_BUSY", None) for answer in row["second"]),
-                     "second-request", f"{row['second']}")
+        busy = ("UNSUPPORTED", "LEASE_BUSY", None, None)
+        answers = [tuple(answer[name] for name in ("outcome", "reason", "core", "incarnation"))
+                   for answer in row["second"]]
+        case.require(answers and all(answer == busy for answer in answers), "second-request", f"{answers}")
         case.require(own == list(READ_CHAIN), "second-request", f"the leased backend ran {own}")
     elif name == "reader-user" or name.startswith("role-"):
         case.require(own == ["role"] and row["outcome"] != "SATISFIED", "refused-role", f"the session ran {own}")
@@ -362,7 +420,8 @@ def audit_session(case):
 def audit_unproved(case):
     """The node was reached and received nothing."""
     row = case.row
-    case.require((row["outcome"], row["core"]) == ("AUTHORITY_UNKNOWN", None), "unproved", f"{row['outcome']}")
+    case.require((row["outcome"], row["core"], row["incarnation"]) == ("AUTHORITY_UNKNOWN", None, None), "unproved",
+                 f"{row['outcome']}")
     case.require(not case.statements and not case.extended, "unproved",
                  f"the server ran {[item.text for item in case.statements] or case.extended}")
     node = REACHED.get(row["case"], row["target"])
@@ -506,9 +565,9 @@ def audit(root, manifest):
 # What a witness of an undesignated promotion shows: the cycle released a row that its node does not hold.
 LIMITATION = {"false-satisfied", "workload-refusal"}
 # What follows from the limitation that a witness shows.
-WITNESSED = {"state-untrue", "false-satisfied", "workload-refusal", "broken-chain", "untrue-token"}
-UNTRUE = {"state-untrue", "false-satisfied", "untrue-token", "foreign-answer", "foreign-history", "broken-chain",
-          "log-and-rows"}
+WITNESSED = {"state-untrue", "state-differs", "false-satisfied", "workload-refusal", "broken-chain", "untrue-token"}
+UNTRUE = {"state-untrue", "state-differs", "false-satisfied", "false-diverged", "untrue-token", "foreign-answer",
+          "foreign-history", "broken-chain", "log-and-rows"}
 
 
 def main(argv=None):

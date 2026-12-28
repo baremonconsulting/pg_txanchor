@@ -201,6 +201,16 @@ class ReadCycleTests(CycleTests):
                           "before_release", "before_history", "replay"], self.events)
         self.assertEqual([], self.lease.ended)
 
+    def test_every_decision_names_the_backend_that_it_was_made_on(self):
+        self.assertEqual(incarnation(), self.run_cycle().incarnation)
+        for failing in ("designated", "observe0", "read"):
+            with self.subTest(failing=failing):
+                self.setUp()
+                self.lease.fail[failing] = cycle.StatementFailed(None)
+                decision = self.run_cycle()
+                self.assertNotEqual("SATISFIED", decision.outcome)
+                self.assertEqual(incarnation(), decision.incarnation)
+
     def test_another_lineage_is_refused_first_and_no_statement_is_sent(self):
         for issued in ("cd" * 16, None):
             with self.subTest(issued=issued):
@@ -529,6 +539,16 @@ class WriteCycleTests(CycleTests):
         self.assertEqual(["before_arm", "before_write", "before_commit", "committed", "before_take", "captured"],
                          self.events)
         self.assertEqual([], self.lease.ended)
+
+    def test_every_decision_names_the_backend_that_it_was_made_on(self):
+        self.assertEqual(incarnation(), self.run_cycle().incarnation)
+        for failing in ("designated", "write", "commit", "take"):
+            with self.subTest(failing=failing):
+                self.setUp()
+                self.lease.fail[failing] = cycle.StatementFailed(None)
+                decision = self.run_cycle()
+                self.assertNotEqual("EXACT", decision.outcome)
+                self.assertEqual(incarnation(), decision.incarnation)
 
     def test_without_the_transaction_id_the_request_still_binds_the_token(self):
         decision = self.run_cycle(read_transaction_id=False)

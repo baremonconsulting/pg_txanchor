@@ -155,12 +155,12 @@ class FakeSession:
     def capture(self, request, operation):
         self.trace.append(dict(phase="before_commit", request=request, xid=700))
         return types.SimpleNamespace(outcome="EXACT", token=f"TXA2:{request}", lineage="b2", expired=False,
-                                     envelope=o2.envelope("EXACT", "COMMITTED"))
+                                     envelope=o2.envelope("EXACT", self._identity[2], "COMMITTED"))
 
     def protected_read(self, request, token, *, lineage, wait_ms=None):
         self.client.reads.append((request, wait_ms))
         return types.SimpleNamespace(outcome="SATISFIED", receipt=(request, "op", 700),
-                                     envelope=o2.envelope("SATISFIED"))
+                                     envelope=o2.envelope("SATISFIED", self._identity[2]))
 
 
 class FakeClient:
@@ -268,8 +268,17 @@ class DeadlineAuditTests(unittest.TestCase):
     def test_an_answer_within_the_grace_is_no_overrun(self):
         evidence = simulate_deadline(D_PAUSED)
         record = next(r for r in evidence["records"] if r["outcome"] == "TIMEOUT" and "wait_ms" in r)
-        record["finished"] = record["deadline_at"] + audit.HARD_GRACE_S - 0.1
-        self.assertNotIn("budget-overrun", self.findings(evidence))
+        record.update(finished=record["deadline_at"] + audit.HARD_GRACE_S - 0.1, core="CANCELLED", in_time=False)
+        found = self.findings(evidence)
+        self.assertEqual((False, False), ("budget-overrun" in found, "in-time-untrue" in found))
+
+    def test_a_result_that_misstates_its_deadline(self):
+        for change in (lambda r: r.update(finished=r["deadline_at"] + 0.5),
+                       lambda r: r.update(in_time=False),
+                       lambda r: r["write"].update(in_time=False)):
+            evidence = simulate_deadline(D_PAUSED)
+            change(next(r for r in evidence["records"] if r["outcome"] == "TIMEOUT" and "reader_pid" in r))
+            self.assert_finds(evidence, "in-time-untrue", "check_core")
 
     def test_a_wait_that_ignored_the_deadline(self):
         evidence = simulate_deadline(D_PAUSED)

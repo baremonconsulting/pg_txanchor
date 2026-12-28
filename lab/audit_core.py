@@ -1,30 +1,66 @@
 """What every audit checks about the outcome of the protected cycle, for either caller.
 
-An evidence row keeps what the caller got (`outcome`) and what the cycle had decided before the
-workload looked at its rows (`core`).  A read that only the workload's own check refused is a
-finding: a caller without such a check would have received those rows.  A write keeps its state, and
-the state has to agree with what the writer holds.
+An evidence row keeps what the caller got (`outcome`), what the cycle had decided before the
+workload looked at its rows (`core`), and the whole incarnation of the backend that the cycle had
+leased.  A read that only the workload's own check refused is a finding: a caller without such a
+check would have received those rows.  A write keeps its state, and the state has to agree with the
+steps that the cycle took and with what the writer holds.
 
+`trace` holds the observed steps of this one request.  It is empty for a request that was refused
+before its cycle began.  A suite that keeps no steps says so with UNTRACED, and then it has to say
+which state it expects of a refused write; steps that are missing from the evidence are a finding.
 Each function returns its findings as pairs of a code and a detail.  Nothing here comes from the
 client or from a driver."""
 
 COMMITTED = {"EXACT", "COMMITTED_NO_TOKEN"}
 UNCOMMITTED = {"NOT_STARTED", "NOT_COMMITTED"}
+# These two can end a write before anything in particular has failed.
+WITHOUT_REASON = {"EXACT", "TIMEOUT", "AUTHORITY_UNKNOWN"}
+NUMBERS = {"system", "database", "pid", "started_us"}
+NOT_GIVEN = object()
+UNTRACED = object()
 
 
-def read_findings(row, *, bound=True):
-    """The result of a read follows from its cycle and from its deadline, and from nothing else.
+def is_whole(incarnation):
+    """All five parts of the identity of one backend process."""
+    return (isinstance(incarnation, dict) and incarnation.keys() == NUMBERS | {"random"} and
+            all(type(incarnation[name]) is int and incarnation[name] > 0 for name in NUMBERS) and
+            isinstance(incarnation["random"], str) and incarnation["random"] != "")
 
-    `core` is None for a read that was refused before its cycle began.  Evidence that does not say what
-    the cycle decided proves nothing about it."""
-    if "core" not in row:
-        return [("no-decision", f"{row['outcome']} without the decision of the cycle")]
-    outcome, decided, in_time = row["outcome"], row["core"], row.get("in_time")
-    found = []
+
+def cycle_findings(row, trace, backend=NOT_GIVEN):
+    """A cycle that ran left its decision, and all its observations are of the one backend that the
+    record names.  `backend` is the process ID of the suite's own evidence.
+
+    Evidence that does not say what the cycle decided proves nothing about it."""
+    outcome, decided, incarnation = row["outcome"], row.get("core"), row.get("incarnation")
+    traced = isinstance(trace, list)
+    if not traced and trace is not UNTRACED:
+        return [("no-trace", f"{outcome} without the steps that led to it")]
     if decided is None:
-        if outcome == "SATISFIED":
-            found.append(("core-differs", "SATISFIED without a decision of the cycle"))
-    elif outcome != (decided if in_time else "TIMEOUT"):
+        if "core" not in row or trace != [] or incarnation is not None or outcome in {"SATISFIED", "EXACT"}:
+            return [("no-decision", f"{outcome} without the decision of the cycle, "
+                                    f"{len(trace) if traced else 'unknown'} steps")]
+        return []
+    found = []
+    if type(row.get("in_time")) is not bool:
+        found.append(("no-deadline", f"{outcome} does not say whether it was in time: {row.get('in_time')}"))
+    if not is_whole(incarnation):
+        return [*found, ("no-incarnation", f"{outcome} names its backend as {incarnation}")]
+    seen = [(event["observation"] or {}).get("incarnation") for event in (trace if traced else [])
+            if "observation" in event]
+    if any(other != incarnation for other in seen):
+        found.append(("foreign-observation", f"{outcome} of {incarnation} with observations of {seen}"))
+    if backend is not NOT_GIVEN and incarnation["pid"] != backend:
+        found.append(("other-backend", f"{outcome} of {incarnation}, the suite saw process {backend}"))
+    return found
+
+
+def read_findings(row, trace, *, bound=True, backend=NOT_GIVEN):
+    """The result of a read follows from its cycle and from its deadline, and from nothing else."""
+    found = cycle_findings(row, trace, backend)
+    outcome, decided, in_time = row["outcome"], row.get("core"), row.get("in_time")
+    if decided is not None and outcome != (decided if in_time else "TIMEOUT"):
         if decided == "SATISFIED" and in_time:
             found.append(("workload-refusal", f"the cycle decided SATISFIED and only the workload's own check "
                                               f"refused the read: {outcome} {row.get('reason')}"))
@@ -38,6 +74,16 @@ def read_findings(row, *, bound=True):
     return found
 
 
+def timing_findings(row, finished, deadline, slack):
+    """What a result says about its deadline agrees with the clock of the driver, which saw the result
+    at `finished`.  The client asks its own clock first, so a result that was in time can reach the driver
+    up to `slack` after the deadline."""
+    in_time = row.get("in_time")
+    if in_time is True and finished > deadline + slack or in_time is False and finished < deadline:
+        return [("in-time-untrue", f"in time: {in_time}, returned {finished - deadline:.3f} s after its deadline")]
+    return []
+
+
 def snapshot_value(events, request):
     """What the snapshot of a read held for the request, from the trace of either caller."""
     for event in reversed(events or []):
@@ -48,12 +94,12 @@ def snapshot_value(events, request):
     return None
 
 
-def own_write_findings(row, effects, xid):
+def own_write_findings(row, trace, effects, xid):
     """A SATISFIED read returned what its snapshot held: the one row that the request's own write left.
 
     `effects` is what the writer holds for the request, observed apart from the client, and `xid` the
     transaction of its write.  A row names its transaction without the epoch."""
-    held, released = snapshot_value(row.get("trace"), row["request"]), row.get("value")
+    held, released = snapshot_value(trace, row["request"]), row.get("value")
     found = []
     if len(effects) != 1:
         found.append(("false-satisfied", f"the writer holds {len(effects)} rows of the request"))
@@ -66,20 +112,51 @@ def own_write_findings(row, effects, xid):
     return found
 
 
-def write_findings(row, effects):
-    """The state of a write agrees with its outcome and with what the writer holds.
+def traced_states(trace, reason):
+    """The states that a write can have after the steps in its trace.
 
-    `state` is None for a write that never got a session."""
+    BEGIN has been answered before the first step.  Only COMMIT, a write outside its transaction, or an
+    answer that does not know the armed transaction leaves the state open."""
+    steps = {event.get("phase") for event in trace}
+    if "committed" in steps:
+        return {"COMMITTED", "UNKNOWN"} if steps & {"before_take", "reported"} else {"COMMITTED"}
+    if "commit_rolled_back" in steps:
+        return {"NOT_COMMITTED"}
+    if "before_commit" in steps:
+        return {"NOT_COMMITTED", "UNKNOWN"}
+    if "before_write" in steps:
+        return {"NOT_COMMITTED", "UNKNOWN"} if reason == "OUTSIDE_TRANSACTION" else {"NOT_COMMITTED"}
+    if "before_arm" in steps:
+        return {"NOT_COMMITTED"}
+    return {*UNCOMMITTED, None}
+
+
+def write_findings(row, trace, effects, *, state=NOT_GIVEN, backend=NOT_GIVEN):
+    """The outcome and the state of a write agree with each other, with the steps of its cycle and with
+    what the writer holds.  `state` is the one that the suite's own evidence shows.
+
+    The recorded state is None for a write that never got a session."""
     if "state" not in row:
         return [("no-state", f"{row['outcome']} without the state of the write")]
-    outcome, state = row["outcome"], row["state"]
-    found = []
+    found = cycle_findings(row, trace, backend)
+    outcome, decided, recorded, reason = row["outcome"], row.get("core"), row["state"], row.get("reason")
+    late = row.get("in_time") is False and recorded in UNCOMMITTED
+    if decided is not None and outcome != ("TIMEOUT" if late else decided):
+        found.append(("core-differs", f"{outcome} after {decided} of the cycle, state {recorded}, late: {late}"))
     allowed = ({"COMMITTED"} if outcome in COMMITTED else {"UNKNOWN"} if outcome == "COMMIT_UNKNOWN" else
                UNCOMMITTED | {None})
-    if state not in allowed:
-        found.append(("state-differs", f"{outcome} with the state {state}"))
-    if state == "COMMITTED" and len(effects) != 1 or state in UNCOMMITTED | {None} and effects:
-        found.append(("state-untrue", f"{outcome} with the state {state}, and the writer holds {len(effects)} rows"))
+    if state is not NOT_GIVEN:
+        allowed &= {state}
+    if isinstance(trace, list):
+        allowed &= traced_states(trace, reason)
+    elif trace is UNTRACED and state is NOT_GIVEN and outcome != "EXACT":
+        found.append(("no-trace", f"{outcome} of a suite that keeps no steps and expects no state"))
+    if recorded not in allowed:
+        found.append(("state-differs", f"{outcome} with the state {recorded}, not one of {sorted(map(str, allowed))}"))
+    if recorded == "COMMITTED" and len(effects) != 1 or recorded in UNCOMMITTED | {None} and effects:
+        found.append(("state-untrue", f"{outcome} with the state {recorded}, and the writer holds {len(effects)} rows"))
+    if outcome not in WITHOUT_REASON and not reason:
+        found.append(("no-reason", f"{outcome} does not say why"))
     if (outcome == "EXACT") != (row.get("token") is not None):
         found.append(("token-differs", f"{outcome} {'with' if row.get('token') is not None else 'without'} a token"))
     return found

@@ -1,8 +1,8 @@
 """TXA-61: the issuing-lineage qualification through both callers of the protected cycle.
 
-The tests of the recorded form of the evidence run here on the receipt client's evidence.  Further
-tests show what the audit asks of a run through the shared cycle: the outcome of the cycle decides,
-and a refusal by the receipt client's own check never stands for one of the cycle.  No server is needed."""
+The tests of the qualification run here on the receipt client's evidence.  Further tests show what
+the audit asks of a run through the shared cycle: the outcome of the cycle decides, and a refusal by
+the receipt client's own check never stands for one of the cycle.  No server is needed."""
 
 import sys
 import unittest
@@ -64,6 +64,17 @@ class BothCallersTests(recorded.Qualified):
         self.assertEqual((status, report["result"]), (2, "BLOCKED"))
         self.assertIn("did not complete its step", report["reason"])
 
+    def test_a_qualification_that_names_no_caller_blocks(self):
+        """Nothing in its evidence would be judged by what the cycle decided."""
+        for callers in (None, (APPLICATION,)):
+            with recorded.tempfile.TemporaryDirectory() as directory, self.subTest(callers=callers):
+                evidence = recorded.Evidence(directory, step=QUALIFICATION, callers=callers)
+                evidence.result.pop("callers", None)
+                evidence.save_result()
+                status, report = evidence.audit()
+                self.assertEqual((status, report["result"]), (2, "BLOCKED"))
+                self.assertIn("names no caller", report["reason"])
+
 
 class CycleTests(recorded.Qualified):
     """What the evidence of the shared cycle has to say about each read and each write."""
@@ -100,8 +111,19 @@ class CycleTests(recorded.Qualified):
         def unstated(group):
             del group.read(group.cases("sibling-branch")[0])["in_time"]
 
+        def undecided(group):
+            group.read(group.cases("sibling-branch")[0]).update(core=None, binding=None, incarnation=None)
+
+        def partial(group):
+            del group.read(group.cases("sibling-branch")[0])["incarnation"]["random"]
+
+        def moved(group):
+            group.read(group.cases("new-branch")[0])["incarnation"]["random"] = "cd" * 16
+
         for caller in CALLERS:
-            for change, expected in ((released, "BEHIND"), (unbound, "unbound-read"), (unstated, "core-differs")):
+            for change, expected in ((released, "BEHIND"), (unbound, "unbound-read"), (unstated, "no-deadline"),
+                                     (undecided, "no-decision"), (partial, "no-incarnation"),
+                                     (moved, "foreign-observation")):
                 with self.subTest(caller=caller, change=change.__name__):
                     self.inconsistent(change, expected, caller=caller)
 
@@ -119,6 +141,16 @@ class CycleTests(recorded.Qualified):
             group.files["app-writes"][0]["state"] = "NOT_COMMITTED"
 
         self.inconsistent(denied, "state-untrue")
+
+    def test_a_write_names_the_whole_backend_that_ran_it(self):
+        def moved(group):
+            group.files["app-writes"][0]["incarnation"]["pid"] += 1
+
+        def partial(group):
+            group.files["app-writes"][0]["incarnation"] = None
+
+        self.inconsistent(moved, "other-backend")
+        self.inconsistent(partial, "no-incarnation")
 
     def test_a_receipt_of_another_transaction_is_not_the_write(self):
         def other(group):

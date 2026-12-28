@@ -13,7 +13,7 @@ from application_profile import ApplicationCapture, ApplicationClient, Applicati
 from capture_dml import HEAP_EFFECTS, TUPLE_ID, wal_blocks
 from capture_oracle import INSERT_SQL, LOW_XID, lsn, lsn_text, need_oracle, query, require, settle_catalogs, value
 from direct_authority import AuthorityFile
-from direct_fixture import ProtocolFixture, TracedClient
+from direct_fixture import ProtocolFixture, TracedClient, recorded
 from lineage import parse_exact_token
 from record_verification import VERIFIED, record_verified
 
@@ -148,8 +148,8 @@ class ApplicationFixture(ProtocolFixture):
             item = dict(request=request, token=result.dependency.token, key=key, operation=operation,
                         value=amount, before=before, after=after, returned=returned,
                         relation=relation, writer=writer.name, backend=backend, origin=asdict(origin.history),
-                        system=origin.system, database=origin.database, outcome=result.outcome, state=result.state,
-                        commit=asdict(record), heap=heap, begun_ns=begun_ns, captured_ns=captured_ns)
+                        system=origin.system, database=origin.database, commit=asdict(record), heap=heap,
+                        begun_ns=begun_ns, captured_ns=captured_ns, trace=events, **recorded(result))
         with self.writes_lock:
             item["observed_ns"] = time.monotonic_ns()
             self.writes.append(item)

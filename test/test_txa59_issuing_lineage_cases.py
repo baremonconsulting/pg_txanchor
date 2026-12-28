@@ -744,7 +744,7 @@ class UnopenedReadTests(unittest.TestCase):
                                   final=dict(completed=dict(end=END + 8), node="sibling-reader")),
                 record_checks={}, events=[], dials=[1, 1], outcome="AUTHORITY_UNKNOWN", rows=None, reason=None,
                 # No cycle ran for this read, so it has no decision of one.
-                core=None, in_time=None, binding=None, state=None, warnings=[]))
+                core=None, in_time=None, binding=None, state=None, warnings=[], incarnation=None))
 
     def test_the_outcome_and_the_connections_are_recorded_as_they_were(self):
         row, = self.attempt(refusal="TOPOLOGY_CHANGED", dialed=True)["app-reads"]

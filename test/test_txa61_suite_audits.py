@@ -20,14 +20,18 @@ TOKEN = sb.exact_token("dependency")
 class DirectAuditTests(unittest.TestCase):
     """audit_reads of the direct profile, for one refused case."""
 
+    HOME = dict(system=7, database=5, pid=4242, started_us=81, random="ab" * 16)
+
     def verdicts(self, case="T36-replace-snapshot", outcome="TOPOLOGY_CHANGED", **changes):
         row = dict(case=case, request="dependency", token=TOKEN, expected=outcome, expected_receipt=None,
                    isolation="read committed", policy_before=[1], policy_after=[1], outcome=outcome, receipt=None,
-                   reason=None, core=outcome, in_time=True, binding="issuing-lineage")
+                   reason=None, core=outcome, in_time=True, binding="issuing-lineage", incarnation=self.HOME)
         row.update(changes)
         row = {name: value for name, value in row.items() if value is not ...}
         with tempfile.TemporaryDirectory() as path:
-            for name, record in (("reads", row), ("traces", dict(case=case, events=[]))):
+            traces = dict(case=case, backend=4242, events=[
+                dict(phase="replay", stage="initial", observation=dict(incarnation=self.HOME))])
+            for name, record in (("reads", row), ("traces", traces)):
                 (Path(path) / f"{name}.jsonl").write_text(json.dumps(record) + "\n")
             _, _, verdicts = direct.audit_reads(Path(path), {case: outcome}, {case: {}})
         return {name: count for name, count in verdicts.items() if count}
@@ -48,8 +52,14 @@ class DirectAuditTests(unittest.TestCase):
                           "T35-inherited-on-authority", "T35-lost-on-authority"}, direct.UNBOUND_READS)
 
     def test_evidence_without_the_decision_of_the_cycle_is_counted(self):
-        """Such as evidence of a client that does not tell the two apart."""
+        """Such as evidence of a client that does not tell the two apart, or that lost the decision."""
         self.assertEqual({"core_disagreements": 1}, self.verdicts(core=...))
+        self.assertEqual({"core_disagreements": 1}, self.verdicts(core=None, binding=None, incarnation=None))
+
+    def test_a_cycle_that_its_record_does_not_place_on_the_observed_backend_is_counted(self):
+        for other in (None, dict(self.HOME, random="cd" * 16), dict(self.HOME, pid=4243)):
+            with self.subTest(incarnation=other):
+                self.assertEqual({"core_disagreements": 1}, self.verdicts(incarnation=other))
 
 
 class RuntimeStepTests(unittest.TestCase):

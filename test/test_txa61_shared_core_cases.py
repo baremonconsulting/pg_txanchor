@@ -7,8 +7,10 @@ either caller on a scripted backend."""
 import json
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -109,6 +111,56 @@ class PlanTests(unittest.TestCase):
         for client in (cases.UnprovedClient, cases.ExtendedFirstClient, cases.ExtendedOpeningClient):
             self.assertFalse(client.transport_class._authenticated(plain), client.__name__)
         self.assertEqual({"_authenticated"}, {name for name in vars(cases.RelayedTransport) if name[:2] != "__"})
+
+
+class RowTests(unittest.TestCase):
+    """What the driver notes of a request that its result does not say."""
+
+    def expired(self, answer):
+        """A write that waits for a lock until its deadline, and then gets `answer`."""
+        ended = threading.Event()
+
+        def waits(params):
+            ended.wait(10)
+            return answer
+
+        backend = sb.Backend(writer=True, answers={sb.receipts.WRITE_SQL: waits})
+        self.addCleanup(backend.dispose)
+        client = sb.StrictClient(backend)
+        self.addCleanup(client.close)
+        client.on_cancel = ended.set
+        before = cases.deadline_actions(client)
+        caller = SimpleNamespace(token=CALLERS["receipt"].token, capture_once=lambda request, deadline:
+                                 client.capture_once(request, "op", deadline=deadline))
+        row = cases.write_until(caller, "request", 0.2)
+        self.assertTrue(client.cancels.join(5))
+        return row, before, cases.deadline_actions(client)
+
+    def test_how_late_a_result_came_and_what_the_deadline_did(self):
+        row, before, after = self.expired(sb.sql_error("57014"))
+        self.assertEqual(("request", "TIMEOUT", "57014", "NOT_COMMITTED", None),
+                         tuple(row[name] for name in ("request", "outcome", "reason", "state", "token")))
+        self.assertTrue(0 <= row["late"] < 1, row["late"])
+        self.assertEqual(({}, {"expired": 1}), (dict(before), dict(after)))
+
+    def test_the_time_counts_from_the_deadline_and_not_from_the_request(self):
+        backend = sb.Backend(writer=True)
+        self.addCleanup(backend.dispose)
+        client = sb.StrictClient(backend, declarations=sb.Declarations(issued={1: sb.LINEAGE[1], 2: sb.LINEAGE[2]}))
+        self.addCleanup(client.close)
+        caller = SimpleNamespace(token=CALLERS["receipt"].token, capture_once=lambda request, deadline:
+                                 client.capture_once(request, "op", deadline=deadline))
+        row = cases.write_until(caller, "request", 60)
+        self.assertEqual(("EXACT", sb.exact_token("request")), (row["outcome"], row["token"]))
+        self.assertTrue(-60 < row["late"] < -50, row["late"])
+        self.assertEqual({}, dict(cases.deadline_actions(client)))
+
+    def test_the_process_of_a_lease_and_when_it_began(self):
+        session, _ = sb.opened(self, sb.Backend(pid=4711))
+        asked = []
+        with mock.patch.object(cases, "value", lambda connection, sql, *params: asked.append((sql, *params)) or 99):
+            self.assertEqual(dict(leased=4711, leased_since=99), cases.leased(session, "observer"))
+        self.assertEqual([(cases.BACKEND_START_SQL, 4711)], asked)
 
 
 class DriverTests(unittest.TestCase):

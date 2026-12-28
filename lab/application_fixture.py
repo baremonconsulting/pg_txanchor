@@ -1,14 +1,15 @@
-"""Private direct TLS fixture and independent write observations for TXA-23."""
+"""Private direct TLS fixture and independent write observations for TXA-23, for either caller."""
 
 import os
 import re
 import secrets
 import time
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from threading import Lock
 
-from application_profile import ApplicationClient
+from application_profile import ApplicationCapture, ApplicationClient, ApplicationRead, _Dependency
 from capture_dml import HEAP_EFFECTS, TUPLE_ID, wal_blocks
 from capture_oracle import INSERT_SQL, LOW_XID, lsn, lsn_text, need_oracle, query, require, settle_catalogs, value
 from direct_authority import AuthorityFile
@@ -21,6 +22,9 @@ APP_READER = "txa23_reader"
 
 
 class ApplicationFixture(ProtocolFixture):
+    # The relation that a write of this fixture's client changes.
+    relation = "txa23.orders"
+
     def __init__(self, path, evidence, port, *, barrier=False):
         super().__init__(path, evidence, port, barrier=barrier)
         self.app_passwords = {APP_WRITER: secrets.token_hex(24), APP_READER: secrets.token_hex(24)}
@@ -94,6 +98,13 @@ class ApplicationFixture(ProtocolFixture):
     def row(connection, key):
         return query(connection, "SELECT id, value FROM txa23.orders WHERE id = %s", key)
 
+    @staticmethod
+    def returned(observer, request, events):
+        """The row that the write returned to its client, with its place in the heap."""
+        found = [event["row"] for event in events if event["phase"] == "application_write"]
+        require(len(found) == 1, f"BLOCKED: {request}: missing application write observation")
+        return found[0]
+
     def capture_app(self, writer, request, operation, key, amount=None, *, handler=None):
         # The privileged observer is independent of the client that holds the
         # write lease. It records the actual committed application effect and
@@ -102,7 +113,7 @@ class ApplicationFixture(ProtocolFixture):
         with writer.connection() as observer:
             before = self.row(observer, key)
             start = value(observer, INSERT_SQL)
-            relation = value(observer, "SELECT pg_relation_filenode('txa23.orders')")
+            relation = value(observer, "SELECT pg_relation_filenode(%s)", self.relation)
             with self.app_client.open(writer=True) as session:
                 require(session._session._endpoint.label == writer.name, "application write opened the wrong writer")
                 session._session.handler = handler
@@ -115,10 +126,7 @@ class ApplicationFixture(ProtocolFixture):
             after = self.row(observer, key)
             record = record_verified(observer, anchor)
             need_oracle(record.outcome == VERIFIED, f"{request}: genuine COMMIT record not verified")
-            try:
-                returned, = [event["row"] for event in events if event["phase"] == "application_write"]
-            except ValueError as error:
-                raise RuntimeError(f"BLOCKED: {request}: missing application write observation") from error
+            returned = self.returned(observer, request, events)
             require(TUPLE_ID.fullmatch(returned[2]) is not None, f"{request}: malformed heap tuple identity")
             heap = []
             for begin, end, owner, kind, block, description in wal_blocks(
@@ -152,3 +160,56 @@ class ApplicationFixture(ProtocolFixture):
         with self.writes_lock:
             return (time.monotonic_ns(),
                     [row.copy() for row in self.writes if row["key"] == key or row["token"] == token])
+
+
+class ReceiptRows:
+    """The receipt client behind the operations of the application client.
+
+    The row of a request is its receipt: the key is the request identifier and the value the operation
+    identifier.  A suite can then run one plan through either client and keep the same evidence."""
+
+    def __init__(self, client):
+        self._reader, self._issuer = client, object()
+
+    @contextmanager
+    def open(self, label=None, *, writer=False):
+        with self._reader.open(label, writer=writer) as session:
+            yield _ReceiptSession(session, self._issuer)
+
+
+class _ReceiptSession:
+    def __init__(self, session, issuer):
+        self._session, self._issuer = session, issuer
+
+    def capture(self, request, operation, key, value=None):
+        require(operation == "insert" and key == request, "the receipt client writes the receipt of its request")
+        done = self._session.capture(request, value)
+        dependency = _Dependency(done.token, self._issuer, done.lineage) if done.outcome == "EXACT" else None
+        return ApplicationCapture(done.outcome, dependency, done.reason, done.state, done.expired, done.envelope)
+
+    def read(self, dependency, key, *, isolation, wait_ms):
+        done = self._session.protected_read(key, dependency.token, lineage=dependency.lineage, isolation=isolation,
+                                            wait_ms=wait_ms)
+        return ApplicationRead(done.outcome, None if done.receipt is None else (tuple(done.receipt),),
+                               done.envelope.authority, None, done.reason, done.envelope)
+
+
+class ReceiptFixture(ApplicationFixture):
+    relation = "txanchor.capture_receipts"
+
+    def __init__(self, *args, **options):
+        super().__init__(*args, **options)
+        self.app_client = ReceiptRows(self.client)
+
+    @staticmethod
+    def row(connection, key):
+        """The receipt of a request, with the transaction that wrote it."""
+        return [(request, operation, int(xid)) for request, operation, xid in query(
+            connection, "SELECT request_id, op_id, full_xid::text FROM txanchor.capture_receipts "
+                        "WHERE request_id = %s", key)]
+
+    @staticmethod
+    def returned(observer, request, events):
+        """The call that writes a receipt returns no row: the observer names its place in the heap."""
+        return query(observer, "SELECT request_id, op_id, ctid::text FROM txanchor.capture_receipts "
+                               "WHERE request_id = %s", request)[0]

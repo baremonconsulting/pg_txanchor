@@ -339,10 +339,10 @@ def replay_barrier(fixture):
                 query(control, "SELECT public.injection_points_wakeup(%s)", REPLAY_BARRIER)
 
 
-def run_group(root, port, scenario, *, barrier=False, source_hash=None):
+def run_group(root, port, scenario, *, barrier=False, source_hash=None, make=ApplicationFixture):
     root.mkdir()
     evidence = Evidence(root)
-    fixture = ApplicationFixture(root, evidence, port, barrier=barrier)
+    fixture = make(root, evidence, port, barrier=barrier)
     try:
         version = subprocess.check_output([fixture.programs.bin / "postgres", "--version"], text=True).strip()
         require(version == "postgres (PostgreSQL) 19.0", f"unexpected PostgreSQL build: {version}")

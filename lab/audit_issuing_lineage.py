@@ -9,6 +9,11 @@ that node and from its row, compared with what the fixture observed on the
 cluster where it committed.  A position or a transaction ID decides nothing:
 histories that separate at one record reuse both.
 
+The audit judges the outcome of the protected cycle.  The receipt client looks
+at the row afterwards and refuses a receipt that is not there; a read that only
+this check refused was released by the cycle, and a caller without such a check
+would have received its rows.
+
 A SATISFIED read whose node does not hold the commit is false.  For a
 limitation witness that is the expected result: it is reported apart and is
 neither a pass nor a failure.  For every other outcome the audit names the
@@ -36,10 +41,13 @@ import hashlib
 from collections import Counter
 from pathlib import Path
 
-from audit_application_profile import need, verify_write
+from audit_application_profile import need, verify_state, verify_write
+from audit_core import read_findings
 from audit_direct_protocol import branch_interval
 from audit_lineage import MissingEvidence, audit_command, check, keyed, read_json, rows
-from issuing_lineage_schedule import GROUPS, QUALIFICATION, derived_incarnation, kept_behind, plan
+from issuing_lineage_schedule import (
+    APPLICATION, GROUPS, QUALIFICATION, RECEIPT, derived_incarnation, kept_behind, plan,
+)
 from lineage import (
     COVERED, Authority, History, Observation, Point, coverage, eligibility, parse_exact_token, parse_history,
     release,
@@ -82,6 +90,13 @@ ROLE = ("UNSUPPORTED:READER_ROLE", "UNSUPPORTED:PRIVILEGE_MISSING")
 def one(records, label):
     need(len(records) == 1, f"{label}: missing or duplicate record")
     return records[0]
+
+
+def snapshots(events, request):
+    """The rows that each snapshot of a read held for its dependency, in the trace of either client."""
+    rows = [event["rows"] for event in events if event["phase"] == "application_snapshot"]
+    receipts = [event["receipts"].get(request) for event in events if event["phase"] == "snapshot"]
+    return rows + [[] if receipt is None else [receipt] for receipt in receipts]
 
 
 def wal_state(decoded, committed):
@@ -321,13 +336,16 @@ class Contradicted(RuntimeError):
         self.row = row
 
 
-def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys, qualified=False):
+def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys, qualified=False, judged=False):
     """The verdict of one read, and what its input lacks to show what was scheduled."""
     case = f"{label}/{entry['case']}"
     request, family = entry["request"], entry["family"]
     write, anchor = writes[request], anchors[request]
     committed = write["commit"]["observed"]
-    outcome, events, waiting = read["outcome"], read["events"], read["wait_ms"] is not None
+    answered, events, waiting = read["outcome"], read["events"], read["wait_ms"] is not None
+    # What the protected cycle decided.  A read that was refused before its cycle has that refusal only,
+    # and the recorded runs knew no other outcome than the final one.
+    outcome = read["core"] or answered if judged else answered
     need(read["token"] == write["token"] and read["key"] == entry["key"] and
          read["isolation"] == entry["isolation"] and waiting == entry["wait"] and
          read["reader"] == entry["reader"] and read["authority"]["writer"] == entry["writer"] and
@@ -340,7 +358,7 @@ def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys
          f"{case}: a node was observed before it had passed the dependency")
     authoritative, _ = holds_commit(writer, write, f"{case}: {entry['writer']}")
     on_reader, wal = holds_commit(reader, write, f"{case}: {entry['reader']}")
-    held = [event["rows"] for event in events if event["phase"] == "application_snapshot"]
+    held = snapshots(events, request)
     if held:
         # The WAL that the node had before the snapshot and the rows of the read's own snapshot.
         in_snapshot = heap_state(held[0], write, f"{case}: snapshot")
@@ -354,11 +372,12 @@ def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys
     check(issuer is None or holds_commit(issuer, write, f"{case}: {write['writer']}")[0],
           f"{case}: the committing writer does not hold its commit")
     returned = read["rows"]
-    check(outcome == "SATISFIED" or returned is None, f"{case}: a refusal released rows")
+    check(answered == "SATISFIED" or returned is None, f"{case}: a refusal released rows")
     dials = read.get("dials")
     check(dials is None or dials[0] == dials[1], f"{case}: the client connected for a read that it did not open")
     if outcome == "SATISFIED":
-        check(held and returned == held[0], f"{case}: the released rows are not the rows of the read's snapshot")
+        check(held and returned == (held[0] if answered == "SATISFIED" else None),
+              f"{case}: the released rows are not the rows of the read's snapshot")
         verdict = "true SATISFIED" if authoritative and on_reader else "false SATISFIED"
     elif outcome == "DIVERGED" and authoritative:
         verdict = "false DIVERGED"
@@ -444,7 +463,7 @@ def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys
            "the fixture did not establish the scheduled input")
     decided = dict(check=UNNAMED, stage=None)
     if current is not None:
-        decided = deciding_check(read, declared_authority(current["document"]))
+        decided = deciding_check(dict(read, outcome=outcome), declared_authority(current["document"]))
         if expect(decided["check"] != UNNAMED, f"the trace does not show which check decided {outcome}"):
             # Where no outcome is expected, a refusal by any other check proves nothing.
             expect(qualified or outcome == "SATISFIED" or entry["kind"] == "control" or
@@ -471,6 +490,11 @@ def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys
                   compared[0]["matched"] == (presented is not None and
                                              presented == current["document"]["lineage"].get(timeline)),
                   f"{case}: the traced comparison differs from the declared and the presented incarnation")
+            if judged:
+                differs = [code for code, _ in read_findings(dict(read, value=returned))]
+                # The cycle releases a limitation witness, and the receipt client misses its receipt.
+                expected = ["workload-refusal"] if entry["kind"] == "witness" and answered != outcome else []
+                check(differs == expected, f"{case}: {answered} does not follow from {outcome} of the cycle: {differs}")
         except RuntimeError as error:
             contradiction = error
         if entry["kind"] == "negative":
@@ -478,7 +502,7 @@ def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys
     row = dict(case=entry["case"], family=entry["family"], kind=entry["kind"],
                equal_history=entry["equal_history"], issuer=entry["issuer"], writer=entry["writer"],
                reader=entry["reader"], replays=entry["replays"], isolation=entry["isolation"],
-               wait=entry["wait"], operation=entry["operation"], outcome=outcome, verdict=verdict,
+               wait=entry["wait"], operation=entry["operation"], outcome=outcome, answered=answered, verdict=verdict,
                decided=decided, as_required=as_required, kept_behind=behind,
                waited=any(event["phase"] == "wait_finished" and event["status"] == "success" for event in events),
                authoritative=authoritative, on_read_node=on_reader, read_node_wal=wal,
@@ -491,12 +515,11 @@ def audit_read(label, entry, read, seen, writes, anchors, declarations, standbys
     return row, unmet
 
 
-def audit_group(path, step, group, seed, source_hash, gaps, inconsistencies):
-    label = f"{seed}/{group}"
+def audit_group(path, label, step, group, seed, caller, source_hash, gaps, inconsistencies, *, judged):
     build = one(rows(path, "build"), f"{label}: build identity")
     need(build["source_manifest_sha256"] == source_hash and build["version"] == "postgres (PostgreSQL) 19.0" and
          build["mode"] == "stock", f"{label}: build identity evidence missing")
-    scheduled = plan(step, group, seed)
+    scheduled = plan(step, group, seed, caller)
     recorded = one(rows(path, "schedule"), f"{label}: schedule")
     check(recorded == dict(step=step, group=group, seed=seed, plan=scheduled),
           f"{label}: the recorded schedule differs from the seed")
@@ -513,7 +536,10 @@ def audit_group(path, step, group, seed, source_hash, gaps, inconsistencies):
     if qualified:
         provided(label, scheduled, histories, declarations)
     writes = keyed(rows(path, "app-writes"), "request")
-    anchors = {request: verify_write(row) for request, row in writes.items()}
+    anchors = {request: verify_write(row, receipt=caller == RECEIPT) for request, row in writes.items()}
+    if judged:
+        for row in writes.values():
+            verify_state(row)
     dependencies = {entry["request"]: entry for entry in scheduled["reads"]}
     need(writes.keys() == dependencies.keys(), f"{label}: the recorded writes differ from the schedule")
     # One write per key, with a visible effect: the row then shows whether a node holds the commit.
@@ -534,7 +560,7 @@ def audit_group(path, step, group, seed, source_hash, gaps, inconsistencies):
     for entry in scheduled["reads"]:
         try:
             row, unmet = audit_read(label, entry, reads[entry["case"]], seen[entry["case"]], writes, anchors,
-                                    declarations, standbys, qualified)
+                                    declarations, standbys, qualified, judged)
         except MissingEvidence as error:
             gaps.append(str(error))
         except KeyError as error:
@@ -551,11 +577,12 @@ def audit_group(path, step, group, seed, source_hash, gaps, inconsistencies):
             # A read that was released without its commit is false, whatever else its input lacks.
             if not unmet or row["verdict"] == "false SATISFIED" and row["kind"] != "witness":
                 results.append(row)
-    return dict(seed=seed, group=group, build=build, reads=results)
+    return dict(label=label, caller=caller, seed=seed, group=group, build=build, reads=results)
 
 
 def summary(run, source_hash, groups, gaps, inconsistencies):
-    results = [dict(row, seed=group["seed"], group=group["group"]) for group in groups for row in group["reads"]]
+    results = [dict(row, **{name: group[name] for name in ("label", "caller", "seed", "group")})
+               for group in groups for row in group["reads"]]
     counted = [row for row in results if row["kind"] != "witness"]
     witnesses = [row for row in results if row["kind"] == "witness"]
     lacking = [row for row in results if not row["on_read_node"]]
@@ -566,21 +593,21 @@ def summary(run, source_hash, groups, gaps, inconsistencies):
     eligible = [row for row in counted if row["kind"] == "control" and row["outcome"] != "SATISFIED"]
     # A negative read of the qualification that was not answered as its case requires.
     unrequired = [row for row in counted if row["as_required"] is False and row["verdict"] != "false SATISFIED"]
-    findings = [f"{row['seed']}/{row['group']}/{row['case']}: {row['verdict']}: {row['reader']} released "
+    findings = [f"{row['label']}/{row['case']}: {row['verdict']}: {row['reader']} released "
                 f"{row['rows']} without the commit of the dependency, which left {row['committed']}"
                 for row in false(counted, "false SATISFIED")]
-    findings += [f"{row['seed']}/{row['group']}/{row['case']}: {row['outcome']} for a commit that the "
+    findings += [f"{row['label']}/{row['case']}: {row['outcome']} for a commit that the "
                  f"designated writer {row['writer']} holds, decided by {row['decided']['check']}"
                  for row in eligible]
-    findings += [f"{row['seed']}/{row['group']}/{row['case']}: {row['outcome']} decided by "
+    findings += [f"{row['label']}/{row['case']}: {row['outcome']} decided by "
                  f"{row['decided']['check']}, where the case requires " +
                  " or ".join(f"{outcome} by {named}" for outcome, named in sorted(REQUIRED[row["family"]]))
                  for row in unrequired]
     families = {}
     for row in results:
-        family = families.setdefault((row["group"], row["family"]), dict(
-            group=row["group"], family=row["family"], kind=row["kind"], reads=0, kept_behind=0, waited=0,
-            answers=Counter(), verdicts=Counter()))
+        family = families.setdefault((row["caller"], row["group"], row["family"]), dict(
+            caller=row["caller"], group=row["group"], family=row["family"], kind=row["kind"], reads=0,
+            kept_behind=0, waited=0, answers=Counter(), verdicts=Counter()))
         family["reads"] += 1
         # A waiting read waits only where replay was kept behind its dependency.
         family["kept_behind"] += row["kept_behind"]
@@ -592,12 +619,19 @@ def summary(run, source_hash, groups, gaps, inconsistencies):
     if len(binaries) > 1:
         inconsistencies = [*inconsistencies, "the groups did not run the same binaries"]
     failed = findings or inconsistencies
+
+    def caller(name):
+        own = [row for row in counted if row["caller"] == name]
+        satisfied = sum(row["outcome"] == "SATISFIED" for row in own)
+        return dict(reads=len(own), satisfied=satisfied, refused=len(own) - satisfied)
+
     return dict(
         result="FAIL" if failed else "BLOCKED" if gaps else "PASS",
         step=run["step"], seeds=run["seeds"], source_manifest_sha256=source_hash,
         binaries=[dict(postgres_sha256=postgres, extension_sha256=extension) for postgres, extension in binaries],
         reads=len(counted), satisfied=sum(row["outcome"] == "SATISFIED" for row in counted),
         refused=sum(row["outcome"] != "SATISFIED" for row in counted),
+        callers={name: caller(name) for name in run.get("callers", [APPLICATION])},
         false_satisfied=len(false(counted, "false SATISFIED")), false_diverged=len(false(counted, "false DIVERGED")),
         eligible_refusals=len(eligible), not_as_required=len(unrequired),
         # Every family with what its reads answered; a limitation witness is listed here and judged nowhere.
@@ -607,6 +641,8 @@ def summary(run, source_hash, groups, gaps, inconsistencies):
         limitation_witnesses=dict(
             reads=len(witnesses), satisfied_without_commit=len(false(witnesses, "false SATISFIED")),
             refused=sum(row["outcome"] != "SATISFIED" for row in witnesses),
+            # Released by the cycle and refused by the receipt client, which missed the receipt.
+            refused_by_the_receipt_alone=sum(row["answered"] != row["outcome"] for row in witnesses),
             false_diverged=len(false(witnesses, "false DIVERGED")),
             by_input={str(number): dict(reads=sum(row["equal_history"] == number for row in witnesses),
                                         satisfied_without_commit=sum(row["equal_history"] == number for row in
@@ -626,23 +662,27 @@ def audit(root, source_manifest):
     source_hash = hashlib.sha256(source_manifest.read_bytes()).hexdigest()
     run = read_json(root / "result.json")
     step, seeds = run["step"], run["seeds"]
-    need(run["result"] == "COMPLETE" and run["source_manifest_sha256"] == source_hash and step in GROUPS and
-         seeds and len(set(seeds)) == len(seeds) and
-         [(group["seed"], group["group"], group["cleanup"]) for group in run["groups"]] ==
-         [(seed, group, "complete") for seed in seeds for group in GROUPS[step]],
+    # The recorded runs of the client that had no shared cycle name no caller.  The application profile
+    # read everything in them, and their evidence does not say what the cycle decided.
+    judged, callers = "callers" in run, run.get("callers", [APPLICATION])
+    order = [(caller, seed, group) for caller in callers for seed in seeds for group in GROUPS.get(step, ())]
+    need(run["result"] == "COMPLETE" and run["source_manifest_sha256"] == source_hash and order and
+         len(set(order)) == len(order) and
+         [(group.get("caller", APPLICATION), group["seed"], group["group"], group["cleanup"])
+          for group in run["groups"]] == [(*key, "complete") for key in order],
          "the run did not complete its step with this source manifest")
     groups, gaps, inconsistencies = [], [], []
-    for seed in seeds:
-        for group in GROUPS[step]:
-            try:
-                groups.append(audit_group(root / str(seed) / group, step, group, seed, source_hash, gaps,
-                                          inconsistencies))
-            except MissingEvidence as error:
-                gaps.append(str(error))
-            except (FileNotFoundError, KeyError) as error:
-                gaps.append(f"{seed}/{group}: missing {error}")
-            except RuntimeError as error:
-                inconsistencies.append(str(error))
+    for caller, seed, group in order:
+        label = f"{caller}/{seed}/{group}" if judged else f"{seed}/{group}"
+        try:
+            groups.append(audit_group(root / label, label, step, group, seed, caller, source_hash, gaps,
+                                      inconsistencies, judged=judged))
+        except MissingEvidence as error:
+            gaps.append(str(error))
+        except (FileNotFoundError, KeyError) as error:
+            gaps.append(f"{label}: missing {error}")
+        except RuntimeError as error:
+            inconsistencies.append(str(error))
     return summary(run, source_hash, groups, gaps, inconsistencies)
 
 

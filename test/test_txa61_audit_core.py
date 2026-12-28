@@ -73,6 +73,10 @@ class ReadTests(unittest.TestCase):
                 self.assertEqual(["unbound-read"], codes(core.read_findings(read(binding=binding))))
                 self.assertEqual([], core.read_findings(read(binding=binding), bound=False))
 
+    def test_a_cycle_that_refused_a_dependency_for_its_missing_lineage_had_nothing_to_bind(self):
+        self.assertEqual([], core.read_findings(refused("INVALID_TOKEN", reason="BINDING", binding=None)))
+        self.assertEqual(["unbound-read"], codes(core.read_findings(refused("AUTHORITY_UNKNOWN", binding=None))))
+
     def test_missing_evidence_is_a_finding(self):
         for row in (read(), refused("TOPOLOGY_CHANGED")):
             with self.subTest(outcome=row["outcome"]):

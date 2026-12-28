@@ -78,7 +78,9 @@ def audit_target_record(target_record, record, label):
     return "target_wal_unknown"
 
 
-def verify_write(row):
+def verify_write(row, *, receipt=False):
+    """The write that a token names, from the rows and the WAL of its writer.  A receipt also names its
+    transaction."""
     a = parse_exact_token(row["token"])
     label = row["request"]
     check(a.request == label and (row["system"], row["database"]) == (a.system, a.database),
@@ -97,9 +99,10 @@ def verify_write(row):
           (row["operation"], returned[2], a.xid & 0xFFFFFFFF) and heap["start"] < heap["end"] <= a.start,
           f"{label}: heap WAL evidence differs")
     before, after = row["before"], row["after"]
-    expected = [[row["key"], row["value"]]]
+    expected = [[row["key"], row["value"], *([a.xid] if receipt else [])]]
+    check(not receipt or row["operation"] == "insert", f"{label}: a receipt is inserted")
     if row["operation"] == "insert":
-        check(before == [] and after == expected and returned[:2] == expected[0],
+        check(before == [] and after == expected and returned[:2] == expected[0][:2],
               f"{label}: incorrect independent insert observation")
     elif row["operation"] == "update":
         check(len(before) == 1 and before[0][0] == row["key"] and after == expected and

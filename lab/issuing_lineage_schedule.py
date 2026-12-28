@@ -10,6 +10,11 @@ that run the same read sequence on a commit the read node does hold.
 Every random choice is made here, from the seed alone and before the group
 runs.  The driver retains the schedule it ran and the audit recomputes it.
 
+The application profile reads one row of its table for each dependency, and
+the receipt client the receipt of its request.  Both follow the same plan: the
+cases, the issuers, the read nodes and their order are the same, and only the
+written row differs.
+
 There are two steps.  The sensitivity step ran on the client before a
 dependency was bound to its issuing lineage; its plans are kept so that the
 evidence of that run can still be audited.  The qualification step reads the
@@ -24,6 +29,7 @@ from itertools import product
 SENSITIVITY = "sensitivity"
 QUALIFICATION = "qualification"
 SEEDS = (59001, 59002)
+CALLERS = APPLICATION, RECEIPT = "application", "receipt"
 ISOLATIONS = (("rc", "read committed"), ("rr", "repeatable read"))
 # The value of every row that a scheduled update changes.  The rows are written
 # before the histories separate, so each of them starts with the same row.
@@ -150,11 +156,19 @@ FAMILIES = {
 GROUPS = {step: tuple(groups) for step, groups in FAMILIES.items()}
 
 
-def plan(step, group, seed):
+def _receipt(entry):
+    """The same entry for the receipt client: it inserts one row, whose key is the request."""
+    return dict(entry, operation="insert", key=entry["request"], value=f"op-{entry['request']}")
+
+
+def plan(step, group, seed, caller=APPLICATION):
     equal, families, provider = FAMILIES[step][group]
     # The sensitivity step read a shared dependency without a wait only.
     scheduled = dict(equal=list(equal), **_reads(families, _rng(step, group, seed),
                                                  (False,) if provider is None else (False, True)))
     if provider is not None:
         scheduled["provider"] = provider
+    if caller == RECEIPT:
+        scheduled.update(reads=[_receipt(entry) for entry in scheduled["reads"]],
+                         **{name: _receipt(scheduled[name]) for name in ("shared", "lost") if name in scheduled})
     return scheduled

@@ -32,7 +32,8 @@ def read_findings(row, *, bound=True):
             found.append(("core-differs", f"{outcome} after {decided} of the cycle, in time: {in_time}"))
     if outcome != "SATISFIED" and row.get("value") is not None:
         found.append(("value-with-refusal", f"{outcome} came with {row['value']}"))
-    if bound and decided is not None and row.get("binding") != "issuing-lineage":
+    # A cycle that refuses a dependency because it names no lineage has nothing to bind it to.
+    if bound and decided not in (None, "INVALID_TOKEN") and row.get("binding") != "issuing-lineage":
         found.append(("unbound-read", f"the dependency was bound to {row.get('binding')}"))
     return found
 

@@ -1,0 +1,844 @@
+"""The shared-core suite on disposable servers.
+
+Both callers of the protected cycle run every case: a session whose connection is replaced, a backend
+that is exchanged below the connection, an endpoint that proves nothing, a library that was loaded in
+another way, requests that share a session, and a cascading standby whose upstream is promoted.  Each
+case keeps what the client answered, what the servers logged for it and what the data show once no
+backend of the case is left."""
+
+import ctypes
+import os
+import time
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import asdict
+from threading import Timer
+from types import SimpleNamespace
+
+import psycopg2
+from psycopg2 import _psycopg
+
+import application_profile
+import contract_sql
+import receipt_workload
+import shared_core_plan as plan
+from application_fixture import APP_READER, APP_WRITER, ApplicationFixture
+from callers import CALLERS, ReceiptCaller, write
+from capture_boundaries import configure
+from capture_oracle import query, require, settle_catalogs, value
+from direct_fixture import PROBE_USER, READER_USER, TracedClient, not_opened, recorded
+from direct_transport import DirectTransport
+from issuing_lineage_cases import equal_histories, flushed, identity
+from lineage import history_bytes, parse_exact_token
+from lineage_lab import advance, observe
+from outcomes import Refusal
+from record_verification import record_verified
+from request_bounds import Deadline
+from statement_relay import SOURCE, Relay
+
+RELAY_RULE = f"hostnossl all all {SOURCE}/32 scram-sha-256\n"
+WAIT_MS = 10000
+LIBRARY = "pg_txanchor"
+OTHER_USER = "txa61_other"
+
+
+def opening(sql):
+    """The text of a statement up to its first parameter, with single spaces."""
+    return " ".join(sql.split()).partition("%s")[0]
+
+
+ROLE_SQL = {"receipt": receipt_workload.READER_ROLE_SQL, "application": application_profile.READER_ROLE_SQL}
+READ_SQL = {"receipt": receipt_workload.RECEIPTS_SQL, "application": application_profile.APPLICATION_SQL}
+WRITE_SQL = {"receipt": receipt_workload.WRITE_SQL, "application": application_profile.WRITE_SQL["insert"]}
+
+
+def write_statements(caller):
+    """How each statement of a write begins, as the relay recognises it."""
+    return {name: opening(sql) for name, sql in dict(
+        begin=contract_sql.BEGIN_SQL, arm=contract_sql.ARM_SQL, write=WRITE_SQL[caller.name],
+        transaction_id=contract_sql.TRANSACTION_ID_SQL, commit=contract_sql.COMMIT_SQL,
+        take=contract_sql.TAKE_SQL).items()}
+
+
+def read_statements(caller):
+    return {name: opening(sql) for name, sql in dict(
+        role=ROLE_SQL[caller.name], observe=contract_sql.OBSERVE_SQL, wait=contract_sql.WAIT_SQL,
+        begin=contract_sql.BEGIN_READ["read committed"], read=READ_SQL[caller.name],
+        commit=contract_sql.COMMIT_SQL).items()}
+
+
+class RelayedTransport(DirectTransport):
+    """The direct transport without the authentication of the server, which a relay takes away."""
+
+    @staticmethod
+    def _authenticated(connection):
+        return True
+
+
+class RelayedClient(TracedClient):
+    """The suites' client on connections without TLS that end in the relay."""
+
+    transport_class = RelayedTransport
+
+    def __init__(self, *args, ports, **options):
+        super().__init__(*args, **options)
+        self._ports = ports
+
+    def _connect(self, endpoint, declaration, *, user=None, **_):
+        self.dials.append(endpoint.label)
+        return psycopg2.connect(
+            host="127.0.0.1", port=self._ports[endpoint.label], dbname=declaration.database, user=user or self.user,
+            passfile=str(self.passfile), sslmode="disable", gssencmode="disable", options="-c datestyle=ISO",
+            application_name="txa4-direct")
+
+
+class UnprovedClient(RelayedClient):
+    """A client whose connections were made without TLS, with the transport that every client has."""
+
+    transport_class = DirectTransport
+
+
+TUPLES_OK = 2
+CONVERT = {16: "t".__eq__, 20: int, 23: int}
+
+
+def extended(connection, sql):
+    """Send one statement without parameters in the extended query protocol, which psycopg2 never uses,
+    and return its first row."""
+    libpq = ctypes.CDLL(_psycopg.__file__)
+    libpq.PQexecParams.restype = ctypes.c_void_p
+    libpq.PQexecParams.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, *[ctypes.c_void_p] * 4,
+                                   ctypes.c_int]
+    libpq.PQresultStatus.argtypes = libpq.PQclear.argtypes = libpq.PQnfields.argtypes = [ctypes.c_void_p]
+    libpq.PQftype.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libpq.PQgetvalue.restype = ctypes.c_char_p
+    libpq.PQgetvalue.argtypes = libpq.PQgetisnull.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    result = libpq.PQexecParams(connection.pgconn_ptr, sql.encode(), 0, None, None, None, None, 0)
+    try:
+        status = libpq.PQresultStatus(result)
+        require(status == TUPLES_OK, f"the statement in the extended protocol ended with status {status}")
+        return tuple(None if libpq.PQgetisnull(result, 0, column) else
+                     CONVERT.get(libpq.PQftype(result, column), str)(libpq.PQgetvalue(result, 0, column).decode())
+                     for column in range(libpq.PQnfields(result)))
+    finally:
+        libpq.PQclear(result)
+
+
+class ExtendedFirstClient(TracedClient):
+    """A client whose driver reaches the library first, with a statement in the extended protocol."""
+
+    def _connect(self, endpoint, declaration, **options):
+        connection = super()._connect(endpoint, declaration, **options)
+        if not options.get("cancel"):
+            extended(connection, "SELECT txanchor.validate(NULL::pg_catalog.text)")
+        return connection
+
+
+class ExtendedOpening(DirectTransport):
+    """The transport of a driver that sends its first statements in the extended protocol."""
+
+    simple = False
+
+    def send(self, sql, *params):
+        if self.simple or sql not in (contract_sql.SESSION_SQL, contract_sql.NEGOTIATE_SQL):
+            self.simple = True
+            return super().send(sql, *params)
+        return extended(self.check(), sql)
+
+
+class ExtendedOpeningClient(TracedClient):
+    transport_class = ExtendedOpening
+
+
+# The clients whose sessions begin in the extended protocol.
+EXTENDED = {"extended-protocol": ExtendedFirstClient, "shared-preload-extended": ExtendedFirstClient,
+            "extended-negotiation": ExtendedOpeningClient}
+
+
+class SharedCoreFixture(ApplicationFixture):
+    """Servers that log every statement, and that accept connections without TLS from the relay only."""
+
+    def __init__(self, *args, **options):
+        super().__init__(*args, **options)
+        self.relay = Relay()
+
+    def start(self, node):
+        rules = node.data / "pg_hba.conf"
+        if RELAY_RULE not in rules.read_text():
+            with rules.open("a") as stream:
+                stream.write(RELAY_RULE)
+        configure(node.data, log_statement="all", log_connections="on")
+        super().start(node)
+
+    def close(self):
+        try:
+            self.relay.close()
+        finally:
+            super().close()
+
+    @contextmanager
+    def observer(self, node):
+        """A privileged connection of the driver.  Its own statements are not logged."""
+        with node.connection() as connection:
+            query(connection, "SET log_statement = none")
+            yield connection
+
+    @contextmanager
+    def recorded(self, kind, **row):
+        """Keep one row, with the part of every server log that was written meanwhile."""
+        def sizes():
+            return {name: (self.evidence.path / f"{name}.log").stat().st_size for name in self.running}
+
+        before = sizes()
+        yield row
+        row["logs"] = {name: [before.get(name, 0), size] for name, size in sizes().items()}
+        self.evidence.save(kind, row)
+
+    def reload(self, node, **options):
+        configure(node.data, **options)
+        self.programs.run("cluster.log", "pg_ctl", "-D", node.data, "reload")
+        self.wait(node, lambda conn: all(value(conn, f"SHOW {name}") == setting
+                                         for name, setting in options.items()), "the reload of the settings")
+
+
+def compare(differences, row, expected, found):
+    """A result that differs from the plan does not keep the other cases from running."""
+    if found != expected:
+        differences.append(f"{row['case']} of the {row['caller']} client: expected {expected}, got {found}")
+
+
+def as_planned(differences):
+    require(not differences, "\n".join(["results that differ from the plan:", *differences]))
+
+
+class Sessions:
+    """A writer with two standbys, both callers, and what every group of cases needs."""
+
+    def __init__(self, fixture):
+        self.fixture, self.relay = fixture, fixture.relay
+        self.writer = fixture.init_writer("writer")
+        base = fixture.backup(self.writer, "base")
+        self.reader, self.second = (fixture.standby(base, name, upstream=self.writer) for name in ("reader", "second"))
+        for node in (self.reader, self.second):
+            fixture.ready(node)
+        self.nodes = {node.name: node for node in (self.writer, self.reader, self.second)}
+        self.declare()
+        self.callers = [make(fixture) for make in CALLERS.values()]
+        self.observers, self.differences = {}, []
+
+    def declare(self, **endpoints):
+        """Designate the writer and both standbys; `endpoints` replaces single ones."""
+        fixture, readers = self.fixture, [self.reader, self.second]
+        fixture.declare(fixture.authority(self.writer, readers), self.writer, readers, other=endpoints.items())
+
+    @contextmanager
+    def watched(self):
+        """The driver's own connections, open while the cases run."""
+        with ExitStack() as stack:
+            self.observers = {name: stack.enter_context(self.fixture.observer(node))
+                              for name, node in self.nodes.items()}
+            yield
+
+    # --- one case ------------------------------------------------------------------------------------
+
+    def ended(self, backends):
+        """Wait until no backend of a case is left: what is not committed then never will be."""
+        stop = time.monotonic() + 30
+        for observer in self.observers.values():
+            while value(observer, "SELECT count(*) FROM pg_stat_activity WHERE pid = ANY(%s)", backends):
+                require(time.monotonic() < stop, f"backends of the case are still there: {backends}")
+                time.sleep(0.002)
+
+    def capture(self, caller, case, expected, during=None, *, request=None, transport="direct", session=None,
+                deadline=None, group, keep=None, **options):
+        """One write and what the writer holds for it afterwards.
+
+        `during(session, row, after)` disturbs the cycle; what it leaves in `after` is closed once the
+        session has ended.  With `session` the write shares a session with others.  `keep` is kept with
+        the result."""
+        request = request or f"{case}-{caller.name}"
+        with self.fixture.recorded("core-writes", group=group, case=case, caller=caller.name, request=request,
+                                   key=caller.key(request), transport=transport, others=[], replaced=False,
+                                   **keep or {}) as row:
+            def cycle(session):
+                row["leased"] = session._identity[2]
+                if during is not None:
+                    during(session, row, after)
+                begun = time.monotonic()
+                result = caller.capture(session, request, **options)
+                row.update(recorded(result), token=caller.token(result), seconds=time.monotonic() - begun,
+                           lineage=caller.lineage(result), trace=list(session.trace))
+
+            with ExitStack() as after:
+                if session is not None:
+                    session.trace.clear()
+                    cycle(session)
+                else:
+                    with caller.client.open(writer=True, deadline=deadline) as own:
+                        cycle(own)
+            self.ended([row["leased"], *row["others"]] if session is None else row["others"])
+            self.examine(caller, row)
+        compare(self.differences, row, expected, (row["outcome"], row["state"], row["reason"]))
+        return result_of(row)
+
+    def examine(self, caller, row):
+        """The rows of the request, their transactions, and the COMMIT record that a token names."""
+        observer = self.observers[self.writer.name]
+        row["effects"] = caller.effects(observer, row["request"])
+        if row["token"] is not None:
+            anchor = parse_exact_token(row["token"])
+            row["commit"] = dict(asdict(record_verified(observer, anchor)), xid=anchor.xid, request=anchor.request,
+                                 status=value(observer, "SELECT pg_xact_status(%s::xid8)", str(anchor.xid)))
+
+    def read(self, caller, case, expected, dependency, during=None, *, node=None, transport="direct", session=None,
+             group, **options):
+        """One read of a dependency, and what the writer holds for the request that issued it."""
+        node, (request, captured) = node or self.reader, dependency
+        with self.fixture.recorded("core-reads", group=group, case=case, caller=caller.name, request=request,
+                                   key=caller.key(request), token=caller.token(captured), transport=transport,
+                                   reader=node.name, others=[], replaced=False) as row:
+            def cycle(session):
+                row["leased"] = session._identity[2]
+                if during is not None:
+                    during(session, row, after)
+                result = caller.read(session, request, captured, **options)
+                row.update(recorded(result), value=caller.returned(result), trace=list(session.trace))
+
+            with ExitStack() as after:
+                if session is not None:
+                    session.trace.clear()
+                    cycle(session)
+                else:
+                    with caller.client.open(node.name) as own:
+                        cycle(own)
+            row["effects"] = caller.effects(self.observers[self.writer.name], request)
+            row["xid"] = parse_exact_token(caller.token(captured)).xid
+        compare(self.differences, row, expected, (row["outcome"], row["reason"]))
+
+    def dependency(self, caller, request):
+        """A dependency that the reader has replayed."""
+        captured = write(caller, request)
+        self.fixture.await_replay(self.reader, parse_exact_token(caller.token(captured)).end)
+        return request, captured
+
+    # --- the other backend -----------------------------------------------------------------------------
+
+    def other(self, session, row, after, *, label=None):
+        """Another connection of the same login: a further client, or what a driver reconnects to."""
+        client = session._client
+        endpoint = session._endpoint if label is None else SimpleNamespace(label=label)
+        connection = client._connect(endpoint, session._declaration,
+                                     user=client.user if session._writer else client.reader_user)
+        after.callback(connection.close)
+        connection.autocommit = True
+        row["others"].append(connection.get_backend_pid())
+        return connection
+
+    def replace(self, session, row, after, way):
+        """Put another connection in the place of the one that the session was verified on."""
+        other = self.other(session, row, after)
+        if way == "same-object":
+            os.dup2(other.fileno(), session._connection.fileno())
+        else:
+            if way == "reconnected":
+                node = self.writer if session._writer else self.reader
+                require(value(self.observers[node.name], "SELECT pg_terminate_backend(%s, 5000)", row["leased"]),
+                        "the backend did not end")
+                session._connection.close()
+            session._connection = other
+        row["replaced"] = True
+
+    def prepare(self, caller, connection, state, request):
+        """Leave the backend of another client in one of the states of the plan."""
+        if state == "quiet":
+            query(connection, "SET client_min_messages = error")
+        if state in ("fresh", "quiet"):
+            return
+        # The library is loaded before the transaction starts, as in every client of the contract.
+        query(connection, contract_sql.NEGOTIATE_SQL)
+        if state == "idle":
+            return
+        query(connection, contract_sql.BEGIN_SQL)
+        if state == "busy":
+            query(connection, "SELECT pg_catalog.pg_current_xact_id()")
+        if state in ("armed", "twin", "armed-result", "twin-result"):
+            armed = request if state.startswith("twin") else f"{request}-other"
+            require(query(connection, contract_sql.ARM_SQL, armed) == [("ARMED",)], "the other client did not arm")
+            caller.write_as_other(connection, f"{request}-other")
+        if state.endswith("result"):
+            query(connection, contract_sql.COMMIT_SQL)
+
+    def exchange(self, session, other, statement, *, back=False, lost=False, skip=0):
+        """Exchange the backends of two relayed connections before a statement is delivered."""
+        own, foreign = self.relay.link(session._connection), self.relay.link(other)
+
+        def exchange(_):
+            self.relay.exchange(own, foreign)
+            if lost:
+                self.relay.lose_answer(own)
+
+        self.relay.before(own, statement, exchange, skip=skip)
+        if back:
+            self.relay.before(own, "", lambda _: self.relay.exchange(own, foreign))
+
+
+def result_of(row):
+    return SimpleNamespace(outcome=row["outcome"], token=row["token"], lineage=row["lineage"])
+
+
+def at(session, phase, action, *, stage=None):
+    """Run an action once, when the cycle reaches an observation point."""
+    done = []
+
+    def handler(session, name, details):
+        if name == phase and not done and stage in (None, details.get("stage")):
+            done.append(name)
+            action()
+
+    session.handler = handler
+
+
+# --- the groups ------------------------------------------------------------------------------------------
+
+def replaced(run):
+    """The adapter notices every replacement before it sends the next statement."""
+    for caller in run.callers:
+        for way in plan.WAYS:
+            for boundary, (phase, expected) in plan.REPLACED_WRITES.items():
+                def during(session, row, after):
+                    def replace():
+                        run.replace(session, row, after, way)
+                    replace() if phase is None else at(session, phase, replace)
+
+                run.capture(caller, f"{way}-{boundary}", expected, during, group="replaced")
+        dependency = run.dependency(caller, f"replaced-reads-{caller.name}")
+        for boundary, phase in plan.REPLACED_READS.items():
+            def during(session, row, after):
+                def replace():
+                    run.replace(session, row, after, "another")
+                replace() if phase is None else at(session, caller.snapshot if phase == "snapshot" else phase, replace)
+
+            run.read(caller, f"replaced-{boundary}", ("TOPOLOGY_CHANGED", "CONNECTION"), dependency, during,
+                     group="replaced")
+
+
+def exchanged(run):
+    """Nothing tells the adapter that it talks to another backend: the answers have to."""
+    ports = {name: run.relay.listen(node.port) for name, node in run.nodes.items()}
+    for caller in run.callers:
+        caller.renew(make=RelayedClient, ports=ports)
+        statements = write_statements(caller)
+        for case, swap in {**plan.SWAPPED_WRITES, **plan.WITNESSES}.items():
+            expected = getattr(swap, caller.name)
+            if expected is None:
+                continue
+
+            def during(session, row, after):
+                other = run.other(session, row, after)
+                run.prepare(caller, other, swap.other, row["request"])
+                if swap.commits:
+                    # Run before the connection is closed, once the session has ended.
+                    after.callback(query, other, "COMMIT")
+                run.exchange(session, other, statements[swap.statement], back=swap.back, lost=swap.lost)
+                row["exchanged"] = True
+
+            run.capture(caller, case, expected, during, transport="relay", **swap.options,
+                        group="witness" if case in plan.WITNESSES else "exchanged")
+        for case, (statement, expected) in plan.LOST_WRITES.items():
+            def during(session, row, after):
+                link = run.relay.link(session._connection)
+                run.relay.before(link, statements[statement], lambda _: run.relay.lose_answer(link))
+
+            run.capture(caller, case, expected, during, transport="relay", group="lost")
+        exchanged_reads(run, caller, read_statements(caller))
+        caller.renew()
+
+
+def exchanged_reads(run, caller, statements):
+    dependency = run.dependency(caller, f"moved-reads-{caller.name}")
+    for name, (statement, skip, expected) in plan.SWAPPED_READS.items():
+        waits, options = name in plan.WAITING, {}
+        if waits:
+            # The reader is behind, so the cycle has to wait.
+            run.fixture.pause(run.reader)
+            request = f"moved-{name}-{caller.name}"
+            dependency = request, write(caller, request)
+            run.fixture.await_replay(run.second, parse_exact_token(caller.token(dependency[1])).end)
+            options = dict(wait_ms=WAIT_MS)
+
+        def during(session, row, after):
+            other = run.other(session, row, after, label=run.second.name if name in plan.ELSEWHERE else None)
+            run.exchange(session, other, statements[statement], back=True, skip=skip)
+            if name == "wait":
+                at(session, "wait_started", lambda: resume_soon(run, after))
+
+        run.read(caller, f"moved-{name}", expected, dependency, during, transport="relay", group="exchanged", **options)
+        if waits:
+            run.fixture.resume(run.reader)
+            run.fixture.await_replay(run.reader, parse_exact_token(caller.token(dependency[1])).end)
+
+    def during(session, row, after):
+        link = run.relay.link(session._connection)
+        run.relay.before(link, statements["read"], lambda _: run.relay.lose_answer(link))
+
+    run.read(caller, "lost-read", ("TOPOLOGY_CHANGED", None), dependency, during, transport="relay", group="lost")
+
+
+def resume_soon(run, after):
+    timer = Timer(0.2, run.fixture.resume, [run.reader])
+    after.callback(timer.join)
+    timer.start()
+
+
+def unproved(run):
+    """Without proof of the node there is no session, and the server sees no statement."""
+    fixture, targets = run.fixture, (run.writer, run.reader)
+    ports = {name: run.relay.listen(node.port) for name, node in run.nodes.items()}
+    presented = {node.name: fixture.endpoint(node) for node in targets}
+    foreign = fixture.endpoint(run.second)
+    changes = {"other-certificate": dict(ca=foreign["ca"]), "other-name": dict(host=foreign["host"]),
+               "moved-address": dict(port=foreign["port"])}
+    for case, reason in plan.UNPROVED.items():
+        run.declare(**{name: {**endpoint, **changes.get(case, {})} for name, endpoint in presented.items()})
+        if case == "tls-off":
+            for node in targets:
+                fixture.reload(node, ssl="off")
+        for caller in run.callers:
+            if case == "tls-skipped":
+                caller.renew(make=UnprovedClient, ports=ports)
+            for node in targets:
+                with fixture.recorded("core-unproved", case=case, caller=caller.name, target=node.name) as row:
+                    try:
+                        with caller.client.open(node.name, writer=node is run.writer):
+                            raise RuntimeError(f"{case}: a session was opened without proof of its node")
+                    except Refusal as refusal:
+                        row.update(not_opened(refusal))
+                require((row["outcome"], row["reason"]) == ("AUTHORITY_UNKNOWN", reason),
+                        f"{case} on {node.name}: {row['outcome']} ({row['reason']})")
+            if case == "tls-skipped":
+                caller.renew()
+        if case == "tls-off":
+            for node in targets:
+                fixture.reload(node, ssl="on")
+    run.declare()
+
+
+def second_request(run):
+    """A session serves one request: another one is refused at once, whoever sends it."""
+    for caller in run.callers:
+        dependency = request, captured = run.dependency(caller, f"second-request-{caller.name}")
+
+        def during(session, row, after):
+            def ask():
+                # The answer needs no server: it comes while the first request holds the lease.
+                begun = time.monotonic()
+                answers = [caller.read(session, request, captured)]
+                if not isinstance(caller, ReceiptCaller):
+                    # The other workload, on the same session.
+                    answers.append(session.protected_read(request, caller.token(captured),
+                                                          lineage=caller.lineage(captured)))
+                row["second"] = [recorded(answer) for answer in answers]
+                row["second_seconds"] = time.monotonic() - begun
+
+            at(session, "pre_snapshot", ask)
+
+        run.read(caller, "second-request", ("SATISFIED", None), dependency, during, group="kept")
+
+
+def loaded(run, *cases):
+    """The first write of a session gets its token however the library came into the backend."""
+    observer = run.observers[run.writer.name]
+    for caller in run.callers:
+        for case in cases:
+            if case == "session-preload":
+                query(observer, f"ALTER ROLE {caller.user} SET session_preload_libraries = '{LIBRARY}'")
+            # Whether the library is there before the first statement of this login: a backend that
+            # has to load it inside the transaction refuses to arm.
+            declaration = caller.client.authority_file.load()
+            with closing(caller.client._connect(declaration.endpoint(declaration.writer, writer=True), declaration,
+                                                user=caller.user)) as first:
+                first.autocommit = True
+                query(first, "BEGIN")
+                answer = value(first, "SELECT txanchor.arm('first-block')")
+            require(answer == ("ARMED" if "preload" in case else "UNSUPPORTED:LATE_LOAD"),
+                    f"{case}: arm in a first block answered {answer}")
+            if case in EXTENDED:
+                caller.renew(make=EXTENDED[case])
+            run.capture(caller, f"load-{case}", plan.EXACT, group="loaded", keep=dict(first_block=answer))
+            if case == "session-preload":
+                query(observer, f"ALTER ROLE {caller.user} RESET session_preload_libraries")
+            if case in EXTENDED:
+                caller.renew()
+
+
+def kept(run):
+    """Requests that share a session share its negotiation, and nothing else."""
+    fixture, observer = run.fixture, run.observers[run.writer.name]
+    for caller in run.callers:
+        with fixture.recorded("core-sessions", case="kept-writes", caller=caller.name, requests=plan.REQUESTS) as row:
+            with caller.client.open(writer=True) as session:
+                row["leased"] = session._identity[2]
+                for number in range(plan.REQUESTS):
+                    run.capture(caller, f"kept-{number}", plan.EXACT, session=session, group="kept")
+        dependency = run.dependency(caller, f"kept-reads-{caller.name}")
+        with fixture.recorded("core-sessions", case="kept-reads", caller=caller.name, requests=plan.REQUESTS) as row:
+            with caller.client.open(run.reader.name) as session:
+                row["leased"] = session._identity[2]
+                for number in range(plan.REQUESTS):
+                    run.read(caller, f"kept-{number}", ("SATISFIED", None), dependency, session=session, group="kept")
+        # The same request again, after its first row is gone: the token of the second transaction.
+        request = f"without-transaction-id-{caller.name}"
+        run.capture(caller, "with-transaction-id", plan.EXACT, request=request, group="kept")
+        caller.forget(observer, request)
+        run.capture(caller, "without-transaction-id", plan.EXACT, request=request, group="kept",
+                    read_transaction_id=False)
+        for number in range(plan.AFTER_CHECKPOINT):
+            query(observer, "CHECKPOINT")
+            run.capture(caller, f"after-checkpoint-{number}", plan.EXACT, group="kept")
+
+
+def changed_users(run):
+    """A session that runs as another user has to negotiate again; the server refuses what that user
+    may not do."""
+    observer = run.observers[run.writer.name]
+    query(observer, f"CREATE ROLE {OTHER_USER} NOLOGIN")
+    query(observer, f"GRANT {OTHER_USER} TO {PROBE_USER}, {READER_USER}, {APP_WRITER}, {APP_READER}")
+    query(observer, f"GRANT USAGE ON SCHEMA txanchor TO {OTHER_USER}")
+    query(observer, f"GRANT EXECUTE ON FUNCTION txanchor.negotiate() TO {OTHER_USER}")
+    settle_catalogs(observer)
+    for caller in run.callers:
+        with caller.client.open(writer=True) as session:
+            run.capture(caller, "writer-user-before", plan.EXACT, session=session, group="roles")
+            query(session._connection, f"SET ROLE {OTHER_USER}")
+            run.capture(caller, "writer-user", plan.USERS["writer-user"], session=session, group="roles")
+        dependency = run.dependency(caller, f"reader-user-{caller.name}")
+        with caller.client.open(run.reader.name) as session:
+            run.read(caller, "reader-user-before", ("SATISFIED", None), dependency, session=session, group="roles")
+            query(session._connection, f"SET ROLE {OTHER_USER}")
+            run.read(caller, "reader-user", plan.USERS["reader-user"], dependency, session=session, group="roles")
+
+
+def changed_privileges(run):
+    """The role of a reader is checked in every cycle: an earlier read of the session proves nothing."""
+    fixture, observer = run.fixture, run.observers[run.writer.name]
+
+    def change(statement):
+        query(observer, statement)
+        fixture.await_replay(run.reader, flushed(run.writer))
+
+    for caller in run.callers:
+        receipt = isinstance(caller, ReceiptCaller)
+        role, column = ("txanchor_reader", "payload") if receipt else (APP_READER, "value")
+        needed = "SELECT (op_id)" if receipt else "SELECT"
+        extra = {"truncate": f"TRUNCATE ON {caller.table}", "insert-column": f"INSERT ({column}) ON {caller.table}",
+                 "update-column": f"UPDATE ({column}) ON {caller.table}",
+                 "arm": "EXECUTE ON FUNCTION txanchor.arm(text)",
+                 "take": "EXECUTE ON FUNCTION txanchor.take_commit_token(text)"}
+        dependency = run.dependency(caller, f"roles-{caller.name}")
+        with caller.client.open(run.reader.name) as session:
+            for case, expected in plan.ROLES.items():
+                run.read(caller, f"before-{case}", ("SATISFIED", None), dependency, session=session, group="roles")
+                granted, revoked = f"GRANT %s TO {role}", f"REVOKE %s FROM {role}"
+                if case == "no-select":
+                    granted, revoked, privilege = revoked, granted, f"{needed} ON {caller.table}"
+                else:
+                    privilege = extra[case]
+                change(granted % privilege)
+                run.read(caller, f"role-{case}", (expected, expected.partition(":")[2]), dependency, session=session,
+                         group="roles")
+                change(revoked % privilege)
+    settle_catalogs(observer)
+
+
+HOSTILE_PATH = """
+    CREATE SCHEMA hostile;
+    CREATE DOMAIN hostile.timestamptz AS pg_catalog.int4;
+    CREATE DOMAIN hostile.text AS pg_catalog.int4;
+    CREATE FUNCTION hostile.pg_cancel_backend(pg_catalog.int4) RETURNS pg_catalog.bool
+        LANGUAGE sql AS 'SELECT false';
+    CREATE FUNCTION hostile.never(pg_catalog.int4, pg_catalog.int4) RETURNS pg_catalog.bool
+        LANGUAGE sql AS 'SELECT false';
+    CREATE FUNCTION hostile.never(pg_catalog.timestamptz, pg_catalog.timestamptz) RETURNS pg_catalog.bool
+        LANGUAGE sql AS 'SELECT false';
+    CREATE OPERATOR hostile.= (LEFTARG = pg_catalog.int4, RIGHTARG = pg_catalog.int4, FUNCTION = hostile.never);
+    CREATE OPERATOR hostile.= (LEFTARG = pg_catalog.timestamptz, RIGHTARG = pg_catalog.timestamptz,
+                               FUNCTION = hostile.never);
+    CREATE VIEW hostile.pg_stat_activity AS SELECT 0 AS pid, now() AS backend_start WHERE false
+"""
+
+
+def hostile_path(run):
+    """The deadline ends a write that waits for a lock, on a login whose search path starts with
+    other functions, types and operators of the same names."""
+    observer = run.observers[run.writer.name]
+    query(observer, HOSTILE_PATH)
+    query(observer, "GRANT USAGE ON SCHEMA hostile TO PUBLIC")
+    settle_catalogs(observer)
+    for caller in run.callers:
+        query(observer, f"ALTER ROLE {caller.user} SET search_path = hostile, pg_catalog")
+
+        def during(session, row, after):
+            blocker = after.enter_context(run.fixture.observer(run.writer))
+            query(blocker, "BEGIN")
+            query(blocker, f"LOCK TABLE {caller.table} IN SHARE MODE")
+
+        path, = value(observer, "SELECT rolconfig FROM pg_roles WHERE rolname = %s", caller.user)
+        run.capture(caller, "hostile-path", plan.HOSTILE, during, deadline=Deadline(plan.HOSTILE_BUDGET),
+                    group="hostile", keep=dict(login=path))
+        query(observer, f"ALTER ROLE {caller.user} RESET search_path")
+
+
+def sessions(fixture):
+    run = Sessions(fixture)
+    with run.watched():
+        replaced(run)
+        exchanged(run)
+        second_request(run)
+        kept(run)
+        loaded(run, "by-negotiation", "extended-protocol", "extended-negotiation", "session-preload")
+        unproved(run)
+        changed_users(run)
+        changed_privileges(run)
+        hostile_path(run)
+    fixture.stop(run.writer)
+    configure(run.writer.data, shared_preload_libraries=LIBRARY)
+    fixture.start(run.writer)
+    with run.watched():
+        loaded(run, "shared-preload-extended")
+    as_planned(run.differences)
+
+
+# --- a cascading standby --------------------------------------------------------------------------------
+
+class Cascades:
+    """One writer and pairs of an upstream standby with a cascading one."""
+
+    PAIRS = ("designated", "during", "before", "equal")
+
+    def __init__(self, fixture):
+        self.fixture = fixture
+        self.writer = fixture.init_writer("writer")
+        base = fixture.backup(self.writer, "base")
+        self.nodes, self.upstream, self.written, self.differences = {"writer": self.writer}, {}, {}, []
+        for name in self.PAIRS:
+            first = fixture.standby(base, name, upstream=self.writer)
+            fixture.ready(first)
+            second = fixture.standby(base, f"{name}-cascade", upstream=first)
+            self.nodes.update({first.name: first, second.name: second})
+            self.upstream.update({first.name: "writer", second.name: first.name})
+        for node in self.nodes.values():
+            if node is not self.writer:
+                fixture.ready(node)
+        self.declare(self.writer)
+        self.callers = [make(fixture) for make in CALLERS.values()]
+
+    def declare(self, writer):
+        """Designate a writer with every standby that follows it, as far as the operator knows."""
+        fixture = self.fixture
+        readers = [node for node in self.nodes.values() if node is not writer and node.name != "writer"
+                   and node.name in fixture.running]
+        self.designated = writer
+        fixture.declare(fixture.authority(writer, readers), writer, readers)
+
+    def history(self, node):
+        """The timeline history file that a node replays or writes."""
+        with node.connection() as conn:
+            timeline = (observe(node, conn).completed.tli if value(conn, "SELECT pg_is_in_recovery()") else
+                        self.fixture.authority(node, []).history.tli)
+        return history_bytes(node.data / "pg_wal", timeline).decode("ascii")
+
+    def issue(self, caller, request):
+        """A dependency of the designated writer."""
+        captured = write(caller, request)
+        with self.designated.connection() as conn:
+            self.written[request] = caller.effects(conn, request)
+        return request, captured
+
+    def replay(self, name, end, timeline=None):
+        self.fixture.await_replay(self.nodes[name], end, timeline)
+
+    def read(self, caller, case, expected, dependency, name, during=None):
+        """One read on a standby, and what that standby holds for the dependency afterwards."""
+        node, (request, captured) = self.nodes[name], dependency
+        anchor = parse_exact_token(caller.token(captured))
+        with self.fixture.recorded("core-topology", case=case, caller=caller.name, request=request,
+                                   key=caller.key(request), token=caller.token(captured), reader=name, others=[],
+                                   upstream=self.upstream[name]) as row:
+            with caller.client.open(name) as session:
+                row["leased"] = session._identity[2]
+                if during is not None:
+                    at(session, "pre_snapshot", during)
+                result = caller.read(session, request, captured)
+                row.update(recorded(result), value=caller.returned(result), trace=list(session.trace))
+            with node.connection() as conn:
+                row["held"] = dict(effects=caller.effects(conn, request), record=asdict(record_verified(conn, anchor)),
+                                   completed=asdict(observe(node, conn).completed), end=anchor.end)
+            row.update(xid=anchor.xid, effects=self.written[request])
+            row["designated"] = self.designated.name
+            row["histories"] = dict(reader=self.history(node), designated=self.history(self.designated))
+        compare(self.differences, row, expected, (row["outcome"], row["reason"]))
+
+    def promoted(self, name):
+        """Promote an upstream and wait until its cascading standby replays the new timeline."""
+        self.fixture.promote(self.nodes[name])
+        advance(self.nodes[name], flushed(self.nodes[name]))
+        self.replay(f"{name}-cascade", flushed(self.nodes[name]), 2)
+
+    def while_both_read(self, case, expected, name, action):
+        """Run an action once while a read of either caller has proved its coverage and has not read yet."""
+        first, second = self.callers
+        dependencies = {caller.name: self.issue(caller, f"{case}-{caller.name}") for caller in self.callers}
+        for caller in self.callers:
+            self.replay(name, parse_exact_token(caller.token(dependencies[caller.name][1])).end)
+        self.read(first, case, expected, dependencies[first.name], name,
+                  lambda: self.read(second, case, expected, dependencies[second.name], name, action))
+
+
+def topology(fixture):
+    run = Cascades(fixture)
+    shared = {}
+    for caller in run.callers:
+        shared[caller.name] = dependency = run.issue(caller, f"shared-{caller.name}")
+        end = parse_exact_token(caller.token(dependency[1])).end
+        for name in run.upstream:
+            run.replay(name, end)
+        run.read(caller, "cascade", ("SATISFIED", None), dependency, "designated-cascade")
+        for name in run.upstream:
+            run.read(caller, "several-standbys", ("SATISFIED", None), dependency, name)
+
+    # A promotion that the operator did not order, while the designated writer goes on.
+    run.promoted("before")
+    for caller in run.callers:
+        later = run.issue(caller, f"later-{caller.name}")
+        end = parse_exact_token(caller.token(later[1])).end
+        advance(run.nodes["before"], end)
+        run.replay("before-cascade", end, 2)
+        for dependency in (shared[caller.name], later):
+            run.read(caller, "undesignated-before", plan.TOPOLOGY["undesignated-before"], dependency, "before-cascade")
+    run.while_both_read("undesignated-during", plan.TOPOLOGY["undesignated-during"], "during-cascade",
+                        lambda: run.promoted("during"))
+
+    # A planned switchover: the writer stops once its standbys have everything, and one of them follows it.
+    def switchover():
+        fixture.stop(run.writer)
+        run.promoted("designated")
+        run.declare(run.nodes["designated"])
+
+    run.while_both_read("designated-during", plan.TOPOLOGY["designated-during"], "designated-cascade", switchover)
+    # Another standby of the old writer is promoted at the same position.
+    run.promoted("equal")
+    equal_histories(fixture, *(identity(fixture, run.nodes[name]) for name in ("designated", "equal")))
+    for caller in run.callers:
+        run.read(caller, "designated-before", ("SATISFIED", None), shared[caller.name], "designated-cascade")
+        later = run.issue(caller, f"after-switchover-{caller.name}")
+        end = parse_exact_token(caller.token(later[1])).end
+        run.replay("designated-cascade", end)
+        run.read(caller, "designated-after", ("SATISFIED", None), later, "designated-cascade")
+        run.read(caller, "equal-history-shared", ("SATISFIED", None), shared[caller.name], "equal-cascade")
+        advance(run.nodes["equal"], end)
+        run.replay("equal-cascade", end)
+        run.read(caller, plan.EQUAL_HISTORY, ("HISTORY_UNKNOWN", "RECEIPT_MISMATCH") if caller.name == "receipt" else
+                 ("SATISFIED", None), later, "equal-cascade")
+    as_planned(run.differences)
+
+
+PARTS = {"sessions": sessions, "topology": topology}

@@ -195,13 +195,14 @@ class _ApplicationSession:
     def __init__(self, session, issuer):
         self._client, self._session, self._issuer = session._client, session, issuer
 
-    def capture(self, request, operation, key, value=None, *, deadline=None):
+    def capture(self, request, operation, key, value=None, *, deadline=None, read_transaction_id=True):
         try:
             write = _RowWrite(operation, key, value, self._session._observed)
         except Refusal as refusal:
             return _capture(self._client.counted("write", write_result(request, refusal.outcome, refusal.reason)),
                             self._issuer)
-        return _capture(self._session.run_write(write, request, require_lineage=True, deadline=deadline), self._issuer)
+        return _capture(self._session.run_write(write, request, require_lineage=True, deadline=deadline,
+                                                read_transaction_id=read_transaction_id), self._issuer)
 
     def read(self, dependency, key, *, isolation="read committed", wait_ms=None, request=None, deadline=None):
         """Read one row under a dependency.  `request` names this read in its result; without it the

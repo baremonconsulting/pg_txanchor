@@ -436,13 +436,21 @@ class TimingTests(unittest.TestCase):
     def test_a_result_agrees_with_the_drivers_clock(self):
         for in_time, finished in ((True, 2.0), (True, 3.2), (False, 3.0), (False, 9.0), (None, 9.0)):
             with self.subTest(in_time=in_time, finished=finished):
-                self.assertEqual([], core.timing_findings(read(in_time=in_time), finished, 3.0, 0.25))
+                self.assertEqual([], core.timing_findings(read(in_time=in_time), finished, 3.0, 0.25, 1.0))
 
     def test_a_late_result_that_says_in_time_and_an_early_one_that_says_late_are_findings(self):
         for in_time, finished in ((True, 3.26), (False, 2.9)):
             with self.subTest(in_time=in_time, finished=finished):
                 self.assertEqual(["in-time-untrue"], codes(core.timing_findings(
-                    read(in_time=in_time), finished, 3.0, 0.25)))
+                    read(in_time=in_time), finished, 3.0, 0.25, 1.0)))
+
+    def test_a_timeout_comes_at_the_deadline_or_when_only_the_reserve_is_left(self):
+        refused = dict(read(outcome="TIMEOUT"), in_time=True)
+        for finished in (1.76, 2.0, 3.1):
+            with self.subTest(finished=finished):
+                self.assertEqual([], core.timing_findings(refused, finished, 3.0, 0.25, 1.0))
+        self.assertEqual(["early-timeout"], codes(core.timing_findings(refused, 1.74, 3.0, 0.25, 1.0)))
+        self.assertEqual([], core.timing_findings(dict(refused, outcome="REJECTED"), 0.1, 3.0, 0.25, 1.0))
 
 
 class IndependenceTests(unittest.TestCase):

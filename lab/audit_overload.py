@@ -48,6 +48,8 @@ HARD_GRACE_S = 1.0      # TXA-57: the client returns within the deadline and thi
 ANCHOR_SLACK_S = 0.001  # TXA-57: the deadline starts between the request's start and its capture
 REJECT_SLACK_S = 0.25   # a rejection comes at once, without a wait in the queue
 MAX_WAIT_MS = 60000
+# The times that the checks need of a read, and of one that had a session.
+READ_TIMES, SESSION_TIMES = ("captured", "submitted", "finished"), ("opened", "released", "closed")
 BOUNDED_OUTCOMES = {"SATISFIED", "TIMEOUT", "REJECTED", "QUEUE_TIMEOUT", "BUDGET_EXHAUSTED"}
 CONTROL_FAILURES = {
     "no-gate": {"gate-over-limit", "server-waits-over-limit", "server-backends-over-limit",
@@ -187,6 +189,9 @@ class Arm:
                 self.find("harness", f"{record['request']}: {record.get('error')}")
             elif record.get("capture") != "EXACT" or record["outcome"] == "NO_TOKEN":
                 self.find("harness", f"{record['request']}: capture {record.get('capture')}")
+            elif missing := [name for name in READ_TIMES + SESSION_TIMES * ("reader_pid" in record)
+                             if not isinstance(record.get(name), (int, float))]:
+                self.find("harness", f"{record['request']}: a read without {missing}")
         if not self.reader or not self.writer:
             self.find("harness", "no server samples")
 
@@ -413,7 +418,8 @@ class Arm:
                 found += write_findings(write, record.get("write_trace"), effects, backend=record["writer_pid"],
                                         timed=self.deadline)
                 if self.deadline:
-                    found += timing_findings(write, record["captured"], record["deadline_at"], BUDGET_SLACK_S)
+                    found += timing_findings(write, record["captured"], record["deadline_at"], BUDGET_SLACK_S,
+                                             self.arm["reserve_s"])
             elif "writer_pid" in record:
                 found.append(("no-state", "a write in an open session has no result"))
             if "write" not in record and effects:
@@ -428,7 +434,8 @@ class Arm:
                 steps = record.get("read_trace") if "reader_pid" in record else []
                 found += read_findings(record, steps, backend=record.get("reader_pid"), timed=self.deadline)
                 if self.deadline:
-                    found += timing_findings(record, record["finished"], record["deadline_at"], BUDGET_SLACK_S)
+                    found += timing_findings(record, record["finished"], record["deadline_at"], BUDGET_SLACK_S,
+                                             self.arm["reserve_s"])
             for code, detail in found:
                 self.find(code, f"{record['request']}: {detail}")
 

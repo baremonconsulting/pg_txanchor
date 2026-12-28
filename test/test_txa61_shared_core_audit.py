@@ -26,6 +26,7 @@ from whole_results import envelope, home, observed, token, unopened, write_step
 LEASED, OTHER, STRANGER = 4100, 4200, 4300
 REQUEST, KEY, XID = "case-receipt", "case-receipt", 760
 TOKEN = token(REQUEST, XID)
+LINEAGES = {"1": "c4" * 16}
 OPERATION = f"op-{REQUEST}"
 VALUE = [REQUEST, OPERATION, XID]
 EFFECT = dict(value=VALUE, xid=str(XID))
@@ -90,20 +91,21 @@ def codes(found):
 
 def write_row(name, **changes):
     row = envelope("EXACT", LEASED, state="COMMITTED", case=name, caller="receipt", request=REQUEST, key=KEY,
-                   leased=LEASED, others=[], replaced=False, token=TOKEN, effects=[EFFECT],
+                   leased=LEASED, others=[], replaced=False, token=TOKEN, lineage=LINEAGES["1"], effects=[EFFECT],
                    commit=dict(outcome="VERIFIED", status="committed", request=REQUEST, xid=XID))
     row = {**row, **changes}
     return {"trace": taken(TAKEN[row["state"]]), **row}
 
 
 def refused_write(name, state="NOT_COMMITTED", outcome="WRITE_FAILED", effects=(), **changes):
-    return write_row(name, **{**dict(outcome=outcome, state=state, core=outcome, token=None, effects=list(effects),
-                                     commit=None, reason="WHY", in_time=outcome != "TIMEOUT"), **changes})
+    return write_row(name, **{**dict(outcome=outcome, state=state, core=outcome, token=None, lineage=None,
+                                     effects=list(effects), commit=None, reason="WHY", in_time=outcome != "TIMEOUT"),
+                              **changes})
 
 
 def judged_write(row, log):
     found = case(row, writer=log)
-    audit.audit_write(found)
+    audit.audit_write(found, LINEAGES)
     return codes(found)
 
 
@@ -124,6 +126,16 @@ class TrueWrites(unittest.TestCase):
         # Without the exchange the case is not the one that it names.
         self.assertEqual(self.judged(logged(LEASED, *OPENING, *WRITE_CYCLE), case="begin-idle", others=[OTHER]),
                          {"other-case"})
+
+    def test_a_token_is_delivered_with_its_declared_lineage(self):
+        log = logged(LEASED, *OPENING, *WRITE_CYCLE)
+        for lineage in (None, "d5" * 16):
+            with self.subTest(lineage=lineage):
+                self.assertEqual(self.judged(log, lineage=lineage), {"other-lineage"})
+        later = dict(token=TOKEN.replace(":1:760:", ":2:760:"))
+        self.assertEqual(self.judged(log, **later), {"other-lineage"})
+        absent = {name: value for name, value in self.row.items() if name != "lineage"}
+        self.assertEqual(judged_write(absent, log), {"other-lineage"})
 
     def test_every_statement_of_the_transaction_is_needed(self):
         for missing in WRITE_CYCLE[:-1]:
@@ -908,6 +920,8 @@ class WholeRun(unittest.TestCase):
                 (root / name / f"{kind}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in stored))
             for node, text in part["logs"].items():
                 (root / name / f"{node}.log").write_text(text)
+        (root / "sessions/operator").mkdir()
+        (root / "sessions/operator/authority.json").write_text(json.dumps(dict(lineage=LINEAGES)))
         writes = {"with-transaction-id": plan.EXACT, "lost-commit": ("COMMIT_UNKNOWN", "UNKNOWN", "WHY")}
         witnesses = {"witness-other-commits": ("TOPOLOGY_CHANGED", "NOT_COMMITTED", "WHY")}
         small = dict(write_cases=lambda caller: writes, read_cases=lambda: {"kept-1": plan.RELEASED},

@@ -43,6 +43,7 @@ GRACE_EARLY_S = 0.05     # a return through the socket shutdown comes no sooner 
 DEADLINE_SLACK_S = 0.01  # the deadline starts with the case
 CHARGE_SLACK_MS = 5      # the WAIT asks for the time left before the reserve
 CLOCK_SLACK_S = 0.05     # between the client's last look at its clock and the driver's
+RESERVE_S = 1.0          # what the client keeps of a read's deadline for the steps after its WAIT
 CANCEL_WARNING = "canceling wait for synchronous replication due to user request"
 
 PLAN = {
@@ -164,7 +165,7 @@ class Run:
             entry = self.run.get(part)
             if entry and entry.get("finished") is not None:
                 for code, detail in timing_findings(entry, entry["finished"], entry.get(
-                        "deadline_at", self.run["deadline_at"]), CLOCK_SLACK_S):
+                        "deadline_at", self.run["deadline_at"]), CLOCK_SLACK_S, RESERVE_S):
                     self.find(code, f"{part}: {detail}")
 
     # --- zero false SATISFIED --------------------------------------------------------------

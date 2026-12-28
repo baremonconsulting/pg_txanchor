@@ -347,7 +347,7 @@ def other_settings(case, settings):
                  f"without {sorted(missing)}, environment {row['environment']}")
 
 
-def audit_write(case):
+def audit_write(case, lineages):
     """Judge one write; the answer says whether its claims are true."""
     row = case.row
     case.recognised("writer")
@@ -360,6 +360,9 @@ def audit_write(case):
     if row["token"] is not None:
         exact_chain(case)
         token_record(case)
+        declared = lineages.get(row["token"].split(":")[5])
+        case.require(declared is not None and row.get("lineage") == declared, "other-lineage",
+                     f"the token came with {row.get('lineage')}, the operator declared {lineages}")
     disturbed_write(case)
 
 
@@ -591,6 +594,7 @@ def audit(root, manifest):
     topology = load(root / "topology", source_hash, ("core-topology",), binaries)["core-topology"]
     writes, reads = sessions["core-writes"], sessions["core-reads"]
     witnesses = {(name, caller) for caller in plan.CALLERS for name in plan.witness_cases(caller)}
+    lineages = read_json(root / "sessions/operator/authority.json")["lineage"]
     planned = {caller: {**plan.write_cases(caller), **plan.witness_cases(caller)} for caller in plan.CALLERS}
     read_plan = {caller: {**plan.read_cases(), **plan.topology_cases(caller)} for caller in plan.CALLERS}
     complete(names(writes), {(name, caller) for caller, cases in planned.items() for name in cases}, "writes")
@@ -603,7 +607,7 @@ def audit(root, manifest):
     need(set(names(topology)) == both({*plan.TOPOLOGY, plan.EQUAL_HISTORY}), "missing topology cases")
 
     for case in writes:
-        audit_write(case)
+        audit_write(case, lineages)
         as_planned(case, planned, ("outcome", "state", "reason"))
     for case in reads:
         audit_read(case, "reader", case.row["effects"])

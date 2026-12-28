@@ -980,6 +980,15 @@ class AuditTests(unittest.TestCase):
             writer=WRITER_SETTINGS)
         self.assert_finds(evidence, "settings", "check_settings")
 
+    def test_a_read_without_a_time_that_the_checks_need(self):
+        for outcome, times in (("SATISFIED", ("captured", "submitted", "opened", "released", "closed")),
+                               ("REJECTED", ("captured",))):
+            for name in times:
+                with self.subTest(outcome=outcome, time=name):
+                    evidence = simulate(TINY)
+                    del self.records(evidence, outcome)[0][name]
+                    self.assert_finds(evidence, "harness", "check_harness")
+
     def test_a_failed_capture_is_a_harness_problem(self):
         evidence = simulate(TINY)
         evidence["records"][0].update(capture="COMMIT_UNKNOWN", outcome="NO_TOKEN")

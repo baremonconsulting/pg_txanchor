@@ -143,14 +143,17 @@ def read_findings(row, trace, *, bound=True, backend=NOT_GIVEN, timed=False):
     return found
 
 
-def timing_findings(row, finished, deadline, slack):
+def timing_findings(row, finished, deadline, slack, reserve):
     """What a result says about its deadline agrees with the clock of the driver, which saw the result
     at `finished`.  The client asks its own clock first, so a result that was in time can reach the driver
-    up to `slack` after the deadline."""
-    in_time = row.get("in_time")
+    up to `slack` after the deadline.  A read gives up when only `reserve` is left for what follows its
+    WAIT, and nothing times out before that in a suite that leaves the length of the WAIT to the client."""
+    in_time, found = row.get("in_time"), []
     if in_time is True and finished > deadline + slack or in_time is False and finished < deadline:
-        return [("in-time-untrue", f"in time: {in_time}, returned {finished - deadline:.3f} s after its deadline")]
-    return []
+        found.append(("in-time-untrue", f"in time: {in_time}, returned {finished - deadline:.3f} s after its deadline"))
+    if row.get("outcome") == "TIMEOUT" and finished < deadline - reserve - slack:
+        found.append(("early-timeout", f"{deadline - finished:.3f} s before its deadline"))
+    return found
 
 
 def snapshot_value(events, request):

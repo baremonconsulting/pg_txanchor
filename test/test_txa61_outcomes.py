@@ -28,6 +28,9 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(("TOPOLOGY_CHANGED", "INCARNATION"), (refusal.outcome, refusal.reason))
         self.assertEqual("READER_ROLE", outcomes.Refusal("UNSUPPORTED:READER_ROLE").reason)
         self.assertIsNone(outcomes.Refusal("BEHIND").reason)
+        # What a traceback shows of it.
+        self.assertEqual("TOPOLOGY_CHANGED (INCARNATION)", str(refusal))
+        self.assertEqual("UNSUPPORTED:READER_ROLE", str(outcomes.Refusal("UNSUPPORTED:READER_ROLE")))
 
     def test_the_topology_provider_refuses_with_the_same_class(self):
         self.assertIs(outcomes.Refusal, direct_authority.Refusal)

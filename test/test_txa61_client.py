@@ -181,6 +181,11 @@ class ArgumentTests(unittest.TestCase):
             (lambda session: session.protected_read("dependency", older), "UNSUPPORTED", "TOKEN_VERSION"),
             *((lambda session, token=token: session.protected_read("dependency", token), "INVALID_TOKEN", None)
               for token in (None, 7, "", "TXA1:v3:exact", older + "\0", older + "x" * 4096, older + "\u017e"))])
+        # The older version is named up to the length that a token can have.
+        longest = older.ljust(sb.client.TOKEN_LIMIT, "x")
+        self.nothing_sent(False, [
+            (lambda session: session.protected_read("dependency", longest), "UNSUPPORTED", "TOKEN_VERSION"),
+            (lambda session: session.protected_read("dependency", longest + "x"), "INVALID_TOKEN", None)])
 
     @both
     def test_the_identifier_of_a_write(self, caller):
@@ -321,8 +326,9 @@ class LineageTests(unittest.TestCase):
         result = CALLERS[1].write(session)
         self.assertEqual(("AUTHORITY_UNKNOWN", "NOT_STARTED"), (result.outcome, result.state))
         self.assertEqual([], backend.statements())
-        # The receipt workload is written without one; its token is then not bound.
-        self.assertEqual(("EXACT", None), (CALLERS[0].write(session).outcome, CALLERS[0].write(session).lineage))
+        # The receipt workload is written without one; its token is then not bound, and the result says so.
+        captured = CALLERS[0].write(session)
+        self.assertEqual(("EXACT", None, None), (captured.outcome, captured.lineage, captured.envelope.binding))
 
     def test_a_capture_names_the_lineage_that_its_reader_has_to_present(self):
         session, _ = opened(self, Backend(writer=True))
@@ -412,7 +418,37 @@ class DeadlineTests(unittest.TestCase):
         session, _ = opened(self, backend, deadline=Deadline(5, clock=clock))
         backend.answers[statements.OBSERVE_SQL] = Script(None, late)
         result = caller.read(session)
-        self.assertEqual(("TIMEOUT", None, False), (result.outcome, caller.rows(result), result.envelope.in_time))
+        self.assertEqual(("TIMEOUT", "LATE", None, False),
+                         (result.outcome, result.reason, caller.rows(result), result.envelope.in_time))
+        self.assertEqual("TIMEOUT", result.envelope.core)
+
+    @both
+    def test_a_decision_that_was_made_in_time_is_not_released_after_the_deadline(self, caller):
+        clock = Clock()
+        session, _ = opened(self, Backend(), deadline=Deadline(5, clock=clock))
+
+        def pause(*ignored):
+            clock.now += 10
+
+        with mock.patch.object(session, "_report_timeout", side_effect=pause):
+            result = caller.read(session)
+        self.assertEqual(("TIMEOUT", "LATE", None, "SATISFIED"),
+                         (result.outcome, result.reason, caller.rows(result), result.envelope.core))
+
+    @both
+    def test_a_late_refusal_keeps_the_reason_of_its_cycle(self, caller):
+        clock = Clock()
+        backend = Backend()
+        session, _ = opened(self, backend, deadline=Deadline(5, clock=clock))
+
+        def lost(params):
+            clock.now += 10
+            raise sb.sql_error("57P01")
+
+        backend.answers[statements.OBSERVE_SQL] = lost
+        result = caller.read(session)
+        self.assertEqual(("TIMEOUT", "57P01", "TOPOLOGY_CHANGED"),
+                         (result.outcome, result.reason, result.envelope.core))
 
     @both
     def test_the_deadline_never_changes_what_is_known_of_a_write(self, caller):
@@ -614,6 +650,26 @@ class BoundTests(unittest.TestCase):
             with direct.open(None if backend.writer else "reader", writer=backend.writer):
                 pass
         self.assertEqual(["writer_role", "reader_role"], [options["user"] for _, options in direct.connects])
+
+    def test_only_the_writer_is_opened_without_its_label(self):
+        """A session on a named target goes there or nowhere, and a reader has to name one: also where the
+        declaration has the writer among the readers."""
+        everywhere = dataclasses.replace(sb.AUTHORITY, endpoints=frozenset({"writer", "reader"}))
+        for authority, label, writer, outcome in ((sb.AUTHORITY, "writer", True, None),
+                                                  (sb.AUTHORITY, "reader", True, "AUTHORITY_UNKNOWN"),
+                                                  (sb.AUTHORITY, "writer", False, "AUTHORITY_UNKNOWN"),
+                                                  (sb.AUTHORITY, None, False, "AUTHORITY_UNKNOWN"),
+                                                  (everywhere, None, False, "AUTHORITY_UNKNOWN")):
+            with self.subTest(label=label, writer=writer, readers=sorted(authority.endpoints)):
+                backend = Backend(writer=True)
+                self.addCleanup(backend.dispose)
+                direct = Client(backend, declarations=sb.Declarations(authority))
+                try:
+                    with direct.open(label, writer=writer, deadline=Deadline(5)):
+                        got = None
+                except sb.Refusal as refusal:
+                    got = refusal.outcome
+                self.assertEqual((outcome, 0 if outcome else 1), (got, len(direct.connects)))
 
 
 class CounterTests(unittest.TestCase):

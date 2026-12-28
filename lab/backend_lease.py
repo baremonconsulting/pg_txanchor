@@ -17,8 +17,8 @@ from threading import Lock
 import contract_sql
 import negotiation
 from lineage import PG_EPOCH, HistoryError, Observation, Point, parse_history, parse_lsn
-from outcomes import Refusal
-from protected_cycle import Designation, RoleAnswer, StatementFailed
+from outcomes import Refusal, refusals_only
+from protected_cycle import READ_REFUSALS, WRITE_REFUSALS, Designation, RoleAnswer, StatementFailed
 
 
 def _point(end, tli):
@@ -145,10 +145,12 @@ class VerifiedBackend:
         if not self._lock.acquire(blocking=False):
             raise Refusal("UNSUPPORTED", "LEASE_BUSY")
         try:
-            prepare()
-            self.transport.start(deadline)
-            self.transport.idle(starting=True)
-            yield BackendLease(self)
+            with refusals_only(WRITE_REFUSALS if self.writer else READ_REFUSALS):
+                prepare()
+                self.transport.start(deadline)
+                self.transport.idle(starting=True)
+                lease = BackendLease(self)
+            yield lease
         finally:
             self._lock.release()
 

@@ -274,8 +274,12 @@ class DirectTransport:
         return not self._late
 
     def reported(self):
-        """libpq has read the reported parameter with COMMIT's ReadyForQuery."""
-        return self.check().get_parameter_status(token_report.PARAMETER)
+        """libpq has read the reported parameter with COMMIT's ReadyForQuery.  It keeps the value until the
+        connection is closed."""
+        try:
+            return self._original.get_parameter_status(token_report.PARAMETER)
+        except DRIVER_ERRORS as error:
+            raise Refusal("TOPOLOGY_CHANGED", "CONNECTION") from error
 
     def abandon(self):
         """Shut the socket down under a statement that does not return, whatever the server does."""

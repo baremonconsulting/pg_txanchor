@@ -29,8 +29,10 @@ from cycle_counters import CycleCounters
 from direct_transport import DRIVER_ERRORS, DirectTransport, finish
 from lineage import TOKEN_LIMIT, TokenError, parse_exact_token
 from negotiation import CONTRACT
-from outcomes import NOT_COMMITTED, NOT_STARTED, ActiveProfile, Envelope, Refusal, Validity
-from protected_cycle import UNBOUND, StatementFailed, WriteDecision, read_cycle, write_cycle
+from outcomes import NOT_COMMITTED, NOT_STARTED, ActiveProfile, Envelope, Refusal, Validity, refusals_only
+from protected_cycle import (
+    READ_REFUSALS, UNBOUND, WRITE_REFUSALS, StatementFailed, WriteDecision, read_cycle, write_cycle,
+)
 from receipt_workload import ReceiptRead, ReceiptWrite
 from request_bounds import HARD_GRACE_S, Cancels, ConnectionBound, Deadline, NotWatched, Watchdog
 from timeout_record import fingerprint
@@ -155,10 +157,7 @@ class DirectSession:
                 raise Refusal("REJECTED", "NOT_WATCHED") from error
             if deadline.expired():
                 raise Refusal("TIMEOUT", "DEADLINE") from error
-            if isinstance(error, Refusal):
-                raise
-            # A defect of the client, or an answer that the driver cannot decode.
-            raise Refusal("HISTORY_UNKNOWN", "INTERNAL_ERROR") from error
+            raise
         except BaseException:
             self._transport.dispose()
             raise
@@ -253,7 +252,8 @@ class DirectSession:
             if not in_time:
                 raise Refusal("TIMEOUT", decision.reason or "DEADLINE")
             if decision.outcome == "SATISFIED":
-                _checked(read.operation, decision.held)
+                with refusals_only(READ_REFUSALS):
+                    read.operation.check(decision.held)
                 held = decision.held
             outcome, reason = decision.outcome, decision.reason
         except Refusal as refusal:
@@ -386,16 +386,6 @@ class DirectSession:
         return self._backend.kept
 
 
-def _checked(operation, held):
-    """The workload's own check.  Its defect is a refusal as well."""
-    try:
-        operation.check(held)
-    except Refusal:
-        raise
-    except Exception as error:
-        raise Refusal("HISTORY_UNKNOWN", "INTERNAL_ERROR") from error
-
-
 def require_read_options(isolation, wait_ms):
     if not isinstance(isolation, str) or isolation not in ISOLATIONS:
         raise Refusal("UNSUPPORTED", "ISOLATION")
@@ -499,8 +489,9 @@ class DirectClient:
             raise Refusal("UNSUPPORTED:DEADLINE_REQUIRED")
         if not _dates_are_iso():
             raise Refusal("UNSUPPORTED", "ENVIRONMENT")
-        declaration = self.authority_file.load()
-        endpoint = declaration.endpoint(declaration.writer if writer and label is None else label, writer=writer)
+        with refusals_only(WRITE_REFUSALS if writer else READ_REFUSALS):
+            declaration = self.authority_file.load()
+            endpoint = declaration.endpoint(declaration.writer if writer and label is None else label, writer=writer)
         if writer:
             with self._session(endpoint, declaration, True, deadline) as session:
                 yield session
@@ -526,17 +517,19 @@ class DirectClient:
             raise Refusal("REJECTED:CONNECTION_LIMIT")
         connection = session = None
         try:
-            # libpq counts connect_timeout in whole seconds, so a connect can outlast the deadline.
-            timeout = min(CONNECT_TIMEOUT_S, max(1, math.ceil(deadline.remaining())))
-            try:
-                connection = self._connect(endpoint, declaration, timeout=timeout, writer=writer,
-                                           user=self.user if writer else self.reader_user)
-            except (psycopg2.Error, UnicodeError) as error:
-                # UnicodeError: the driver could not decode why the server refused the connection.
-                raise Refusal("TIMEOUT" if deadline.expired() else "AUTHORITY_UNKNOWN", "CONNECTION") from error
-            if deadline.expired():
-                raise Refusal("TIMEOUT", "CONNECTION")
-            session = self.session_class(self, connection, endpoint, declaration, writer, deadline)
+            # An answer that the driver cannot decode is a defect here as well.
+            with refusals_only(WRITE_REFUSALS if writer else READ_REFUSALS):
+                # libpq counts connect_timeout in whole seconds, so a connect can outlast the deadline.
+                timeout = min(CONNECT_TIMEOUT_S, max(1, math.ceil(deadline.remaining())))
+                try:
+                    connection = self._connect(endpoint, declaration, timeout=timeout, writer=writer,
+                                               user=self.user if writer else self.reader_user)
+                except (psycopg2.Error, UnicodeError) as error:
+                    # UnicodeError: the driver could not decode why the server refused the connection.
+                    raise Refusal("TIMEOUT" if deadline.expired() else "AUTHORITY_UNKNOWN", "CONNECTION") from error
+                if deadline.expired():
+                    raise Refusal("TIMEOUT", "CONNECTION")
+                session = self.session_class(self, connection, endpoint, declaration, writer, deadline)
             yield session
         finally:
             # A forked process inherits the session of this one and must leave it alone.

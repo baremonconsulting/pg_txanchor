@@ -763,6 +763,33 @@ class WriteAnswerTests(unittest.TestCase):
                                  (result.outcome, result.state, result.reason))
                 self.assertTrue(backend.closed)
 
+    def test_a_report_is_read_whatever_became_of_the_lease(self):
+        """It came with the answer to COMMIT, and only it can show that another backend gave that answer."""
+        for name, armed, change, expected in (
+                ("not armed", False, "replaced", ("COMMIT_UNKNOWN", "NO_REPORT", "UNKNOWN")),
+                ("armed", True, "replaced", ("COMMITTED_NO_TOKEN", "CONNECTION", "COMMITTED")),
+                ("closed", True, "closed", ("COMMITTED_NO_TOKEN", "CONNECTION", "COMMITTED"))):
+            with self.subTest(name):
+                backend, replacement = Backend(writer=True), Backend(writer=True)
+                self.addCleanup(replacement.dispose)
+
+                def acknowledged(params, backend=backend, armed=armed):
+                    backend.armed = backend.armed if armed else None
+                    return "COMMIT"
+
+                def committed(session, name, details, backend=backend, change=change, replacement=replacement):
+                    if name == "committed" and change == "replaced":
+                        session._connection = replacement
+                    elif name == "committed":
+                        backend.close()
+
+                backend.answers["COMMIT"] = acknowledged
+                session, _ = opened(self, backend)
+                session.handler = committed
+                result = session.capture("request", "op", delivery="report")
+                self.assertEqual((*expected, None), (result.outcome, result.reason, result.state, result.token))
+                self.assertTrue(backend.closed)
+
     def test_messages_that_are_no_warnings_do_not_count(self):
         """INFO always reaches the client, whatever client_min_messages says."""
         backend = Backend(writer=True)

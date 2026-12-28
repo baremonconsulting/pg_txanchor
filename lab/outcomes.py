@@ -5,6 +5,7 @@ follow it after a colon.  Callers decide by the code.  A reason only explains it
 to a caller."""
 
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 READ_OUTCOMES = frozenset({
@@ -38,6 +39,24 @@ class Refusal(Exception):
 
 def is_word(value):
     return isinstance(value, str) and WORD.fullmatch(value) is not None
+
+
+def permitted(failure, codes):
+    """Whether this is a refusal with one of these codes.  Its outcome and its reason are a word each."""
+    return (isinstance(failure, Refusal) and is_word(failure.outcome) and
+            (failure.reason is None or is_word(failure.reason)) and split(failure.outcome)[0] in codes)
+
+
+@contextmanager
+def refusals_only(codes):
+    """A part around the cycle runs here: a workload, a topology provider or an adapter.  All it can do is
+    refuse, with one of these codes.  Anything else that it raises is its defect, and no answer."""
+    try:
+        yield
+    except Exception as failure:
+        if permitted(failure, codes):
+            raise
+        raise Refusal("HISTORY_UNKNOWN", "INTERNAL_ERROR") from failure
 
 
 def error_reason(sqlstate):

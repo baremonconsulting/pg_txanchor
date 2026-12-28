@@ -300,6 +300,8 @@ class Backend:
         return self.startup_pid
 
     def get_parameter_status(self, name):
+        if self.closed:
+            raise psycopg2.InterfaceError("connection already closed")
         return self.parameters.get(name)
 
     def cursor(self):

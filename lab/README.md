@@ -1034,10 +1034,12 @@ and what the cycle had decided before the workload looked at the row.
 `SATISFIED` and `DIVERGED` also name the generation of the authority file and
 the last observation. A write names its state: `NOT_STARTED`, `NOT_COMMITTED`,
 `UNKNOWN` or `COMMITTED`. A refusal without a reason is what the comparison of
-the dependency with an observation of the read node found; every other refusal
-names its reason. A defect of a part around the cycle, or a value that the
-driver cannot send, ends the request with the reason `INTERNAL_ERROR` and with
-the true state of its write. The interface is not stable.
+an observation of the read node with the authority file and the dependency
+found; every other refusal names its reason. The parts around the cycle, which
+are the workload, the topology provider and the adapter, can only refuse. A
+defect of one of them, or a value that the driver cannot send, ends the
+request with the reason `INTERNAL_ERROR` and with the true state of its write.
+The interface is not stable.
 
 The rules of the cycle that this suite exercises:
 

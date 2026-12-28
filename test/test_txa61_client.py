@@ -26,6 +26,11 @@ from scripted_backend import (  # noqa: E402
 
 DEPENDENCY = exact_token("dependency")
 SHORT, SLACK = 0.2, 1.5
+# What no part around the cycle can say: a decision of the cycle, a code that nobody knows, no code at
+# all, or a text in place of a reason.
+FOREIGN = [sb.Refusal(code, "WHY") for code in (
+    "SATISFIED", "DIVERGED", "EXACT", "COMMITTED_NO_TOKEN", "COMMIT_UNKNOWN", "LEASE_LOST", "timeout", None, 7)]
+FOREIGN += [sb.Refusal("UNSUPPORTED", "the server's own text"), KeyError("a defect"), TypeError(), AssertionError()]
 
 
 class Caller:
@@ -249,6 +254,114 @@ class EnvelopeTests(unittest.TestCase):
                     pass
             self.assertEqual("UNSUPPORTED:DEADLINE_REQUIRED", refusal.exception.outcome)
             self.assertEqual(0, declarations.loads)
+
+
+class PartTests(unittest.TestCase):
+    """The parts around the cycle can only refuse: the workload, the topology provider and the adapter."""
+
+    def judge(self, result, *, core=None, writer=False):
+        self.assertEqual(("HISTORY_UNKNOWN", "INTERNAL_ERROR", core, "NOT_STARTED" if writer else None),
+                         (result.outcome, result.reason, result.envelope.core, result.envelope.state))
+        self.assertIsNone(CALLERS[0].token(result) if writer else CALLERS[0].rows(result))
+        self.assertEqual((None, None), (result.envelope.authority, result.envelope.validity))
+
+    def raised(self, error):
+        def part(*_args, **_options):
+            raise error
+        return part
+
+    @both
+    def test_a_check_of_the_workload(self, caller):
+        operation = sb.receipts.ReceiptRead if caller.name == "receipt" else sb.application._RowRead
+        for error in (*FOREIGN, sb.Refusal("WRITE_FAILED")):
+            with self.subTest(error=error), mock.patch.object(operation, "check", self.raised(error)):
+                session, _ = opened(self, Backend())
+                self.judge(caller.read(session), core="SATISFIED")
+
+    @both
+    def test_the_registration_of_an_operation(self, caller):
+        module = sb.client if caller.name == "receipt" else sb.application
+        for writer in (False, True):
+            name = {"receipt": ("ReceiptRead", "ReceiptWrite"), "application": ("_RowRead", "_RowWrite")}
+            for error in (*FOREIGN, *[sb.Refusal(code) for code in (("BEHIND", "NOT_COVERED") if writer else
+                                                                    ("WRITE_FAILED",))]):
+                with (self.subTest(writer=writer, error=error),
+                      mock.patch.object(module, name[caller.name][writer], self.raised(error))):
+                    backend = Backend(writer=writer)
+                    session, _ = opened(self, backend)
+                    backend.statements()
+                    self.judge(caller.write(session) if writer else caller.read(session), writer=writer)
+                    self.assertEqual([], backend.statements())
+                    self.assertFalse(backend.closed)
+
+    def test_a_registration_that_is_none(self):
+        session, _ = opened(self, Backend())
+        for registered in (None, "a read", types.SimpleNamespace(operation=None)):
+            done = session.run_read(lambda: registered, "request")
+            self.assertEqual(("HISTORY_UNKNOWN", "INTERNAL_ERROR"), (done.outcome, done.reason))
+
+    def one_call(self, direct, writer, application):
+        profile = sb.application.ApplicationClient(direct, direct)
+        if application:
+            return (profile.capture_once("request", "insert", sb.KEY, 1, deadline=Deadline(5)) if writer else
+                    profile.read_once("reader", CALLERS[1].dependency(), sb.KEY, deadline=Deadline(5)))
+        return (direct.capture_once("request", "op", deadline=Deadline(5)) if writer else
+                direct.read_once("reader", "dependency", DEPENDENCY, deadline=Deadline(5)))
+
+    def test_the_provider_when_the_session_is_opened(self):
+        for error in FOREIGN:
+            for place in ("load", "endpoint"):
+                for writer in (False, True):
+                    for application in (False, True):
+                        with self.subTest(error=error, place=place, writer=writer, application=application):
+                            declarations = sb.Declarations()
+                            if place == "load":
+                                declarations.load = self.raised(error)
+                            else:
+                                declarations.load = lambda: types.SimpleNamespace(
+                                    writer="writer", endpoint=self.raised(error))
+                            direct = Client(declarations=declarations)
+                            self.judge(self.one_call(direct, writer, application), writer=writer)
+                            self.assertEqual([], direct.dials)
+
+    def test_the_adapter_when_it_connects(self):
+        for error in FOREIGN:
+            for writer in (False, True):
+                with self.subTest(error=error, writer=writer):
+                    direct = Client(error)
+                    self.judge(self.one_call(direct, writer, False), writer=writer)
+                    self.assertEqual(0, direct.connections.open("writer" if writer else "reader"))
+
+    def test_the_adapter_when_a_lease_starts(self):
+        for error in FOREIGN:
+            for writer in (False, True):
+                for step in ("start", "idle"):
+                    with self.subTest(error=error, writer=writer, step=step):
+                        backend = Backend(writer=writer)
+                        session, _ = opened(self, backend)
+                        with mock.patch.object(session._transport, step, self.raised(error)):
+                            self.judge(CALLERS[0].write(session) if writer else CALLERS[0].read(session),
+                                       writer=writer)
+                        # The lock of the lease is free again.
+                        done = CALLERS[0].write(session) if writer else CALLERS[0].read(session)
+                        self.assertEqual("EXACT" if writer else "SATISFIED", done.outcome)
+
+    def test_the_provider_and_the_adapter_while_the_session_is_opened(self):
+        for error in FOREIGN:
+            for writer in (False, True):
+                with self.subTest(error=error, writer=writer), mock.patch.object(
+                        sb.transport.DirectTransport, "node_evidence", self.raised(error)):
+                    backend = Backend(writer=writer)
+                    self.addCleanup(backend.dispose)
+                    self.judge(self.one_call(Client(backend), writer, False), writer=writer)
+                    self.assertTrue(backend.closed)
+
+    def test_a_refusal_that_is_theirs_to_give(self):
+        for code in sb.cycle.READ_REFUSALS:
+            declarations = sb.Declarations()
+            declarations.load = self.raised(sb.Refusal(code, "WHY"))
+            result = self.one_call(Client(declarations=declarations), False, False)
+            self.assertEqual((code, "WHY"), (result.outcome, result.reason))
 
 
 class ArgumentTests(unittest.TestCase):

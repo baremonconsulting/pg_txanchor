@@ -20,7 +20,7 @@ from lineage import (
 )
 from negotiation import PROCEED, decide, ends_kept_result
 from outcomes import (
-    READ_OUTCOMES, Refusal, WriteProgress, active_profile, error_reason, failed_statement, failed_write, is_word,
+    READ_OUTCOMES, Refusal, WriteProgress, active_profile, error_reason, failed_statement, failed_write, permitted,
     split,
 )
 
@@ -48,9 +48,10 @@ NODE_EVIDENCE = frozenset({"authenticated-target"})
 # With an authenticated session the proof is that session, on which the incarnation was read and
 # which ends in one backend process, together with the token's request and transaction ID.
 WRITE_EVIDENCE = frozenset({"authenticated-session"})
-# The codes with which a lease or a workload can end a cycle.  The others are for the cycle to find.
+# The codes that a part around the cycle can give: a lease, a workload, a topology provider.  The others
+# are for the cycle to find.  A write learns nothing about a dependency.
 READ_REFUSALS = READ_OUTCOMES - {"SATISFIED", "DIVERGED"}
-WRITE_REFUSALS = READ_REFUSALS | {"WRITE_FAILED"}
+WRITE_REFUSALS = READ_REFUSALS - {"BEHIND", "NOT_COVERED"} | {"WRITE_FAILED"}
 # In place of a lineage: a token that nobody bound to its issuing lineage.  Two branches can agree in
 # everything that such a token carries, so whoever reads one has to check the content of what comes
 # back.  Only the laboratory's conformance suites do that.
@@ -114,8 +115,9 @@ class Lease(Protocol):
     whether the generation is still the same and whether an adapter may serve an operation is decided
     in this module, never by an adapter.  At its start no transaction is open on the backend.
 
-    Every method raises Refusal, with a code of READ_REFUSALS, when the lease does not hold any more,
-    and StatementFailed when a statement ended with an error."""
+    Every method raises Refusal, with a code of READ_REFUSALS or for a write of WRITE_REFUSALS, when the
+    lease does not hold any more, and StatementFailed when a statement ended with an error.  Two methods
+    differ: `reported` and `invalidate`."""
 
     target: str
     incarnation: object
@@ -185,10 +187,14 @@ class Lease(Protocol):
         """The delivery statement, which must be the first one after COMMIT."""
 
     def reported(self):
-        """The value that arrived with the answer to COMMIT, for a transaction armed that way."""
+        """The value that arrived with the answer to COMMIT, for a transaction armed that way, or None when
+        none did.
+
+        A lease that does not hold any more still gives it, because only this value can show that another
+        backend acknowledged COMMIT.  A Refusal says that it cannot be read any more."""
 
     def invalidate(self, cause):
-        """The backend serves no further statement of this client."""
+        """The backend serves no further statement of this client.  This never raises."""
 
 
 @dataclass(frozen=True)
@@ -269,9 +275,7 @@ def _ended(lease, failure, known, phase):
     A lease and a workload end it with a Refusal of a code in `known`, and its reason is a word.
     Anything else is a defect of theirs and not an answer of the server.  It has no code, and the cycle
     then ends like any other: with a refusal or with the true write state."""
-    if (isinstance(failure, Refusal) and is_word(failure.outcome) and
-            (failure.reason is None or is_word(failure.reason)) and
-            (isinstance(failure, Found) or split(failure.outcome)[0] in known)):
+    if isinstance(failure, Found) or permitted(failure, known):
         return failure.outcome, failure.reason
     lease.invalidate("ERROR")
     phase("internal_error", error=type(failure).__name__)
@@ -440,9 +444,9 @@ def _deliver(lease, progress, authority, request, xid, sequence, phase):
     """The anchor of the armed transaction, by take or by the report that came with COMMIT.
 
     Every other answer is a refusal.  Its reason tells whether the transaction itself has committed.
-    Only this answer can show that another backend acknowledged COMMIT, so nothing but the end of the
-    lease keeps the cycle from asking for it, and a report that came with the acknowledgement is judged
-    in any case.  The generation and the backend are compared afterwards."""
+    Only this answer can show that another backend acknowledged COMMIT.  So nothing but the end of the
+    lease keeps the cycle from asking for a take, and a report that came with the acknowledgement is
+    judged after that end as well.  The generation and the backend are compared afterwards."""
     report = sequence is not None
     if report:
         value = lease.reported()

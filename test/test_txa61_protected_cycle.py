@@ -889,6 +889,16 @@ class WriteCycleTests(CycleTests):
         decision = self.run_cycle()
         self.assertEqual(("TIMEOUT", None, "NOT_STARTED"), (decision.outcome, decision.reason, decision.state))
 
+    def test_a_report_that_cannot_be_read_any_more(self):
+        self.lease.armed = "ARMED:7"
+        for failure, reason in ((outcomes.Refusal("TOPOLOGY_CHANGED", "CONNECTION"), "CONNECTION"),
+                                (outcomes.Refusal("EXACT"), "INTERNAL_ERROR"), (KeyError(), "INTERNAL_ERROR")):
+            with self.subTest(failure=failure):
+                self.lease.fail["reported"] = failure
+                decision = self.run_cycle(report=True)
+                self.assertEqual(("COMMITTED_NO_TOKEN", reason, "COMMITTED", None),
+                                 (decision.outcome, decision.reason, decision.state, decision.token))
+
     def test_another_warning_is_reported_with_the_committed_write(self):
         self.lease.acknowledgement = cycle.Acknowledgement("COMMIT", ("01000",))
         decision = self.run_cycle()
@@ -1043,7 +1053,7 @@ class SeparationTests(unittest.TestCase):
     """The core knows no driver, transport, statement text, bound or diagnostics."""
 
     ALLOWED = {
-        "outcomes": {"re", "dataclasses"},
+        "outcomes": {"re", "contextlib", "dataclasses"},
         "protected_cycle": {"dataclasses", "typing", "lineage", "negotiation", "outcomes", "token_report"},
         "backend_lease": {"contextlib", "datetime", "threading", "contract_sql", "lineage", "negotiation",
                           "outcomes", "protected_cycle"},

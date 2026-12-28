@@ -209,11 +209,13 @@ class Audit:
         # A record is due for a read that timed out with diagnostics on, and for nothing else.
         due = arm != "off" and case != "p-no-stall" and run["outcome"] == "TIMEOUT"
         stats = run.get("stats")
+        if arm != "off" and not isinstance(stats, dict):
+            self.problem("evidence", "BLOCKED", f"{label}: the run does not say how its diagnostics went")
         if not due and recs:
             self.problem("records", "FAIL", f"{label}: {len(recs)} record(s) without a timeout to diagnose")
         elif due and len(recs) != 1:
             self.problem("records", "FAIL", f"{label}: {len(recs)} records, expected one")
-        if stats is not None and (stats.get("skipped") or stats.get("failed")):
+        if stats and (stats.get("skipped") or stats.get("failed")):
             self.problem("records", "FAIL", f"{label}: diagnostics skipped or failed {stats}")
         if case == "p-no-stall" or timeout is None or post is None:
             return
@@ -303,7 +305,10 @@ class Audit:
     def check_content(self, runs, records):
         forbidden = list(self.secrets)
         for run in runs:
-            forbidden += [run.get("token"), *run.get("forbidden", [])]
+            if not run.get("forbidden"):
+                self.problem("evidence", "BLOCKED", f"{run['request']}: the run does not say what its record "
+                                                    "must not contain")
+            forbidden += [run.get("token"), *(run.get("forbidden") or [])]
         forbidden = sorted({value for value in forbidden if value})
         for rec in records:
             leaked = timeout_record.scan_forbidden(rec, forbidden)

@@ -434,7 +434,8 @@ class AuditTests(unittest.TestCase):
     def test_a_watchdog_cancel_without_a_record_is_clean(self):
         ev = evidence()
         run = find(ev, "f-closely-spaced")
-        run["read"]["trace"] = [run["read"]["trace"][0], dict(phase="read_error", t=3.001, sqlstate="57014")]
+        run["read"].update(core="CANCELLED", reason="57014", in_time=False, finished=run["deadline_at"] + 0.002, trace=[
+            run["read"]["trace"][0], dict(phase="read_error", t=run["deadline_at"] + 0.001, sqlstate="57014")])
         ev["records"] = [rec for rec in ev["records"] if rec["request"] != run["request"]]
         summary, problems = run_audit(ev)
         self.assertEqual(problems, [])

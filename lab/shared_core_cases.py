@@ -848,6 +848,9 @@ class Cascades:
             second = fixture.standby(base, f"{name}-cascade", upstream=first)
             self.nodes.update({first.name: first, second.name: second})
             self.upstream.update({first.name: "writer", second.name: first.name})
+        # A second one behind the standby that the operator is going to designate.
+        late = fixture.standby(base, "designated-late", upstream=self.nodes["designated"])
+        self.nodes[late.name], self.upstream[late.name] = late, "designated"
         for node in self.nodes.values():
             if node is not self.writer:
                 fixture.ready(node)
@@ -879,7 +882,7 @@ class Cascades:
     def replay(self, name, end, timeline=None):
         self.fixture.await_replay(self.nodes[name], end, timeline)
 
-    def read(self, caller, case, dependency, name, *, moment=None, action=None):
+    def read(self, caller, case, dependency, name, *, moment=None, action=None, **options):
         """One read of the plan on a standby, and what that standby holds for the dependency afterwards."""
         node, (request, captured) = self.nodes[name], dependency
         anchor = parse_exact_token(caller.token(captured))
@@ -890,7 +893,7 @@ class Cascades:
                 row["leased"] = session._identity[2]
                 if moment is not None:
                     at(session, moment, action)
-                result = caller.read(session, request, captured)
+                result = caller.read(session, request, captured, **options)
                 row.update(recorded(result), value=caller.returned(result), trace=list(session.trace))
             with node.connection() as conn:
                 row["held"] = dict(effects=caller.effects(conn, request), record=asdict(record_verified(conn, anchor)),
@@ -905,6 +908,23 @@ class Cascades:
         self.fixture.promote(self.nodes[name])
         advance(self.nodes[name], flushed(self.nodes[name]))
         self.replay(f"{name}-cascade", flushed(self.nodes[name]), 2)
+
+    def awaited(self, name):
+        """A read of each caller waits on a standby that replays the promotion of its upstream only then."""
+        waiting = [(caller, self.issue(caller, f"awaited-{caller.name}")) for caller in self.callers]
+        follow = Timer(0.2, self.fixture.resume, [self.nodes[name]])
+
+        def start():
+            """Start the next read, which starts the one after it when it is about to wait."""
+            if not waiting:
+                follow.start()
+                return
+            caller, dependency = waiting.pop(0)
+            self.read(caller, "designated-awaited", dependency, name, moment="wait_started", action=start,
+                      wait_ms=WAIT_MS)
+
+        start()
+        follow.join()
 
     def while_reading(self, kind, name, action):
         """Run an action once while two reads of each caller stand at the two moments of the plan."""
@@ -955,7 +975,9 @@ def topology(fixture):
         run.promoted("designated")
         run.declare(run.nodes["designated"])
 
+    fixture.pause(run.nodes["designated-late"])
     run.while_reading("designated", "designated-cascade", switchover)
+    run.awaited("designated-late")
     # Another standby of the old writer is promoted at the same position.
     run.promoted("equal")
     equal_histories(fixture, *(identity(fixture, run.nodes[name]) for name in ("designated", "equal")))

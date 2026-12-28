@@ -1082,7 +1082,7 @@ accepts.
 | Settings | The login or the environment of the client sets a date style, a client encoding, a time zone, a statement timeout or, for a reader, a default isolation level of its own |
 | Expired requests | Thirty writes wait behind one lock when their deadline passes, on the table that they write or on the catalog that their first statement needs. The server has to end all their backends |
 | Cancelled write | A write waits for a lock until its deadline, for a login whose `search_path` names other functions, types and operators first |
-| Cascading standby | A standby behind another standby is read. Its upstream is promoted before the read, once the read has proved its coverage, or while the read holds its row, and the operator designates the promoted node or does not |
+| Cascading standby | A standby behind another standby is read. Its upstream is promoted before the read, once the read has proved its coverage, or while the read holds its row, and the operator designates the promoted node or does not. A standby that has not replayed the designated promotion yet is read with a token of the new timeline, and replays it while the read waits |
 
 The driver and the independent audit both compare every result with the plan in
 `lab/shared_core_plan.py`: a case that answered otherwise does not show what it

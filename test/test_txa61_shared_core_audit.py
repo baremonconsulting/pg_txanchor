@@ -45,6 +45,7 @@ XID_SQL = contract_sql.TRANSACTION_ID_SQL
 OPENING = [SETTINGS, NEGOTIATE, IDENTITY]
 WRITE_CYCLE = [BEGIN, ARM, WRITE, XID_SQL, COMMIT, TAKE]
 READ_CYCLE = [ROLE, OBSERVE, BEGIN_READ, READ, COMMIT, OBSERVE]
+WAIT = "WAIT FOR LSN '0/B00128' WITH (TIMEOUT '10000ms', NO_THROW)"
 
 
 def logged(backend, *messages, severity="LOG"):
@@ -515,7 +516,7 @@ class Reads(unittest.TestCase):
                 self.assertEqual(self.judged(self.row("kept-1"), log), {"broken-chain"})
 
     def test_a_deciding_statement_elsewhere(self):
-        waited = [*READ_CYCLE[:2], "WAIT FOR LSN '0/B00128' WITH (TIMEOUT '10000ms', NO_THROW)", *READ_CYCLE[1:]]
+        waited = [*READ_CYCLE[:2], WAIT, *READ_CYCLE[1:]]
         for name, cycle, place in (("role", READ_CYCLE, 0), ("observation", READ_CYCLE, 1), ("read", READ_CYCLE, 3),
                                    ("observation-after-wait", waited, 3), ("release", READ_CYCLE, 5)):
             log = logged(LEASED, *OPENING, *cycle[:place]) + logged(OTHER, cycle[place])
@@ -796,6 +797,24 @@ class Topology(unittest.TestCase):
         self.assertEqual(during(2, 2, **refused), {"other-case"})
         self.assertEqual(during(1, 2), {"false-satisfied"})
 
+    def test_a_wait_for_the_timeline_of_the_dependency(self):
+        """The node did not know that timeline when the read started, and followed its writer during the wait."""
+        def awaited(*observations):
+            stages = ("initial", "after_wait", "release")
+            before, *later = (observed(stage, answer, LEASED, completed=dict(tli=timeline))
+                              for stage, (answer, timeline) in zip(stages, observations))
+            row = self.row("designated-awaited", own=self.FORK, designated=self.FORK, trace=[
+                before, dict(phase="wait_finished", status="success"), later[0], Reads.SNAPSHOT, later[1]])
+            row["held"]["completed"] = dict(tli=2, end=1)
+            return self.judged(row, logged(LEASED, *OPENING, ROLE, OBSERVE, WAIT, *READ_CYCLE[1:]))
+
+        unknown, covered = ("HISTORY_UNKNOWN", 1), ("COVERED", 2)
+        self.assertEqual(awaited(unknown, covered, covered), set())
+        # The node was behind on a timeline that it knew, or it knew the dependency before it followed.
+        for before in (("BEHIND", 1), ("BEHIND", 2), ("HISTORY_UNKNOWN", 2)):
+            self.assertEqual(awaited(before, covered, covered), {"other-case"})
+        self.assertEqual(awaited(unknown, ("COVERED", 1), covered), {"other-case"})
+
     def test_a_promotion_between_the_read_and_its_release(self):
         def promoted(*trace, last=2, **changes):
             row = self.row("undesignated-at-release", own=self.FORK, trace=list(trace), **changes)
@@ -966,8 +985,8 @@ class WholeRun(unittest.TestCase):
 
         for part, kind, name, change in (
                 ("sessions", "core-writes", "lost-commit", dict(reason="NO_TOKEN")),
-                ("sessions", "core-reads", "kept-1", dict(outcome="TIMEOUT", core="TIMEOUT", value=None)),
-                ("topology", "core-topology", "cascade", dict(outcome="BEHIND", core="BEHIND", value=None))):
+                ("sessions", "core-reads", "kept-1", dict(outcome="NOT_COVERED", core="NOT_COVERED", value=None)),
+                ("topology", "core-topology", "cascade", dict(outcome="NOT_COVERED", core="NOT_COVERED", value=None))):
             with self.subTest(name):
                 self.setUp()
                 row, = self.rows(part, kind, name)

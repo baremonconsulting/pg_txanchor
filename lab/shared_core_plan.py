@@ -220,6 +220,8 @@ TOPOLOGY = {
     "designated-at-release": ("TOPOLOGY_CHANGED", "GENERATION"),
     "designated-before": RELEASED,
     "designated-after": RELEASED,
+    # The node has not replayed the promotion yet and does not know the timeline of the dependency.
+    "designated-awaited": RELEASED,
     "undesignated-during": ("HISTORY_UNKNOWN", None),
     "undesignated-at-release": ("HISTORY_UNKNOWN", None),
     "undesignated-before": ("HISTORY_UNKNOWN", None),

@@ -27,9 +27,17 @@ WITHOUT_REASON = {"EXACT", "TIMEOUT", "AUTHORITY_UNKNOWN"}
 OWN_REFUSALS = {"CANCELLED", "REJECTED"}
 # What every result carries, whatever became of its request.
 ENVELOPE = ("outcome", "core", "reason", "state", "in_time", "incarnation", "binding", "warnings")
+# What a node answers about a dependency that it can still reach.  It does not know a timeline before it
+# has replayed the switch to it.
+REACHABLE = ("BEHIND", "HISTORY_UNKNOWN")
 # The observations that a released row rests on, with their answers, in their order.
 COVERED = ([("initial", "COVERED"), ("release", "COVERED")],
-           [("initial", "BEHIND"), ("after_wait", "COVERED"), ("release", "COVERED")])
+           *([("initial", before), ("after_wait", "COVERED"), ("release", "COVERED")] for before in REACHABLE))
+# What a wait that did not succeed decides, and what a statement that ended with an error does.
+ENDED_WAITS = {"timeout": "TIMEOUT", "not in recovery": "TOPOLOGY_CHANGED"}
+CANCELLED_STATEMENT = "57014"
+# The connection or the backend is gone, or recovery removed what the snapshot needed.
+LOST_BACKEND = {None, "57P01", "57P02", "40001"}
 NUMBERS = {"system", "database", "pid", "started_us"}
 NOT_GIVEN = object()
 UNTRACED = object()
@@ -53,7 +61,7 @@ def cycle_findings(row, trace, backend, outcomes, timed):
     requests has results that came late.
 
     Evidence that does not say what the cycle decided proves nothing about it."""
-    if absent := [name for name in ENVELOPE if name not in row]:
+    if absent := [name for name in ENVELOPE if name not in row or name == "warnings" and type(row[name]) is not list]:
         return [("no-envelope", f"{row.get('outcome')} without {', '.join(absent)}")]
     outcome, decided, incarnation, in_time = (row[name] for name in ("outcome", "core", "incarnation", "in_time"))
     traced = isinstance(trace, list)
@@ -81,18 +89,35 @@ def cycle_findings(row, trace, backend, outcomes, timed):
     return found
 
 
-def decision_findings(decided, trace):
-    """The decision of a read follows from the observations of its cycle.
+def failed_step(last):
+    """The decision of a read whose last step failed, or None when that step did not fail."""
+    phase, sqlstate = last.get("phase"), last.get("sqlstate")
+    if phase == "wait_finished" and last.get("status") != "success":
+        return ENDED_WAITS.get(last.get("status"), "HISTORY_UNKNOWN")
+    if phase == "read_error":
+        return ("CANCELLED" if sqlstate == CANCELLED_STATEMENT else "TOPOLOGY_CHANGED" if
+                sqlstate in LOST_BACKEND or sqlstate.startswith("08") else "HISTORY_UNKNOWN")
+    return None
+
+
+def decision_findings(decided, trace, timed):
+    """The decision of a read follows from the steps of its cycle.
 
     A row was covered before it was read and once more after it.  A divergence was found in the history
-    of the last observation, and that comparison was the last step.  A cycle that never observed its
-    backend can only have refused a dependency that names no lineage."""
+    of the last observation, and that comparison was the last step.  A node that is behind has said so.
+    A step that failed ended the cycle and decided it, and only a wait or a near deadline times out.  A
+    cycle that never observed its backend can only have refused a dependency that names no lineage."""
+    if not trace:
+        return [] if decided == "INVALID_TOKEN" else [("no-trace", f"{decided} of a cycle that took no step")]
     seen = [(event.get("stage"), event.get("local_outcome")) for event in trace if event.get("phase") == "replay"]
-    if not trace and decided != "INVALID_TOKEN":
-        return [("no-trace", f"{decided} of a cycle that took no step")]
-    if decided == "SATISFIED" and seen not in COVERED or decided == "DIVERGED" and (
-            [answer for _, answer in seen[-1:]] != ["HISTORY_UNKNOWN"] or trace[-1].get("phase") != "preliminary"):
-        return [("steps-differ", f"{decided} after the observations {seen}, last step {trace[-1].get('phase')}")]
+    last, answer = trace[-1], seen[-1][1] if seen else None
+    failed = failed_step(last)
+    if (failed not in (None, decided) or
+            decided == "SATISFIED" and seen not in COVERED or
+            decided == "DIVERGED" and (answer != "HISTORY_UNKNOWN" or last.get("phase") != "preliminary") or
+            decided == "BEHIND" and answer not in REACHABLE or
+            decided == "TIMEOUT" and failed is None and not timed):
+        return [("steps-differ", f"{decided} after the observations {seen}, last step {last}")]
     return []
 
 
@@ -101,7 +126,7 @@ def read_findings(row, trace, *, bound=True, backend=NOT_GIVEN, timed=False):
     found = cycle_findings(row, trace, backend, READ_OUTCOMES, timed)
     outcome, decided, in_time = row.get("outcome"), row.get("core"), row.get("in_time")
     if decided is not None and isinstance(trace, list):
-        found += decision_findings(decided, trace)
+        found += decision_findings(decided, trace, timed)
     if decided is not None and outcome != (decided if in_time else "TIMEOUT"):
         if decided == "SATISFIED" and in_time and outcome not in POSITIVE:
             found.append(("workload-refusal", f"the cycle decided SATISFIED and only the workload's own check "

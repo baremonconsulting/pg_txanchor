@@ -531,6 +531,12 @@ def audit_topology(case):
         case.require((timelines[0], held["completed"]["tli"]) == (1, 2), "other-case",
                      "the promotion was not during the read")
         case.require(row["outcome"] != "SATISFIED", "false-satisfied", "a read across a promotion was released")
+    if name == "designated-awaited":
+        # The node did not know the timeline of the dependency when the read started.
+        steps = [(event["local_outcome"], event["observation"]["completed"]["tli"])
+                 for event in row["trace"] if event["phase"] == "replay"]
+        case.require(steps == [("HISTORY_UNKNOWN", 1), ("COVERED", 2), ("COVERED", 2)], "other-case",
+                     f"the node did not follow its writer during the wait: {steps}")
     if moment == "at-release":
         # The row was there before the promotion, and an observation after it was not.
         steps = [event["observation"]["completed"]["tli"] if event["phase"] == "replay" else "row"

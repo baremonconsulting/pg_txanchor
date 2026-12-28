@@ -172,7 +172,8 @@ class Evidence:
                     dict(phase="snapshot", receipts={request: row}))
         satisfied = outcome == "SATISFIED"
         trace = [whole.observed("initial", "COVERED" if satisfied else "BEHIND", pid, backend=pid)]
-        trace += [snapshot, whole.observed("release", "COVERED", pid, backend=pid)] * satisfied
+        trace += ([snapshot, whole.observed("release", "COVERED", pid, backend=pid)] if satisfied else
+                  [dict(phase="wait_finished", status="timeout" if outcome == "TIMEOUT" else "success")])
         return dict(whole.envelope(outcome, pid), xid=700 + index, value=row if satisfied else None, trace=trace,
                     effects=[dict(value=row, xid=str(700 + index))],
                     write=dict(whole.envelope("EXACT", pid + 1, state="COMMITTED"), token=token))
@@ -464,6 +465,16 @@ class AuditTests(unittest.TestCase):
     def test_forbidden_content_fails(self):
         summary = self.audit(Evidence(), secrets=("0123456789abcdef",))
         self.assertCheck(summary, "content")
+
+    def test_a_run_says_what_its_record_must_not_contain_and_how_its_diagnostics_went(self):
+        """Without either of them the audit would look at less, and nobody would notice."""
+        for name in ("forbidden", "stats"):
+            for change in (lambda run: run.pop(name), lambda run: run.update({name: None}),
+                           lambda run: run.update({name: []})):
+                evidence = Evidence()
+                change(evidence.run("o3-c3a-replay-paused-monitor-1"))
+                with self.subTest(name=name):
+                    self.assertEqual({"evidence": "BLOCKED"}, not_passing(self.audit(evidence)))
 
     def test_tokens_hosts_and_addresses_are_forbidden(self):
         evidence = Evidence()

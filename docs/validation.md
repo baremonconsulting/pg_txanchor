@@ -156,6 +156,7 @@ The receipt client and the bounded application profile run through one protected
 | --- | --- |
 | Direct primary and physical standby | every suite below |
 | Planned switchover, with tokens that survive it | `lab/verify_issuing_lineage.py` (`switchover`); `lab/verify_shared_core.py` (`designated-before`, `designated-after`) |
+| A token of the new timeline on a standby that replays the switchover only while the read waits | `lab/verify_shared_core.py` (`designated-awaited`) |
 | Unplanned promotion that loses commits | `lab/verify_issuing_lineage.py` (`siblings`, a commit beyond the fork point); `lab/verify_fault_timing.py` |
 | Selection among several standbys of one lineage | `lab/verify_shared_core.py` (`several-standbys`) |
 | A branch that diverged and has reached a higher position | `lab/verify_issuing_lineage.py` (`siblings`, in both directions); `lab/verify_fault_timing.py` |

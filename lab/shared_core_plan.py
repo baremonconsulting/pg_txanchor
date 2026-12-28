@@ -197,12 +197,12 @@ ENVIRONMENTS = {"other-settings": {}, "other-environment": dict(
     PGDATESTYLE="ISO, DMY", PGCLIENTENCODING="LATIN1", PGTZ="Asia/Kolkata", PGOPTIONS="-c statement_timeout=1ms")}
 # A write that waits for a lock until its deadline, for a login whose search path names other
 # functions, types and operators first.
-HOSTILE, HOSTILE_BUDGET = ("TIMEOUT", "NOT_COMMITTED", "57014"), 1.0
+HOSTILE, HOSTILE_BUDGET = ("TIMEOUT", "NOT_COMMITTED", "57014"), 2.0
 AFTER_CHECKPOINT = 5
 # As many writes as the client admits at once, all of them behind a lock when their deadline passes: on
 # the table that they write, or on the catalog that already their first statement needs.  Only two of
 # their cancels find a place at a time.
-EXPIRED, EXPIRED_BUDGET = 30, 2.0
+EXPIRED, EXPIRED_BUDGET = 30, 4.0
 # The state of each of these writes, and what it can name as its reason: the cancel that ended its
 # statement, or the connection that the client gave up.  An opening ends before there is either.
 EXPIRED_WRITES = {"expired-writes": ("NOT_COMMITTED", {"57014", "CONNECTION_LOST"}),

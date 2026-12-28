@@ -741,11 +741,10 @@ def other_settings(run):
             query(observer, f"ALTER ROLE {user} RESET ALL")
 
 
-def write_until(caller, request, budget):
-    """One write with a deadline of its own, and how long after that deadline its result came."""
-    deadline = Deadline(budget)
-    result = caller.capture_once(request, deadline)
-    return dict(recorded(result), request=request, token=caller.token(result), late=time.monotonic() - deadline.at)
+def write_until(caller, request, at):
+    """One write whose deadline passes at a given time, and how long after that time its result came."""
+    result = caller.capture_once(request, Deadline(at - time.monotonic()))
+    return dict(recorded(result), request=request, token=caller.token(result), late=time.monotonic() - at)
 
 
 def deadline_actions(client):
@@ -777,7 +776,8 @@ def expired(run):
                     return query(blocker, BACKENDS_SQL, caller.user)[0]
 
                 before = deadline_actions(caller.client)
-                pending = [pool.submit(write_until, caller, request, plan.EXPIRED_BUDGET) for request in requests]
+                at = time.monotonic() + plan.EXPIRED_BUDGET
+                pending = [pool.submit(write_until, caller, request, at) for request in requests]
                 row["waiting"] = 0
                 while not all(item.done() for item in pending):
                     row["waiting"] = max(row["waiting"], backends()[1])

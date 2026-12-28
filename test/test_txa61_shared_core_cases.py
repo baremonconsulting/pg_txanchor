@@ -8,6 +8,7 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -132,7 +133,7 @@ class RowTests(unittest.TestCase):
         before = cases.deadline_actions(client)
         caller = SimpleNamespace(token=CALLERS["receipt"].token, capture_once=lambda request, deadline:
                                  client.capture_once(request, "op", deadline=deadline))
-        row = cases.write_until(caller, "request", 0.2)
+        row = cases.write_until(caller, "request", time.monotonic() + 0.2)
         self.assertTrue(client.cancels.join(5))
         return row, before, cases.deadline_actions(client)
 
@@ -143,17 +144,35 @@ class RowTests(unittest.TestCase):
         self.assertTrue(0 <= row["late"] < 1, row["late"])
         self.assertEqual(({}, {"expired": 1}), (dict(before), dict(after)))
 
-    def test_the_time_counts_from_the_deadline_and_not_from_the_request(self):
+    def written(self, until):
+        """A write that nothing holds up, and the time at which its deadline would have passed."""
         backend = sb.Backend(writer=True)
         self.addCleanup(backend.dispose)
         client = sb.StrictClient(backend, declarations=sb.Declarations(issued={1: sb.LINEAGE[1], 2: sb.LINEAGE[2]}))
         self.addCleanup(client.close)
-        caller = SimpleNamespace(token=CALLERS["receipt"].token, capture_once=lambda request, deadline:
-                                 client.capture_once(request, "op", deadline=deadline))
-        row = cases.write_until(caller, "request", 60)
+        deadlines = []
+
+        def capture_once(request, deadline):
+            deadlines.append(deadline.at)
+            return client.capture_once(request, "op", deadline=deadline)
+
+        caller = SimpleNamespace(token=CALLERS["receipt"].token, capture_once=capture_once)
+        row = cases.write_until(caller, "request", until)
+        self.assertEqual({}, dict(cases.deadline_actions(client)))
+        return row, *deadlines
+
+    def test_the_time_counts_from_the_deadline_and_not_from_the_request(self):
+        row, _ = self.written(time.monotonic() + 60)
         self.assertEqual(("EXACT", sb.exact_token("request")), (row["outcome"], row["token"]))
         self.assertTrue(-60 < row["late"] < -50, row["late"])
-        self.assertEqual({}, dict(cases.deadline_actions(client)))
+
+    def test_writes_that_begin_at_different_times_expire_together(self):
+        until = time.monotonic() + 60
+        _, first = self.written(until)
+        time.sleep(0.05)
+        _, second = self.written(until)
+        self.assertAlmostEqual(until, first, delta=0.01)
+        self.assertAlmostEqual(until, second, delta=0.01)
 
     def test_the_process_of_a_lease_and_when_it_began(self):
         session, _ = sb.opened(self, sb.Backend(pid=4711))

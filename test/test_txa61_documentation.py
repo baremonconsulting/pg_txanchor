@@ -84,6 +84,13 @@ class Guide(unittest.TestCase):
                                      "direct_authority", "request_bounds", "admission_gate", "timeout_diagnostics",
                                      "registered_read", "receipt_workload", "application_profile", "cycle_counters"})
 
+    def test_the_order_in_which_a_result_is_decided(self):
+        """The code is held to it by test_txa68_request_ownership.py."""
+        self.assertIn("A result is decided in this order: the cycle, the workload's own check, the last look at the "
+                      "deadline. The last two can only refuse.", self.text)
+        for name in DOCUMENTS:
+            self.assertNotIn("the cycle, the deadline, the workload's own check", squeeze(read(name)), name)
+
     def test_the_states_of_a_write_are_the_closed_set(self):
         for state in WRITE_STATES:
             self.assertIn(f"`{state}`", self.text)
@@ -127,6 +134,14 @@ class Guide(unittest.TestCase):
                       "isolation level", self.text)
         self.assertEqual(plan.USERS["writer-user-able"], plan.EXACT)
         self.assertIn("for a write also to a user with every privilege that the write needs", self.text)
+        self.assertEqual({(stop.fixed, stop.ends) for stop in plan.STOPPED.values()},
+                         {(False, False), (False, True), (True, True)})
+        self.assertIn("stands still before its last look at the deadline, with its time ending meanwhile or not, or "
+                      "right after that look until its time is over", self.text)
+        self.assertEqual((plan.QUEUE_LIMITS, set(plan.QUEUED)),
+                         (dict(read_limit=1, read_queue=3), {"expired-in-queue", "interrupted-in-queue"}))
+        self.assertIn("one reader session at a time and a queue of three", self.text)
+        self.assertIn("runs out of time or is interrupted", self.text)
 
     def test_what_the_check_of_the_role_does_not_see(self):
         self.assertEqual(plan.ROLES[plan.SWITCH], "SATISFIED")
@@ -165,6 +180,39 @@ class Bounds(unittest.TestCase):
                       f"`connection_limit`, {limits['CONNECTION_LIMIT']} by default"):
             self.assertIn(words, self.section)
         self.assertIn(f"at most {constants('request_bounds')['MAX_BUDGET_S']} seconds", self.section)
+
+    def test_what_the_client_counts_at_its_limits(self):
+        """The table has each value of the counter `admission` with the answers that the caller gets for it."""
+        table = read("lab/README.md").split("| Value of `admission` |", 1)[1].split("\n\n", 1)[0].splitlines()[2:]
+        documented = {row.split("|")[1].strip(" `"): set(re.findall(r"`([A-Z]+:[A-Z_]+)`", row)) for row in table}
+        gate, client = sb.load("admission_gate", "direct_client")
+        answers = {"admitted": set()}
+        for counted, part, answer, left in (("rejected", "admission.enter", gate.Admission("rejected", 0.0), 30),
+                                            ("expired", "admission.enter", gate.Admission("expired", 0.0), 30),
+                                            ("late", "admission.enter", gate.Admission("late", 0.0), 30),
+                                            ("late", "admission.enter", gate.Admission("late", 0.0), 0),
+                                            ("connection_limit", "connections.take", False, 30)):
+            clock = sb.Clock()
+            deadline = sb.Deadline(60, clock=clock)
+            clock.now = deadline.at - left
+            direct = sb.Client()
+            owner, name = part.split(".")
+            with unittest.mock.patch.object(getattr(direct, owner), name, return_value=answer), \
+                    unittest.mock.patch.object(direct.admission, "leave"), \
+                    self.assertRaises(client.Refusal) as refused, direct.open("reader", deadline=deadline):
+                pass
+            outcome, reason = refused.exception.outcome, refused.exception.reason
+            answers.setdefault(counted, set()).add(outcome if ":" in outcome else f"{outcome}:{reason}")
+            self.assertEqual(1, direct.counters.snapshot()["admission", counted])
+        self.assertEqual(answers, documented)
+
+    def test_when_the_time_of_a_read_ends_at_the_gate(self):
+        self.assertIn("ends `read_reserve_s` before its deadline, at a free slot as in the queue", self.section)
+
+    def test_the_deadline_is_no_promise_of_a_response_time(self):
+        for words in ("The last look at the deadline decides the request", "not when the caller gets it",
+                      "Nothing interrupts the workload's own check"):
+            self.assertIn(words, self.section)
 
     def test_the_limits_that_the_server_applies(self):
         """They travel as startup options, so no statement of a connection runs without them."""
@@ -254,6 +302,11 @@ class Workloads(unittest.TestCase):
         named = {name for row in table.splitlines()[2:] for name in re.findall(r"`([A-Z_]+)`", row.split("|")[1])}
         self.assertEqual(named, set(READ_OUTCOMES))
 
+    def test_the_contract_says_when_a_result_is_determined(self):
+        self.assertIn("One logical request owns each reference-client session until its result is determined. That "
+                      "is the last look at its deadline, after every check that can refuse the result.",
+                      squeeze(read("docs/consistency-contract.md")))
+
     def test_the_contract_says_when_an_acknowledged_commit_is_unknown(self):
         self.assertIn("because no transaction was open, and a COMMIT after which the backend knows no result of the "
                       "request, yield `COMMIT_UNKNOWN` as well", squeeze(read("docs/consistency-contract.md")))
@@ -264,6 +317,7 @@ class Workloads(unittest.TestCase):
                       "`INVALID_TOKEN`", "`READER_ROLE`", "`UNSUPPORTED:RESULT_LIMIT`", "`REJECTED`",
                       "`COMMIT_UNKNOWN` instead of `COMMITTED_NO_TOKEN`", "`COMMIT_UNKNOWN` instead of `WRITE_FAILED`",
                       "`TOPOLOGY_CHANGED`", "`lab/verify_shared_core.py`", "`txanchor_reader`",
+                      "A read whose deadline passes during that check is `TIMEOUT`", "`TIMEOUT:RESERVE`",
                       "The extension, its SQL interface and the token do not change"):
             self.assertIn(words, text)
 
@@ -280,7 +334,7 @@ class Plan(unittest.TestCase):
             self.assertTrue(list(ROOT.glob(path)), path)
 
     def test_cases_exist(self):
-        shared = {*plan.TOPOLOGY, plan.EQUAL_HISTORY, *plan.UNPROVED}
+        shared = {*plan.TOPOLOGY, plan.EQUAL_HISTORY, *plan.UNPROVED, *plan.STOPPED, *plan.QUEUED}
         lineage = read("lab/issuing_lineage_cases.py") if (ROOT / "lab/issuing_lineage_cases.py").is_file() else ""
         lineage += read("lab/verify_issuing_lineage.py")
         found = 0
@@ -304,6 +358,10 @@ class Plan(unittest.TestCase):
         listed = part(self.section, "Three groups of results are kept without their steps:", ".")
         for group in groups.values():
             self.assertIn(group, listed)
+
+    def test_the_cases_of_an_owned_session_and_of_the_queue_are_in_the_plan_table(self):
+        for name in (*plan.STOPPED, *plan.QUEUED):
+            self.assertIn(f"`{name}`", " ".join(self.rows))
 
     def test_every_topology_case_of_the_suite_is_in_the_plan_table(self):
         table = squeeze(" ".join(self.rows))

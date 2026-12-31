@@ -380,8 +380,10 @@ class DeadlineAuditTests(unittest.TestCase):
                              if event["event"] == ("reject" if kind == "late" else kind))
                 event["event"] = kind
                 record = next(r for r in evidence["records"] if r["request"] == event["request"])
-                record["deadline_at"] = event["t"] + left + arm["reserve_s"]
-                record["submitted"] = record["deadline_at"] - arm["budget_s"]
+                if "admission" in arm:
+                    record["deadline_at"] = event["t"] + left + arm["reserve_s"]
+                else:
+                    record["submitted"] = event["t"] + left + arm["reserve_s"] - arm["budget_s"]
                 with self.subTest(arm=arm["name"], kind=kind, left=left):
                     if found:
                         self.assert_finds(evidence, code, "check_gate")

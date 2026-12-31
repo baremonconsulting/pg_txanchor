@@ -237,9 +237,9 @@ class Arm:
     def time_ended(self, record):
         """When the time of a read ends at the gate.  With only the reserve of its budget left it has none
         for a WAIT."""
-        budget, reserve = self.arm["budget_s"], self.arm["reserve_s"]
-        ends = record.get("deadline_at") if self.deadline else record.get("submitted", math.inf) + budget
-        return math.inf if ends is None else ends - reserve
+        ends = (record.get("deadline_at", math.inf) if self.deadline else
+                record.get("submitted", math.inf) + self.arm["budget_s"])
+        return ends - self.arm["reserve_s"]
 
     def check_gate(self):
         active = queued = 0

@@ -24,6 +24,7 @@ import audit_shared_core as audit
 import contract_sql
 import shared_core_plan as plan
 import whole_results as whole  # noqa: E402
+from audit_lineage import MissingEvidence  # noqa: E402
 from whole_results import COMMIT_TIME_US, RECORD, envelope, home, token, unopened, write_step
 
 LEASED, OTHER, STRANGER = 4100, 4200, 4300
@@ -838,6 +839,7 @@ class StoppedRequests(unittest.TestCase):
         self.assertEqual(self.judged(side, {**row, "stopped": moved}), {"other-case"})
         # Or nowhere.
         self.assertEqual(self.judged(side, {**row, "stopped": None, "steps": None, "asked": []}), {"other-case"})
+        self.assertEqual(self.judged(side, {**row, "stopped": None}), {"other-case"})
         # The others asked before it stood still, or after that.
         for asked in ([begun - 0.01, *row["asked"]], [*row["asked"], over + 0.001]):
             self.assertEqual(self.judged(side, {**row, "asked": asked}), {"other-case"})
@@ -855,6 +857,24 @@ class StoppedRequests(unittest.TestCase):
         self.assertIn("in-time-untrue", self.judged(side, {**row, "looks": [[looked, not ended]]}))
         self.assertIn("in-time-untrue", self.judged(side, {**row, "looks": [[looked, not ended]],
                                                            "in_time": not row["in_time"]}))
+
+    @each
+    def test_moments_that_are_equal(self, side, name, row):
+        """The times are rounded, so a request may stand still in the moment of its last look, and that look
+        may come in the moment in which its time ends."""
+        budget, (look, ended), (begun, over) = plan.STOP_BUDGET, row["looks"][-1], row["stopped"]
+        same = dict(stopped=[look, over]) if plan.STOPPED[name].fixed else dict(looks=[[over, ended]])
+        self.assertEqual(self.judged(side, {**row, **same}), set())
+        if plan.STOPPED[name].ends:
+            ends = dict(stopped=[begun, budget], asked=[row["asked"][0], budget], returned=budget)
+            if ended:
+                ends["looks"] = [[budget, True]]
+            self.assertEqual(self.judged(side, {**row, **ends}), set())
+
+    def test_a_result_that_was_fixed_too_late(self):
+        """The plan lets the time end after the last look.  A look that found the end is another case."""
+        late = dict(looks=[[2.0, True]], stopped=[2.01, 2.02], asked=[2.011, 2.015], returned=2.03, in_time=False)
+        self.assertEqual(self.judged("write", self.row("write", "fixed-result-late", **late)), {"in-time-untrue"})
 
     def test_a_row_that_went_out_after_the_time(self):
         row = self.row("read", "open-result-expired", outcome="SATISFIED", reason=None, value=VALUE)
@@ -963,8 +983,21 @@ class ReaderQueue(unittest.TestCase):
                 for place in range(len(row["events"])):
                     events = row["events"][:place] + row["events"][place + 1:]
                     self.assertIn("gate-log", self.judged({**row, "events": events}))
+            with self.subTest(name=name, change="a request that never came"):
+                for place in range(len(row["events"])):
+                    events = [dict(event) for event in row["events"]]
+                    events[place]["request"] = 9
+                    self.assertIn("gate-log", self.judged({**row, "events": events}))
             swapped = [dict(event, t=-event["t"]) for event in row["events"]]
             self.assertIn("gate-log", self.judged({**row, "events": swapped}))
+
+    def test_a_read_without_evidence_is_no_proof(self):
+        for name in plan.QUEUED:
+            for place in range(len(plan.queue(name))):
+                row = self.row(name)
+                del row["reads"][place]
+                with self.subTest(name=name, place=place), self.assertRaises(MissingEvidence):
+                    self.judged(row)
 
     def test_another_answer_than_the_planned_one(self):
         for name in plan.QUEUED:
@@ -976,7 +1009,8 @@ class ReaderQueue(unittest.TestCase):
 
     def test_a_read_that_is_not_true(self):
         for change, code in ((dict(value=["foreign"]), "false-satisfied"), (dict(trace=[]), "no-trace"),
-                             (dict(incarnation=home(1)), "connections"), (dict(core="BEHIND"), "core-differs")):
+                             (dict(incarnation=home(1)), "connections"), (dict(incarnation=None), "connections"),
+                             (dict(core="BEHIND"), "core-differs")):
             with self.subTest(change=change):
                 self.assertIn(code, self.judged(self.changed("expired-in-queue", "next", **change)))
         self.assertIn("value-with-refusal", self.judged(self.changed("expired-in-queue", "one-too-many", value=VALUE)))
@@ -986,8 +1020,10 @@ class ReaderQueue(unittest.TestCase):
         connected = logged(4400, ("LOG", f"connection authorized: user={self.READER} database=postgres SSL enabled"))
         self.assertEqual(self.judged(row, self.log() + connected), {"connections"})
         self.assertEqual(self.judged(row, self.log() + logged(4400, ROLE)), {"broken-chain"})
-        # Another login is none of this case's business.
+        # Another login is none of this case's business, and neither is what it asks for.
         self.assertEqual(self.judged(row, self.log() + connected.replace(self.READER, "other")), set())
+        self.assertEqual(self.judged(row, self.log() + logged(4400, "SELECT 2")), set())
+        self.assertEqual(self.judged(row, self.log() + logged(OTHER, "SELECT 2")), {"broken-chain"})
 
     def test_the_server_saw_one_read_after_another(self):
         row = self.row("expired-in-queue")
@@ -1006,6 +1042,15 @@ class ReaderQueue(unittest.TestCase):
         for request in ("reserve-left", "nothing-left", "one-too-many"):
             with self.subTest(request):
                 self.assertEqual(self.judged(self.changed("expired-in-queue", request, returned=2.08)), {"late"})
+
+    def test_a_refusal_in_the_moment_in_which_the_time_ends(self):
+        for request in ("expired-in-queue", "reserve-left", "nothing-left"):
+            row = self.row("expired-in-queue")
+            place = list(plan.queue("expired-in-queue")).index(request) + 1
+            refused, = (event["t"] for event in row["events"]
+                        if event["request"] == place and event["event"] in ("expire", "late"))
+            with self.subTest(request):
+                self.assertEqual(self.judged(self.changed("expired-in-queue", request, latest=refused)), set())
 
     def test_what_is_left_and_what_the_client_counted(self):
         row = self.row("interrupted-in-queue")

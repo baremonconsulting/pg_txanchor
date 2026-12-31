@@ -249,6 +249,7 @@ class GateTests(unittest.TestCase):
             with self.assertRaises(Interrupted):
                 gate.enter(FAR, "r1")
         self.assertEqual((1, 1), gate.state())
+        self.assertEqual(dict(event="withdraw", request="r1", active=1, queued=1, t=self.clock.now), gate.events[-1])
         gate.leave("holder")
         self.assertEqual("admitted", requests.status("v1"))
         gate.leave("v1")

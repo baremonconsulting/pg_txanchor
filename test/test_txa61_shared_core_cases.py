@@ -22,8 +22,8 @@ sys.path.insert(0, str(ROOT / "test"))
 import scripted_backend as sb  # noqa: E402
 from test_txa61_client import CALLERS as CLIENTS  # noqa: E402
 
-cases, driver, audit, plan = sb.load("shared_core_cases", "verify_shared_core", "audit_shared_core",
-                                     "shared_core_plan")
+cases, driver, audit, plan, backend_lease = sb.load("shared_core_cases", "verify_shared_core", "audit_shared_core",
+                                                    "shared_core_plan", "backend_lease")
 CALLERS = {caller.name: caller for caller in cases.CALLERS.values()}
 
 
@@ -193,7 +193,7 @@ class LoggingBackend(sb.Backend):
 
     def __init__(self, run, node, user, pid):
         super().__init__(writer=node == "writer", pid=pid)
-        self._server, self._written = (run, node), None
+        self._server, self._written, self.login = (run, node), None, (node, user)
         run.log(node, pid, f"connection authorized: user={user} database=postgres SSL enabled")
 
     def answer(self, sql, params):
@@ -276,7 +276,11 @@ class Rehearsal(cases.Sessions):
                                  observed=dict(start=sb.START, end=sb.END, commit_time_us=820000000001000000))
 
     def value(self, connection, sql, *params):
-        """When a backend began, and that none of an ended case is left."""
+        """When a backend began, the other sessions of a login, and that none of an ended case is left."""
+        if sql == cases.BESIDE_SQL:
+            user, pid = params
+            return [backend.pid for backend in self.backends
+                    if backend.login == ("reader", user) and backend.pid != pid and not backend.closed]
         began = sb.STARTED - datetime(2000, 1, 1, tzinfo=timezone.utc)
         return began // timedelta(microseconds=1) if sql == cases.BACKEND_START_SQL else 0
 
@@ -302,17 +306,49 @@ class Rehearsal(cases.Sessions):
         audit.disturbed_read(case)
 
 
+class OwnThreadLock:
+    """A lock that keeps out only the thread that has it."""
+
+    def __init__(self):
+        self._owners = []
+
+    def acquire(self, blocking=True):
+        if threading.get_ident() in self._owners:
+            return False
+        self._owners.append(threading.get_ident())
+        return True
+
+    def release(self):
+        self._owners.remove(threading.get_ident())
+
+
+class PatientLock(OwnThreadLock):
+    """A lock for which every other thread waits."""
+
+    def __init__(self):
+        super().__init__()
+        self._lock = threading.Lock()
+
+    def acquire(self, blocking=True):
+        return threading.get_ident() not in self._owners and self._lock.acquire() and super().acquire()
+
+    def release(self):
+        super().release()
+        self._lock.release()
+
+
 class RehearsalTests(unittest.TestCase):
     """The driver holds a request where the plan says, and the audit agrees with what it keeps of it.
 
     Everything between the driver and the servers is real here: the callers, the client, its gate and its
     threads."""
 
-    def rehearse(self, caller, group):
+    def rehearse(self, caller, group, *, differs=False):
         run = Rehearsal(caller)
         self.addCleanup(lambda: [backend.dispose() for backend in run.backends])
         run.run(group)
-        self.assertEqual([], run.differences)
+        if not differs:
+            self.assertEqual([], run.differences)
         return run
 
     def test_a_request_owns_its_session_until_its_result_is_fixed(self):
@@ -329,12 +365,42 @@ class RehearsalTests(unittest.TestCase):
                     self.assertEqual([(1 + stop.ends) * asked for stop in plan.STOPPED.values()],
                                      [len(row["second"]) for row in run.rows[kind] if row["case"] in plan.STOPPED])
 
+    def test_a_session_that_is_closed_to_its_own_thread_only(self):
+        """The others ask from another thread, as other requests of a process do."""
+        for caller in CALLERS:
+            for group in (cases.stopped, cases.second_request):
+                with self.subTest(caller=caller, group=group.__name__):
+                    with mock.patch.object(plan, "STOP_BUDGET", 0.2), \
+                            mock.patch.object(backend_lease, "Lock", OwnThreadLock):
+                        found = self.rehearse(caller, group, differs=True).judged()
+                    found = {name: {code for code, _ in codes} for name, codes in found.items()
+                             if name[1] != "after-stops"}
+                    self.assertTrue(found and all("second-request" in codes for codes in found.values()), found)
+
+    def test_another_request_that_waits_for_the_session_stops_the_run(self):
+        for caller in CALLERS:
+            for group in (cases.stopped, cases.second_request):
+                with self.subTest(caller=caller, group=group.__name__), mock.patch.object(cases, "SOON_S", 0.1), \
+                        mock.patch.object(backend_lease, "Lock", PatientLock), \
+                        self.assertRaisesRegex(RuntimeError, "waited for the session"):
+                    self.rehearse(caller, group)
+
     def test_the_slot_of_a_reader_that_comes_back_when_the_next_one_ends(self):
         short = {"expired-in-queue": (0.5, plan.QUEUED["expired-in-queue"][1])}
         for caller in CALLERS:
             with self.subTest(caller=caller), mock.patch.dict(plan.QUEUED, short):
                 found = self.rehearse(caller, cases.queued).judged()
                 self.assertEqual({("core-queues", name): [] for name in plan.QUEUED}, found)
+
+    def test_a_reader_that_leaves_its_session_open(self):
+        """Its slot and its place have come back, and the server still has the session."""
+        short = {"expired-in-queue": (0.1, plan.QUEUED["expired-in-queue"][1])}
+        for caller in CALLERS:
+            with self.subTest(caller=caller), mock.patch.dict(plan.QUEUED, short), \
+                    mock.patch.object(cases, "SOON_S", 0.1), mock.patch.object(LoggingBackend, "close"):
+                found = self.rehearse(caller, cases.queued).judged()
+                self.assertEqual({("core-queues", name): {"connections"} for name in plan.QUEUED},
+                                 {name: {code for code, _ in codes} for name, codes in found.items()})
 
     def test_the_driver_leaves_the_signal_as_it_was(self):
         previous = cases.signal.getsignal(cases.signal.SIGUSR1)

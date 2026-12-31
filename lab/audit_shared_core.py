@@ -5,7 +5,8 @@ The plan gives the audit the cases, what each of them disturbs and what it has t
 answered otherwise does not show what it is there for, which is a finding.  Whether a result is true,
 the audit judges without the plan and without the client: it reads which backend ran which statement
 from the logs of the servers, and what is committed from the rows that are there once no backend of
-the case is left.
+the case is left.  Two things no server can tell, and the audit takes them from the client: what its gate
+and its counters say about a queue, and the times.
 
 A write that returned a token has to have run as one transaction on one backend, from BEGIN to the
 delivery of that token, and the row, its transaction and the decoded COMMIT record have to be the ones
@@ -30,7 +31,10 @@ A request owns its session until its result is fixed.  The driver stops a reques
 its cycle and its result, and every other request of that time has to be refused before its first statement.
 The result has to say what the last look at the deadline found, however late the caller got it.  Readers
 that wait for the only slot of a client have to be served one after another in the order of their arrival,
-none of them at or after the end of its time, and each slot has to come back exactly once.
+none of them at or after the end of its time, and each slot has to come back exactly once: so says the
+gate of the client.  The servers have to agree: they let in the readers that were served and nobody else,
+each of them after the last statement of the one before it and while no other session of that login was
+left.
 
 Some disturbances are invisible in the answers of the servers.  The plan names them as witnesses: only
 the authenticated session of the direct adapter keeps them away from the cycle.  They are reported
@@ -41,7 +45,7 @@ the workload's own check made, except for the one witness of an undesignated pro
 import argparse
 import hashlib
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from functools import partial
 from pathlib import Path
 from typing import NamedTuple
@@ -121,6 +125,14 @@ class Logged(NamedTuple):
     failed: bool = False
 
 
+class Connection(NamedTuple):
+    node: str
+    backend: int
+    message: str
+    # How many statements the case had logged by then.
+    before: int
+
+
 class Case:
     """One row of the evidence, with what the servers logged while its case ran."""
 
@@ -150,7 +162,7 @@ class Case:
             elif message.startswith("execute <unnamed>: "):
                 self.extended.append((backend, message))
             elif message.startswith("connection "):
-                self.connections.append((node, backend, message))
+                self.connections.append(Connection(node, backend, message, len(self.statements)))
 
     def report(self, code, detail):
         self.found.append((code, detail))
@@ -171,10 +183,14 @@ class Case:
         return [item for item in self.statements if item.backend in self.row["others"]]
 
     def second_requests(self, judge):
-        """What other requests got on the session: each was refused before its first statement."""
+        """What other requests got on the session: each was refused at once, before its first statement."""
         busy, second = ("UNSUPPORTED", "LEASE_BUSY", None, None), self.row["second"]
         answers = [tuple(answer[name] for name in ("outcome", "reason", "core", "incarnation")) for answer in second]
-        self.require(answers and all(answer == busy for answer in answers), "second-request", f"{answers}")
+        # Without a stop the driver asked once.  It asks for each workload that the session can serve.
+        asked, seconds = len(self.row.get("asked", [None])), self.row["second_seconds"]
+        self.require(asked > 0 and answers == [busy] * asked * len(plan.SERVED[self.row["caller"]]) and
+                     asked == len(seconds) and max(seconds) <= plan.REFUSED_SECONDS, "second-request",
+                     f"{answers} after {seconds} s")
         for answer in second:
             for code, detail in judge(answer, []):
                 self.report(code, f"the second request: {detail}")
@@ -527,20 +543,24 @@ def gate_logs(name):
         ways.append([("handoff", name, "first"), ("handoff", "next", name)])
     return [[("admit", "first", None), *(("enqueue", waiting, None) for waiting in (name, "next", "last")),
              ("late", "reserve-left", None), ("late", "nothing-left", None), ("reject", "one-too-many", None), *way,
-             ("handoff", "last", "next"), ("leave", "last", None)] for way in ways]
+             ("handoff", "last", "next"), ("leave", "last", None), ("late", "free-slot-reserve-left", None),
+             ("late", "free-slot-nothing-left", None), ("admit", "free-slot", None), ("leave", "free-slot", None)]
+            for way in ways]
 
 
 def audit_gate(case, reads):
     """The gate served the requests in their order, and nobody at or after the end of its time.  Each slot
     passed on once, and no refusal waited for one."""
-    row, holds, found = case.row, (0, 0), []
+    row, holds, found, own = case.row, (0, 0), [], defaultdict(list)
     # The gate numbers the requests as they arrive.
-    arrived = dict(enumerate(reads, 1))
+    numbers = dict(enumerate(reads, 1))
     for event in row["events"]:
-        kind, request = event["event"], arrived.get(event["request"])
+        kind, request, released = event["event"], *(numbers.get(event.get(name)) for name in ("request", "released"))
         holds = tuple(map(sum, zip(holds, GATE.get(kind, (0, 0)))))
         case.require((event["active"], event["queued"]) == holds, "gate-log", f"{event} leaves {holds}")
-        found.append((kind, request, arrived.get(event.get("released"))))
+        found.append((kind, request, released))
+        for name in (request, released):
+            own[name].append(event["t"])
         latest = reads[request]["latest"] if request in reads else event["t"]
         if kind in ("admit", "enqueue", "handoff"):
             case.require(event["t"] < latest, "expired-admission", f"{request} at {event['t']}, its time was {latest}")
@@ -548,11 +568,24 @@ def audit_gate(case, reads):
             case.require(event["t"] >= latest, "early-refusal", f"{request} at {event['t']}, its time was {latest}")
     times = [event["t"] for event in row["events"]]
     case.require(found in gate_logs(row["case"]) and times == sorted(times), "gate-log", f"the gate logged {found}")
+    # The driver kept when each request came and when it had its result.  The gate decided in between.
+    came = [read["arrived"] for read in reads.values()]
+    case.require(came == sorted(came), "other-times", f"the requests came at {came}")
+    for name, read in reads.items():
+        case.require(read["arrived"] <= min(own[name], default=0) and max(own[name], default=0) <= read["returned"],
+                     "other-times", f"{name} came at {read['arrived']} and had its result at {read['returned']}, the "
+                     f"gate logged it at {own[name]}")
     passed = min((event["t"] for event in row["events"] if event["event"] == "handoff"), default=0)
     for kind, request, _ in found:
-        if kind in ("late", "reject") and request in reads:
-            case.require(reads[request]["returned"] < passed, "late",
-                         f"{request} came at {reads[request]['returned']}, the first slot came back at {passed}")
+        read = reads.get(request)
+        if kind in ("late", "reject") and read is not None:
+            case.require(read["returned"] - read["arrived"] <= plan.REFUSED_SECONDS and
+                         (request not in plan.QUEUE_BEHIND or read["returned"] < passed), "late",
+                         f"{request} came at {read['arrived']} and had its result at {read['returned']}, the first slot "
+                         f"came back at {passed}")
+        elif kind == "expire" and read is not None:
+            case.require(read["returned"] - read["latest"] <= RETURN_SECONDS, "late",
+                         f"{request} had its result at {read['returned']}, its time was {read['latest']}")
 
 
 def audit_queue(case):
@@ -574,15 +607,23 @@ def audit_queue(case):
             case.report(code, f"{name}: {detail}")
         if read["outcome"] == "SATISFIED":
             served.append((read["incarnation"] or {}).get("pid"))
+            case.require(read["others"] == [], "connections",
+                         f"{name}: the server still had {read['others']} of the same login")
             for code, detail in own_write_findings(read, read["trace"], row["effects"], row["xid"]):
                 case.report(code, f"{name}: {detail}")
-    authorized = [backend for _, backend, message in case.connections
-                  if message.startswith(f"connection authorized: user={row['user']} ")]
-    case.require(authorized == served, "connections", f"reads of {served}, the server let in {authorized}")
-    ran = [(item.backend, item.kind) for item in case.statements if item.kind in {*READ_CHAIN} - {"commit"} or
-           item.backend in served and item.kind not in OPENING]
-    case.require(ran == [(backend, kind) for backend in served for kind in READ_CHAIN], "broken-chain",
-                 f"for reads of {served} the server ran {ran}")
+    entered = [item for item in case.connections
+               if item.message.startswith(f"connection authorized: user={row['user']} ")]
+    case.require([(item.node, item.backend) for item in entered] == [("reader", backend) for backend in served],
+                 "connections", f"reads of {served}, the servers let in {entered}")
+    # One slot is one session: a reader comes in after the last statement of the one before it.
+    ended = {item.backend: place for place, item in enumerate(case.statements, 1)}
+    for before, item in zip(served, entered[1:]):
+        case.require(ended.get(before, 0) <= item.before, "connections",
+                     f"{item.backend} came in while {before} still sent statements")
+    ran = [(item.node, item.backend, item.kind) for item in case.statements
+           if item.kind in {*READ_CHAIN} - {"commit"} or item.backend in served and item.kind not in OPENING]
+    case.require(ran == [("reader", backend, kind) for backend in served for kind in READ_CHAIN], "broken-chain",
+                 f"for reads of {served} the servers ran {ran}")
     case.require(all(item.names in ("", str(row["key"]), row["token"]) for item in case.statements
                      if item.backend in served), "broken-chain", "a statement of another read")
     audit_gate(case, reads)
@@ -618,8 +659,8 @@ def audit_unproved(case):
     case.require(not case.statements and not case.extended, "unproved",
                  f"the server ran {[item.text for item in case.statements] or case.extended}")
     node = REACHED.get(row["case"], row["target"])
-    received = {name for name, _, message in case.connections if message.startswith("connection received")}
-    authorized = [message for _, _, message in case.connections if message.startswith("connection authorized")]
+    received = {item.node for item in case.connections if item.message.startswith("connection received")}
+    authorized = [item.message for item in case.connections if item.message.startswith("connection authorized")]
     case.require(received == {node}, "other-case", f"connections were received on {sorted(received)}")
     case.require(len(authorized) == (row["case"] == "tls-skipped") and not any("SSL" in text for text in authorized),
                  "other-case", f"{authorized}")

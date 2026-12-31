@@ -174,6 +174,10 @@ LOADING = {"by-negotiation": 1, "extended-protocol": 1, "extended-negotiation": 
 # --- Requests that share a session. --------------------------------------------------------------------
 REQUESTS = 5
 KEPT = ("kept-writes", "kept-reads")
+# The workloads whose requests a session of each caller can serve.
+SERVED = {"receipt": ("receipt",), "application": ("application", "receipt")}
+# A request that is refused without a statement gets its answer at once.  It waits for nobody.
+REFUSED_SECONDS = 1.0
 
 # --- The cycle has decided, and its caller does not have the result yet. --------------------------------
 class Stop(NamedTuple):
@@ -205,11 +209,14 @@ QUEUE_LIMITS = dict(read_limit=1, read_queue=3)
 QUEUED = {"expired-in-queue": (2.0, ("TIMEOUT", "READ_QUEUE")), "interrupted-in-queue": (60.0, None)}
 QUEUE_BEHIND = {"next": (60.0, RELEASED), "last": (60.0, RELEASED), "reserve-left": (-0.5, ("TIMEOUT", "RESERVE")),
                 "nothing-left": (-1.0, ("TIMEOUT", "DEADLINE")), "one-too-many": (60.0, ("REJECTED", "READ_QUEUE"))}
+# These come once all others have gone.  A free slot changes nothing for a read without time.
+QUEUE_AFTER = {"free-slot-reserve-left": (-0.5, ("TIMEOUT", "RESERVE")),
+               "free-slot-nothing-left": (-1.0, ("TIMEOUT", "DEADLINE")), "free-slot": (60.0, RELEASED)}
 
 
 def queue(case):
     """Every request of a queue case, in the order of arrival."""
-    return {"first": (60.0, RELEASED), case: QUEUED[case], **QUEUE_BEHIND}
+    return {"first": (60.0, RELEASED), case: QUEUED[case], **QUEUE_BEHIND, **QUEUE_AFTER}
 
 
 # --- Changed roles, users and settings. ---------------------------------------------------------------------

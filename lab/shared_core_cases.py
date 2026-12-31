@@ -48,6 +48,12 @@ BACKEND_START_SQL = """
     SELECT (extract(epoch FROM backend_start - '2000-01-01 00:00:00+00'::timestamptz) * 1000000)::bigint
     FROM pg_stat_activity WHERE pid = %s
 """
+# The sessions of a login besides one.
+BESIDE_SQL = """
+    SELECT coalesce(array_agg(pid ORDER BY pid), '{}') FROM pg_stat_activity WHERE usename = %s AND pid <> %s
+"""
+# How long the driver waits for what a correct client and a correct server do at once.
+SOON_S = 10
 LIBRARY = "pg_txanchor"
 OTHER_USER = "txa61_other"
 
@@ -278,6 +284,13 @@ class Sessions:
             while value(observer, "SELECT count(*) FROM pg_stat_activity WHERE pid = ANY(%s)", backends):
                 require(time.monotonic() < stop, f"backends of the case are still there: {backends}")
                 time.sleep(0.002)
+
+    def beside(self, session, user):
+        """The other sessions of a login on the reader.  The server ends one a little after its client has closed it."""
+        observer, own, stop = self.observers[self.reader.name], session._identity[2], time.monotonic() + SOON_S
+        while (others := value(observer, BESIDE_SQL, user, own)) and time.monotonic() < stop:
+            time.sleep(0.002)
+        return others
 
     def capture(self, caller, case, during=None, *, request=None, transport="direct", session=None, deadline=None,
                 group, keep=None, **options):
@@ -570,6 +583,20 @@ def unproved(run):
     run.declare()
 
 
+def at_once(ask):
+    """What requests of another thread get on a session, and after how many seconds.
+
+    They need no server and come while the first request holds the lease.  One that waited for the lease would
+    wait for the thread that is here."""
+    begun, pool = time.monotonic(), ThreadPoolExecutor(1)
+    try:
+        return pool.submit(ask).result(SOON_S), time.monotonic() - begun
+    except TimeoutError:
+        raise RuntimeError("another request waited for the session") from None
+    finally:
+        pool.shutdown(wait=False)
+
+
 def another_read(caller, session, dependency):
     """What another read gets on a session, of the same workload and of the receipt workload."""
     request, captured = dependency
@@ -594,10 +621,8 @@ def second_request(run):
 
         def during(session, row, after):
             def ask():
-                # The answer needs no server: it comes while the first request holds the lease.
-                begun = time.monotonic()
-                row["second"] = another_read(caller, session, dependency)
-                row["second_seconds"] = time.monotonic() - begun
+                row["second"], seconds = at_once(partial(another_read, caller, session, dependency))
+                row["second_seconds"] = [seconds]
 
             at(session, "pre_snapshot", ask)
 
@@ -690,8 +715,11 @@ def stopped(run):
                     def during(session, row, after):
                         def ask():
                             row["asked"].append(deadline.since())
-                            row["second"] += (another_write(caller, session, row["another"]) if session._writer else
-                                              another_read(caller, session, dependency))
+                            answers, seconds = at_once(
+                                partial(another_write, caller, session, row["another"]) if session._writer else
+                                partial(another_read, caller, session, dependency))
+                            row["second"] += answers
+                            row["second_seconds"].append(seconds)
 
                         def act():
                             begun, row["steps"] = deadline.since(), len(session.trace)
@@ -709,7 +737,7 @@ def stopped(run):
                         stop(session, deadline, act, fixed=planned.fixed)
 
                     send(during, session=session, deadline=deadline, group="stopped",
-                         keep=dict(stopped=None, steps=None, asked=[], second=[]))
+                         keep=dict(stopped=None, steps=None, asked=[], second=[], second_seconds=[]))
             run.capture(caller, "after-stops", session=writer, group="stopped")
             run.read(caller, "after-stops", dependency, session=reader, group="stopped")
 
@@ -733,7 +761,7 @@ def interruptible():
 
 def queued_reads(client, label, case, read):
     """Send the reads of a queue case to a client with one slot, one after another, and give the slot back at the
-    moment at which the request at the head of the queue ends.
+    moment at which the request at the head of the queue ends.  The last ones find the slot free.
 
     Nothing passes the gate meanwhile, as when the process of the client stands still.  `read` runs one read on its
     session and returns what the evidence keeps of it."""
@@ -797,6 +825,9 @@ def queued_reads(client, label, case, read):
         send(case)
         for item in (first, *others.result()):
             item.result()
+    # Nobody holds the slot or waits for it.
+    for name in plan.QUEUE_AFTER:
+        send(name)
     return dict(
         reads=[answers[name] for name in plan.queue(case)],
         events=[dict(event, t=event["t"] - began) for event in gate.events],
@@ -816,7 +847,8 @@ def queued(run):
 
             def read(session):
                 result = caller.read(session, request, captured)
-                return dict(recorded(result), value=caller.returned(result), trace=list(session.trace))
+                return dict(recorded(result), value=caller.returned(result), trace=list(session.trace),
+                            others=run.beside(session, caller.reader_user))
 
             with run.fixture.recorded("core-queues", case=case, caller=caller.name, request=request,
                                       key=caller.key(request), token=caller.token(captured), user=caller.reader_user,

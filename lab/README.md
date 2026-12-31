@@ -1155,7 +1155,7 @@ python3 -B lab/scan_server_logs.py --known-issues lab/known_server_log_issues.js
     --pg-ref REL_19_0 "$proof/shared-core"
 ```
 
-The suite needs a free block of 48 loopback ports and runs for about a minute.
+The suite needs a free block of 48 loopback ports and runs for one to two minutes.
 The audit exits with 0 for `PASS`, 1 for `FAIL` and 2 for `BLOCKED`. The server
 logs hold the texts of all statements of the synthetic workloads, but not the
 statements that create the logins. The suite covers these two workloads, one

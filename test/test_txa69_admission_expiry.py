@@ -150,6 +150,16 @@ class GateTests(unittest.TestCase):
             self.assertEqual("admitted", requests.status("r1"))
         self.assertEqual([("admit", "holder"), ("enqueue", "r1"), ("handoff", "r1")], self.names(gate))
 
+    def test_a_waiting_request_ends_by_itself_at_its_deadline(self):
+        """Nobody has to come to the gate for that, and the moment of the deadline is too late already."""
+        gate, requests = self.gate()
+        gate.enter(FAR, "holder")
+        deadline = self.clock.now + 0.01
+        requests.wait("r1", deadline)
+        self.clock.now = deadline
+        self.assertEqual("expired", requests.status("r1"))
+        self.assertEqual(dict(event="expire", request="r1", active=1, queued=0, t=deadline), gate.events[-1])
+
     def test_the_slot_skips_expired_requests_and_goes_to_the_oldest_that_has_time(self):
         gate, requests = self.gate(queue_limit=6)
         gate.enter(FAR, "holder")

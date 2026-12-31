@@ -13,7 +13,10 @@ would be two classes."""
 
 import importlib
 import importlib.util
+import inspect
 import json
+import linecache
+import re
 import socket
 import sys
 import threading
@@ -422,6 +425,46 @@ def refused(test, backend, **options):
                          deadline=options.get("deadline")):
             pass
     return refusal.exception.outcome
+
+
+class Interrupted(BaseException):
+    """What ends a request from outside, like KeyboardInterrupt."""
+
+
+# No signal handler raises at these lines: a store of a constant, and a `with` or a `try`, which the interpreter
+# reports once more when the body has ended.  An exception of a trace function there can skip the exit of the block.
+_UNINTERRUPTED = re.compile(r"\s*(with |try:|[\w.]+ = (True|False|None)$)")
+
+
+def interrupted(run, step, *modules):
+    """Run something and raise Interrupted in this thread at its n-th step, counted from 1.  Returns False when
+    the run had fewer steps.
+
+    A step is the start of a function of these modules, a new line in it, or its return.  The `yield` of a generator
+    is none: Python 3.11 would leave it there without its `finally`, which again no signal handler can do."""
+    files, left = {module.__file__ for module in modules}, step
+
+    def trace(frame, event, _):
+        nonlocal left
+        code = frame.f_code
+        if code.co_filename not in files or code.co_name == "<genexpr>":
+            return None
+        if (event == "call" or event == "return" and not code.co_flags & inspect.CO_GENERATOR or event == "line" and
+                not _UNINTERRUPTED.match(linecache.getline(code.co_filename, frame.f_lineno))):
+            left -= 1
+            if not left:
+                raise Interrupted
+        return trace
+
+    previous = sys.gettrace()
+    sys.settrace(trace)
+    try:
+        run()
+    except Interrupted:
+        pass
+    finally:
+        sys.settrace(previous)
+    return left <= 0
 
 
 class Clock:

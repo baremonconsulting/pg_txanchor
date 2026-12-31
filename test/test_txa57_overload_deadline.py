@@ -23,7 +23,7 @@ sys.path.insert(0, str(ROOT / "test"))
 import test_txa27_overload as o2  # noqa: E402  (loaders, simulator and the TXA-27 arms)
 import whole_results as whole  # noqa: E402
 
-driver, audit, AdmissionGate = o2.driver, o2.audit, o2.AdmissionGate
+driver, audit, AdmissionGate, Ticket = o2.driver, o2.audit, o2.AdmissionGate, o2.gates.Ticket
 
 D_PAUSED = dict(o2.TINY, name="deadline-paused", admission="client")
 D_SLOW_OVER = dict(o2.SLOW_OVER, name="deadline-slow-over", admission="client")
@@ -139,11 +139,13 @@ class PlanTests(unittest.TestCase):
 class NamedGateTests(unittest.TestCase):
     def test_tickets_are_logged_under_the_request_names(self):
         gate = driver.NamedGate(AdmissionGate(limit=1, queue_limit=0))
+        first, second = (Ticket(number, time.monotonic() + 5) for number in (1, 2))
         gate.current.request = "o2-a"
-        self.assertEqual("admitted", gate.enter(time.monotonic() + 5, 1).status)
+        self.assertEqual("admitted", gate.admit(first).status)
         gate.current.request = "o2-b"
-        self.assertEqual("rejected", gate.enter(time.monotonic() + 5, 2).status)
-        gate.leave(1)
+        self.assertEqual("rejected", gate.admit(second).status)
+        first.gone = True
+        gate.settle()
         self.assertEqual([(e["event"], e["request"]) for e in gate.events],
                          [("admit", "o2-a"), ("reject", "o2-b"), ("leave", "o2-a")])
         self.assertEqual({name: a.status for name, a in gate.admissions.items()},
@@ -182,17 +184,18 @@ class FakeClient:
     @contextmanager
     def open(self, label=None, *, writer=False, deadline=None):
         self.opens.append(("writer" if writer else label, deadline))
-        ticket = None
-        if not writer and self.admission is not None:
-            ticket = next(self._tickets)
-            admission = self.admission.enter(deadline.at - self.reserve_s, ticket)
+        if writer or self.admission is None:
+            yield FakeSession(self, writer)
+            return
+        ticket = Ticket(next(self._tickets), deadline.at - self.reserve_s)
+        try:
+            admission = self.admission.admit(ticket)
             if admission.status != "admitted":
                 raise driver.Refusal("REJECTED" if admission.status == "rejected" else "TIMEOUT")
-        try:
             yield FakeSession(self, writer)
         finally:
-            if ticket is not None:
-                self.admission.leave(ticket)
+            ticket.gone = True
+            self.admission.settle()
 
 
 def deadline_runner(client, gate, **options):
@@ -219,8 +222,7 @@ class DeadlineRunnerTests(unittest.TestCase):
     def test_a_full_client_queue_is_rejected_without_a_reader(self):
         gate = driver.NamedGate(AdmissionGate(limit=1, queue_limit=0))
         client = FakeClient(gate)
-        gate.current.request = "holder"
-        gate.enter(time.monotonic() + 5, 99)
+        gate.gate.enter(time.monotonic() + 5, "holder")
         record = deadline_runner(client, gate).run(1, "o2-r1-x-1", 0.0)
         self.assertEqual(("REJECTED", "rejected"), (record["outcome"], record["gate"]))
         self.assertNotIn("reader_pid", record)
@@ -229,8 +231,7 @@ class DeadlineRunnerTests(unittest.TestCase):
     def test_a_queued_read_runs_out_of_time_as_timeout(self):
         gate = driver.NamedGate(AdmissionGate(limit=1, queue_limit=1))
         client = FakeClient(gate, reserve_s=0.5)
-        gate.current.request = "holder"
-        gate.enter(time.monotonic() + 5, 99)
+        gate.gate.enter(time.monotonic() + 5, "holder")
         start = time.monotonic()
         record = deadline_runner(client, gate, budget_s=0.7).run(1, "o2-r1-x-1", 0.0)
         self.assertEqual(("TIMEOUT", "expired"), (record["outcome"], record["gate"]))
@@ -249,9 +250,8 @@ class DeadlineRunnerTests(unittest.TestCase):
     def test_an_admitted_read_records_its_queue_time(self):
         gate = driver.NamedGate(AdmissionGate(limit=1, queue_limit=1))
         client = FakeClient(gate)
-        gate.current.request = "holder"
-        gate.enter(time.monotonic() + 5, 99)
-        threading.Timer(0.1, gate.leave, args=(99,)).start()
+        gate.gate.enter(time.monotonic() + 5, "holder")
+        threading.Timer(0.1, gate.gate.leave, args=("holder",)).start()
         record = deadline_runner(client, gate).run(1, "o2-r1-x-1", 0.0)
         self.assertEqual(("SATISFIED", "admitted"), (record["outcome"], record["gate"]))
         self.assertGreater(record["queued_s"], 0.05)

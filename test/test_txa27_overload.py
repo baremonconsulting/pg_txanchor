@@ -24,7 +24,8 @@ def load_driver(name="direct_overload_cases"):
     return module
 
 
-AdmissionGate = load_driver("admission_gate").AdmissionGate
+gates = load_driver("admission_gate")
+AdmissionGate = gates.AdmissionGate
 
 
 class AdmissionGateTests(unittest.TestCase):

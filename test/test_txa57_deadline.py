@@ -271,10 +271,10 @@ class OpenTests(unittest.TestCase):
         direct = self.make(read_limit=1, read_queue=1, read_reserve_s=SHORT)
         self.hold(direct)
         start, deadline = time.monotonic(), Deadline(3 * SHORT)
-        with mock.patch.object(direct.admission, "enter", wraps=direct.admission.enter) as enter:
+        with mock.patch.object(direct.admission, "admit", wraps=direct.admission.admit) as admit:
             self.assertEqual("TIMEOUT", self.refusal(direct, deadline=deadline))
         self.assertGreaterEqual(time.monotonic() - start, 1.8 * SHORT)
-        self.assertAlmostEqual(deadline.at - SHORT, enter.call_args.args[0], places=3)
+        self.assertAlmostEqual(deadline.at - SHORT, admit.call_args.args[0].deadline, places=3)
         self.assertEqual(1, len(direct.dials))
 
     def test_a_read_without_time_for_its_reserve_never_queues(self):

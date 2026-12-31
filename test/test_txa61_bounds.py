@@ -290,23 +290,26 @@ class WatchdogTests(unittest.TestCase):
 
 class ConnectionBoundTests(unittest.TestCase):
     def test_sessions_leave_the_places_kept_for_cancels(self):
-        bound = bounds.ConnectionBound(4, kept_for_cancel=1)
-        self.assertEqual([True, True, True, False], [bound.take("reader") for _ in range(4)])
-        self.assertTrue(bound.take("reader", cancel=True))
-        self.assertFalse(bound.take("reader", cancel=True), "the bound holds for cancels as well")
-        self.assertTrue(bound.take("writer"), "every target has its own count")
+        bound, places = bounds.ConnectionBound(4, kept_for_cancel=1), [bounds.Place("reader") for _ in range(4)]
+        self.assertEqual([True, True, True, False], [bound.take(place) for place in places])
+        self.assertTrue(bound.take(bounds.Place("reader"), cancel=True))
+        self.assertFalse(bound.take(bounds.Place("reader"), cancel=True), "the bound holds for cancels as well")
+        self.assertTrue(bound.take(bounds.Place("writer")), "every target has its own count")
         self.assertEqual((4, 1), (bound.open("reader"), bound.open("writer")))
-        bound.give_back("reader")
-        self.assertFalse(bound.take("reader"), "the freed place is the one kept for a cancel")
-        bound.give_back("reader")
-        self.assertTrue(bound.take("reader"))
+        places[0].gone = True
+        self.assertFalse(bound.take(bounds.Place("reader")), "the freed place is the one kept for a cancel")
+        places[1].gone = True
+        self.assertTrue(bound.take(bounds.Place("reader")))
 
-    def test_a_place_is_given_back_once(self):
-        bound = bounds.ConnectionBound(3)
-        self.assertTrue(bound.take("reader"))
-        bound.give_back("reader")
-        with self.assertRaises(RuntimeError):
-            bound.give_back("reader")
+    def test_a_place_frees_only_itself(self):
+        """However often it is given back."""
+        bound, places = bounds.ConnectionBound(4), [bounds.Place("reader") for _ in range(2)]
+        self.assertEqual([True, True], [bound.take(place) for place in places])
+        for _ in range(3):
+            places[0].gone = True
+            self.assertEqual(1, bound.open("reader"))
+        self.assertTrue(bound.take(bounds.Place("reader")))
+        self.assertFalse(bound.take(bounds.Place("reader")))
 
     def test_the_bound_is_finite_and_leaves_room_for_a_session(self):
         for limit, kept in ((0, 0), (2, 2), (1, 1), (None, 1), (math.inf, 1), (True, 0), (4, -1), (4, True)):
@@ -337,7 +340,7 @@ class CancelTests(unittest.TestCase):
         self.assertEqual((0, 0), (self.bound.open("writer"), self.cancels.running()))
 
     def test_without_a_free_place_the_cancel_is_skipped_and_counted(self):
-        self.assertTrue(self.bound.take("writer", cancel=True) and self.bound.take("writer", cancel=True))
+        self.assertTrue(all(self.bound.take(bounds.Place("writer"), cancel=True) for _ in range(2)))
         self.assertFalse(self.cancels.start("writer", lambda: self.fail("a cancel without a place")))
         self.assertEqual({("deadline", "cancel_skipped"): 1}, self.counters.snapshot())
 

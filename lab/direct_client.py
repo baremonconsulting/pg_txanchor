@@ -23,7 +23,7 @@ from pathlib import Path
 import psycopg2
 from psycopg2.extensions import libpq_version
 
-from admission_gate import AdmissionGate
+from admission_gate import AdmissionGate, Ticket
 from backend_lease import VerifiedBackend
 from contract_sql import CANCEL_SQL, MAX_WAIT_MS, STATEMENT_TIMEOUT_S, startup_options
 from cycle_counters import CycleCounters
@@ -35,7 +35,7 @@ from protected_cycle import (
     READ_REFUSALS, UNBOUND, WRITE_REFUSALS, StatementFailed, WriteDecision, read_cycle, write_cycle,
 )
 from receipt_workload import ReceiptRead, ReceiptWrite
-from request_bounds import HARD_GRACE_S, Cancels, ConnectionBound, Deadline, NotWatched, Watchdog
+from request_bounds import HARD_GRACE_S, Cancels, ConnectionBound, Deadline, NotWatched, Place, Watchdog
 from timeout_record import fingerprint
 
 REQUEST = re.compile(r"[A-Za-z0-9_.-]{1,64}")
@@ -496,9 +496,10 @@ class DirectClient:
     def open(self, label=None, *, writer=False, deadline=None):
         """A session for one logical request, under its deadline.
 
-        A reader first takes a slot: a full queue is REJECTED at once, and the time in the queue
-        counts towards the deadline.  Once only read_reserve_s is left a reader gets TIMEOUT and no
-        slot, on arrival as in the queue: a WAIT keeps that reserve, so it could not begin any more."""
+        A reader first takes a slot.  The time in the queue counts towards the deadline.  Once only
+        read_reserve_s is left a reader gets TIMEOUT and no slot, on arrival as in the queue: the
+        reserve belongs to the checks after its WAIT, whether it waits or not.  A reader that still
+        has time is REJECTED at once when the queue is full."""
         self.require_own_process()
         if not isinstance(deadline, Deadline):
             raise Refusal("UNSUPPORTED:DEADLINE_REQUIRED")
@@ -511,9 +512,9 @@ class DirectClient:
             with self._session(endpoint, declaration, True, deadline) as session:
                 yield session
             return
-        ticket = next(self._tickets)
-        admission = self.admission.enter(time.monotonic() + deadline.remaining() - self.read_reserve_s, ticket)
+        ticket = Ticket(next(self._tickets), time.monotonic() + deadline.remaining() - self.read_reserve_s)
         try:
+            admission = self.admission.admit(ticket)
             self.counters.add("admission", admission.status)
             if admission.status == "late":
                 raise Refusal("TIMEOUT", "DEADLINE" if deadline.expired() else "RESERVE")
@@ -522,18 +523,20 @@ class DirectClient:
             with self._session(endpoint, declaration, False, deadline) as session:
                 yield session
         finally:
-            if admission.status == "admitted" and os.getpid() == self._process:
-                self.admission.leave(ticket)
+            # This store gives back what the read had at the gate, whatever an exception stops after it.
+            ticket.gone = True
+            if os.getpid() == self._process:
+                self.admission.settle()
 
     @contextmanager
     def _session(self, endpoint, declaration, writer, deadline):
         if deadline.expired() or deadline.remaining(HARD_GRACE_S) < CONNECT_MINIMUM_S:
             raise Refusal("TIMEOUT", "DEADLINE")
-        if not self.connections.take(endpoint.label):
-            self.counters.add("admission", "connection_limit")
-            raise Refusal("REJECTED:CONNECTION_LIMIT")
-        connection = session = None
+        place, connection, session = Place(endpoint.label), None, None
         try:
+            if not self.connections.take(place):
+                self.counters.add("admission", "connection_limit")
+                raise Refusal("REJECTED:CONNECTION_LIMIT")
             # An answer that the driver cannot decode is a defect here as well.
             with refusals_only(WRITE_REFUSALS if writer else READ_REFUSALS):
                 # libpq counts connect_timeout in whole seconds, so a connect can outlast the deadline.
@@ -549,15 +552,17 @@ class DirectClient:
                 session = self.session_class(self, connection, endpoint, declaration, writer, deadline)
             yield session
         finally:
-            # A forked process inherits the session of this one and must leave it alone.
-            if os.getpid() == self._process:
+            # What an exception stops in one of these blocks is done by the next one.
+            try:
+                if session is not None:
+                    session.dispose()
+            finally:
                 try:
-                    if session is not None:
-                        session.dispose()
-                    elif connection is not None:
+                    # A forked process inherits the session of this one and must leave it alone.
+                    if connection is not None and os.getpid() == self._process:
                         connection.close()
                 finally:
-                    self.connections.give_back(endpoint.label)
+                    place.gone = True
 
     def capture_once(self, request, operation, payload="txa4-receipt", *, deadline, **options):
         """One write from its arrival to its result.  A refusal before the session exists is a result

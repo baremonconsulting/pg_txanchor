@@ -187,10 +187,10 @@ class Bounds(unittest.TestCase):
         documented = {row.split("|")[1].strip(" `"): set(re.findall(r"`([A-Z]+:[A-Z_]+)`", row)) for row in table}
         gate, client = sb.load("admission_gate", "direct_client")
         answers = {"admitted": set()}
-        for counted, part, answer, left in (("rejected", "admission.enter", gate.Admission("rejected", 0.0), 30),
-                                            ("expired", "admission.enter", gate.Admission("expired", 0.0), 30),
-                                            ("late", "admission.enter", gate.Admission("late", 0.0), 30),
-                                            ("late", "admission.enter", gate.Admission("late", 0.0), 0),
+        for counted, part, answer, left in (("rejected", "admission.admit", gate.Admission("rejected", 0.0), 30),
+                                            ("expired", "admission.admit", gate.Admission("expired", 0.0), 30),
+                                            ("late", "admission.admit", gate.Admission("late", 0.0), 30),
+                                            ("late", "admission.admit", gate.Admission("late", 0.0), 0),
                                             ("connection_limit", "connections.take", False, 30)):
             clock = sb.Clock()
             deadline = sb.Deadline(60, clock=clock)
@@ -198,7 +198,6 @@ class Bounds(unittest.TestCase):
             direct = sb.Client()
             owner, name = part.split(".")
             with unittest.mock.patch.object(getattr(direct, owner), name, return_value=answer), \
-                    unittest.mock.patch.object(direct.admission, "leave"), \
                     self.assertRaises(client.Refusal) as refused, direct.open("reader", deadline=deadline):
                 pass
             outcome, reason = refused.exception.outcome, refused.exception.reason

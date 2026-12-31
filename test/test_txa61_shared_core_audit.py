@@ -6,6 +6,7 @@ one thing at a time."""
 
 import contextlib
 import copy
+import functools
 import io
 import json
 import sys
@@ -521,8 +522,9 @@ class PlannedWrites(unittest.TestCase):
         return dict(row, effects=[dict(value=value, xid=str(XID))] * committed), log
 
     def names(self, caller):
-        """The writes that something disturbs, without the witnesses and the locked one."""
-        return sorted(set(plan.write_cases(caller)) - plan.UNDISTURBED_WRITES - {"writer-user", "hostile-path"})
+        """The writes whose statements something disturbs, without the witnesses and the locked one."""
+        return sorted(set(plan.write_cases(caller)) - plan.UNDISTURBED_WRITES - set(plan.STOPPED) -
+                      {"writer-user", "hostile-path"})
 
     def test_the_log_shows_the_state_that_the_plan_expects(self):
         for caller in plan.CALLERS:
@@ -730,6 +732,11 @@ class Reads(unittest.TestCase):
         del answer["in_time"]
         self.assertEqual(self.judged({**row, "second": [answer]}, log), {"no-envelope"})
 
+    def test_the_time_of_a_request_ends_only_where_the_case_says(self):
+        row = dict(outcome="TIMEOUT", reason="DEADLINE", value=None, in_time=False)
+        log = logged(LEASED, *OPENING, *READ_CYCLE)
+        self.assertEqual(self.judged(self.row("kept-1", **row), log), {"in-time-untrue"})
+
     def test_a_refused_role_ends_the_cycle(self):
         for name in ("role-arm", "reader-user"):
             row = self.refused(name, outcome="UNSUPPORTED:READER_ROLE")
@@ -757,6 +764,256 @@ class Reads(unittest.TestCase):
             log = logged(LEASED, *OPENING, *(item.replace(REQUEST, "foreign") if item == sql else item
                                              for item in READ_CYCLE))
             self.assertEqual(self.judged(self.row("kept-1"), log), {"broken-chain"})
+
+
+class StoppedRequests(unittest.TestCase):
+    """Between the last step of its cycle and its result a request still owns its session."""
+
+    BUSY = unopened("UNSUPPORTED", reason="LEASE_BUSY")
+    # When the last look at the deadline came and what it found, when the request stood still, when others
+    # asked for its session, and when the caller had the result.
+    TIMES = {"open-result": ([0.3, False], [0.1, 0.2], [0.11], 0.4),
+             "open-result-expired": ([2.03, True], [0.1, 2.02], [0.11, 2.01], 2.04),
+             "fixed-result-late": ([0.1, False], [0.2, 2.02], [0.21, 2.01], 2.03)}
+
+    def row(self, side, name, **changes):
+        look, stopped, asked, returned = self.TIMES[name]
+        times = dict(looks=[[0.05, False], look], stopped=stopped, asked=asked, returned=returned,
+                     in_time=not look[1])
+        if side == "write":
+            busy = dict(self.BUSY, state="NOT_STARTED")
+            return write_row(name, **{**times, "steps": 6, "second": [busy], "another_effects": [], **changes})
+        outcome, reason = plan.STOPPED[name].read
+        value = VALUE if outcome == "SATISFIED" else None
+        return Reads().row(name, **{**times, "outcome": outcome, "reason": reason, "value": value,
+                                    "steps": len(Reads.TRACE), "second": [self.BUSY], **changes})
+
+    def judged(self, side, row, *more):
+        if side == "write":
+            return judged_write(row, logged(LEASED, *OPENING, ROLE, *WRITE_CYCLE, *more))
+        return Reads().judged(row, logged(LEASED, *READ_CYCLE, *more))
+
+    @staticmethod
+    def each(test):
+        """Run a test for the read and for the write of every case."""
+        @functools.wraps(test)
+        def run(self):
+            for side in ("read", "write"):
+                for name in plan.STOPPED:
+                    with self.subTest(side=side, name=name):
+                        test(self, side, name, self.row(side, name))
+        return run
+
+    @each
+    def test_every_case_as_it_is_planned(self, side, name, row):
+        self.assertEqual(self.judged(side, row), set())
+
+    @each
+    def test_another_request_got_the_session(self, side, name, row):
+        busy, = row["second"]
+        for served in (dict(outcome="SATISFIED", core="SATISFIED", reason=None, incarnation=HOME, in_time=True),
+                       dict(reason="SESSION_BUSY"), dict(outcome="TIMEOUT", reason="DEADLINE")):
+            self.assertIn("second-request", self.judged(side, {**row, "second": [busy, {**busy, **served}]}))
+        self.assertIn("second-request", self.judged(side, {**row, "second": []}))
+        # It gave nothing away with its refusal.
+        given = dict(state="NOT_COMMITTED") if side == "write" else dict(value=VALUE)
+        self.assertEqual(self.judged(side, {**row, "second": [{**busy, **given}]}),
+                         {"state-differs"} if side == "write" else {"value-with-refusal"})
+
+    @each
+    def test_a_statement_after_the_cycle(self, side, name, row):
+        self.assertIn("other-case", self.judged(side, row, XID_SQL))
+
+    def test_the_other_write_left_a_row(self):
+        for name in plan.STOPPED:
+            self.assertEqual(self.judged("write", self.row("write", name, another_effects=[EFFECT])), {"state-untrue"})
+
+    @each
+    def test_a_request_that_stood_still_somewhere_else(self, side, name, row):
+        # Inside its cycle, and on the other side of the last look.
+        self.assertEqual(self.judged(side, {**row, "steps": row["steps"] - 1}), {"other-case"})
+        fixed, budget = plan.STOPPED[name].fixed, plan.STOP_BUDGET
+        look, (begun, over) = row["looks"][-1][0], row["stopped"]
+        moved = [begun, look + 0.01] if not fixed else [look - 0.01, over]
+        self.assertEqual(self.judged(side, {**row, "stopped": moved}), {"other-case"})
+        # Or nowhere.
+        self.assertEqual(self.judged(side, {**row, "stopped": None, "steps": None, "asked": []}), {"other-case"})
+        # The others asked before it stood still, or after that.
+        for asked in ([begun - 0.01, *row["asked"]], [*row["asked"], over + 0.001]):
+            self.assertEqual(self.judged(side, {**row, "asked": asked}), {"other-case"})
+        # Its time was over when the plan says so, and not before.
+        over = budget - 0.01 if plan.STOPPED[name].ends else budget + 0.01
+        self.assertIn("other-case", self.judged(side, {**row, "stopped": [begun, over]}))
+        self.assertEqual(self.judged(side, {**row, "returned": over}), {"other-case"})
+        if plan.STOPPED[name].ends:
+            self.assertEqual(self.judged(side, {**row, "asked": row["asked"][:1]}), {"other-case"})
+
+    @each
+    def test_the_result_says_what_the_last_look_found(self, side, name, row):
+        self.assertIn("in-time-untrue", self.judged(side, {**row, "in_time": not row["in_time"]}))
+        looked, ended = row["looks"][-1]
+        self.assertIn("in-time-untrue", self.judged(side, {**row, "looks": [[looked, not ended]]}))
+        self.assertIn("in-time-untrue", self.judged(side, {**row, "looks": [[looked, not ended]],
+                                                           "in_time": not row["in_time"]}))
+
+    def test_a_row_that_went_out_after_the_time(self):
+        row = self.row("read", "open-result-expired", outcome="SATISFIED", reason=None, value=VALUE)
+        self.assertEqual(self.judged("read", row), {"core-differs"})
+        self.assertEqual(self.judged("read", {**row, "outcome": "TIMEOUT", "reason": "DEADLINE"}),
+                         {"value-with-refusal"})
+
+    def test_a_write_that_came_too_late_and_did_not_commit(self):
+        """Its time ended after COMMIT, so nothing but COMMITTED is true."""
+        row = self.row("write", "open-result-expired", outcome="TIMEOUT", state="NOT_COMMITTED", token=None,
+                       lineage=None, commit=None, reason="DEADLINE", trace=taken(6))
+        self.assertEqual(self.judged("write", row), {"state-differs", "state-untrue"})
+
+
+class ReaderQueue(unittest.TestCase):
+    """One slot, and three places in the queue behind it."""
+
+    READER = "txa4_reader"
+    BACKENDS = dict(first=LEASED, next=OTHER, last=STRANGER)
+
+    def trace(self, backend):
+        return whole.compared(backend) + whole.released(backend, Reads.SNAPSHOT)
+
+    def events(self, name, *ends):
+        names = list(plan.queue(name))
+        log = [("admit", "first", 1, 0, None), ("enqueue", name, 1, 1, None), ("enqueue", "next", 1, 2, None),
+               ("enqueue", "last", 1, 3, None), ("late", "reserve-left", 1, 3, None),
+               ("late", "nothing-left", 1, 3, None), ("reject", "one-too-many", 1, 3, None), *ends,
+               ("handoff", "last", 1, 0, "next"), ("leave", "last", 0, 0, None)]
+        return [dict(event=event, request=names.index(request) + 1, active=active, queued=queued,
+                     t=0.01 * place if place < 7 else 2.0 + 0.01 * place,
+                     **dict(released=names.index(released) + 1) if released else {})
+                for place, (event, request, active, queued, released) in enumerate(log)]
+
+    def row(self, name, **changes):
+        out = "expire" if name == "expired-in-queue" else "withdraw"
+        reads = []
+        for place, (request, (seconds, answer)) in enumerate(plan.queue(name).items()):
+            read = dict(request=request, latest=0.01 * place + seconds, arrived=0.01 * place, returned=0.01 * place)
+            if answer is None:
+                read.update(outcome=None, returned=2.09)
+            elif answer == plan.RELEASED:
+                backend = self.BACKENDS[request]
+                read.update(envelope("SATISFIED", backend), value=VALUE, trace=self.trace(backend), returned=2.2)
+            else:
+                read.update(unopened(answer[0], reason=answer[1]), value=None, trace=[])
+            reads.append(read)
+        counted = dict(admitted=3, late=2, rejected=1, **dict(expired=1) if out == "expire" else {})
+        row = dict(case=name, caller="receipt", request=REQUEST, key=KEY, token=TOKEN, xid=XID, user=self.READER,
+                   effects=[EFFECT], reads=reads, counted=counted, left=dict(active=0, queued=0, connections=0),
+                   events=self.events(name, (out, name, 1, 2, None), ("handoff", "next", 1, 1, "first")))
+        return {**row, **changes}
+
+    def log(self, backends=None):
+        return "".join(logged(backend, ("LOG", "connection received: host=127.0.0.1 port=1"),
+                              ("LOG", f"connection authorized: user={self.READER} database=postgres SSL enabled"),
+                              *OPENING, *READ_CYCLE)
+                       for request, backend in (backends or self.BACKENDS).items())
+
+    def judged(self, row, log=None):
+        found = case(row, reader=self.log() if log is None else log)
+        audit.audit_queue(found)
+        return codes(found)
+
+    def changed(self, name, request, **changes):
+        row = self.row(name)
+        next(read for read in row["reads"] if read["request"] == request).update(changes)
+        return row
+
+    def test_every_case_as_it_is_planned(self):
+        for name in plan.QUEUED:
+            with self.subTest(name):
+                self.assertEqual(self.judged(self.row(name)), set())
+
+    def test_an_interrupted_read_may_have_had_the_slot(self):
+        """It gave it to the next one, as the first read would have."""
+        name = "interrupted-in-queue"
+        passed = self.events(name, ("handoff", name, 1, 2, "first"), ("handoff", "next", 1, 1, name))
+        self.assertEqual(self.judged(self.row(name, events=passed)), set())
+        # One whose time was over never has it.
+        name = "expired-in-queue"
+        passed = self.events(name, ("handoff", name, 1, 2, "first"), ("handoff", "next", 1, 1, name))
+        self.assertEqual(self.judged(self.row(name, events=passed)), {"gate-log", "expired-admission"})
+
+    def test_a_read_that_was_let_in_after_its_time(self):
+        for name in plan.QUEUED:
+            for request in ("first", "next", "last"):
+                with self.subTest(name=name, request=request):
+                    self.assertEqual(self.judged(self.changed(name, request, latest=0.0)), {"expired-admission"})
+
+    def test_a_read_that_was_refused_before_its_time(self):
+        for request in ("expired-in-queue", "reserve-left", "nothing-left"):
+            with self.subTest(request):
+                self.assertEqual(self.judged(self.changed("expired-in-queue", request, latest=60.0)),
+                                 {"early-refusal"})
+
+    def test_the_order_of_the_queue_and_the_counts(self):
+        for name in plan.QUEUED:
+            row = self.row(name)
+            for change in (dict(request=4), dict(active=2), dict(queued=2), dict(released=4), dict(event="admit")):
+                with self.subTest(name=name, change=change):
+                    events = [dict(event) for event in row["events"]]
+                    events[8].update(change)
+                    self.assertIn("gate-log", self.judged({**row, "events": events}))
+            with self.subTest(name=name, change="missing"):
+                for place in range(len(row["events"])):
+                    events = row["events"][:place] + row["events"][place + 1:]
+                    self.assertIn("gate-log", self.judged({**row, "events": events}))
+            swapped = [dict(event, t=-event["t"]) for event in row["events"]]
+            self.assertIn("gate-log", self.judged({**row, "events": swapped}))
+
+    def test_another_answer_than_the_planned_one(self):
+        for name in plan.QUEUED:
+            for request, (_, answer) in plan.queue(name).items():
+                with self.subTest(name=name, request=request):
+                    change = (unopened("REJECTED", value=None, trace=[]) if answer != ("REJECTED", "READ_QUEUE") else
+                              unopened("TIMEOUT", reason="READ_QUEUE"))
+                    self.assertIn("not-planned", self.judged(self.changed(name, request, **change)))
+
+    def test_a_read_that_is_not_true(self):
+        for change, code in ((dict(value=["foreign"]), "false-satisfied"), (dict(trace=[]), "no-trace"),
+                             (dict(incarnation=home(1)), "connections"), (dict(core="BEHIND"), "core-differs")):
+            with self.subTest(change=change):
+                self.assertIn(code, self.judged(self.changed("expired-in-queue", "next", **change)))
+        self.assertIn("value-with-refusal", self.judged(self.changed("expired-in-queue", "one-too-many", value=VALUE)))
+
+    def test_a_refused_read_contacts_no_server(self):
+        row = self.row("expired-in-queue")
+        connected = logged(4400, ("LOG", f"connection authorized: user={self.READER} database=postgres SSL enabled"))
+        self.assertEqual(self.judged(row, self.log() + connected), {"connections"})
+        self.assertEqual(self.judged(row, self.log() + logged(4400, ROLE)), {"broken-chain"})
+        # Another login is none of this case's business.
+        self.assertEqual(self.judged(row, self.log() + connected.replace(self.READER, "other")), set())
+
+    def test_the_server_saw_one_read_after_another(self):
+        row = self.row("expired-in-queue")
+        first, *others = self.BACKENDS.items()
+        self.assertEqual(self.judged(row, self.log(dict([first]))), {"connections", "broken-chain"})
+        self.assertEqual(self.judged(row, self.log(dict([*reversed(others), first]))), {"connections", "broken-chain"})
+        # The second one ran before the first one had ended.
+        begun, second, third = (self.log({name: backend}) for name, backend in self.BACKENDS.items())
+        end = logged(LEASED, OBSERVE)
+        self.assertEqual(self.judged(row, begun.removesuffix(end) + second + end + third), {"broken-chain"})
+        # Or it was a read of another row.
+        self.assertEqual(self.judged(row, self.log().replace(f"ARRAY['{REQUEST}']", "ARRAY['foreign']", 1)),
+                         {"broken-chain"})
+
+    def test_a_refusal_does_not_wait_for_a_slot(self):
+        for request in ("reserve-left", "nothing-left", "one-too-many"):
+            with self.subTest(request):
+                self.assertEqual(self.judged(self.changed("expired-in-queue", request, returned=2.08)), {"late"})
+
+    def test_what_is_left_and_what_the_client_counted(self):
+        row = self.row("interrupted-in-queue")
+        for name in row["left"]:
+            self.assertEqual(self.judged({**row, "left": {**row["left"], name: 1}}), {"slot-left"})
+        for change in (dict(admitted=4), dict(expired=1), dict(late=1)):
+            with self.subTest(change=change):
+                self.assertEqual(self.judged({**row, "counted": {**row["counted"], **change}}), {"counters"})
 
 
 class SessionsAndEndpoints(unittest.TestCase):
@@ -1066,6 +1323,8 @@ class WholeRun(unittest.TestCase):
             self.add("sessions", "core-reads", Reads().row("kept-1", caller=caller), reader=reads)
             self.add("sessions", "core-reads", Reads().refused("lost-read", caller=caller),
                      reader=logged(LEASED, *OPENING, *READ_CYCLE[:4]))
+            self.add("sessions", "core-queues", ReaderQueue().row("expired-in-queue", caller=caller),
+                     reader=ReaderQueue().log())
             session = dict(caller=caller, leased=LEASED, others=[], requests=plan.REQUESTS)
             role = [ROLE] * (caller == "application")
             self.add("sessions", "core-sessions", dict(session, case="kept-writes"),
@@ -1106,6 +1365,7 @@ class WholeRun(unittest.TestCase):
         reads = {"kept-1": plan.RELEASED, "lost-read": ("TOPOLOGY_CHANGED", None)}
         small = dict(write_cases=lambda caller: writes, read_cases=lambda: reads,
                      witness_cases=lambda caller: witnesses,
+                     QUEUED={"expired-in-queue": plan.QUEUED["expired-in-queue"]},
                      UNPROVED={"other-name": "CONNECTION"}, TOPOLOGY={"cascade": plan.RELEASED},
                      EXPIRED_WRITES={"expired-writes": plan.EXPIRED_WRITES["expired-writes"]})
         output = io.StringIO()
@@ -1130,8 +1390,9 @@ class WholeRun(unittest.TestCase):
         self.assertEqual(report["binaries"], [dict(postgres_sha256="a" * 64, extension_sha256="b" * 64)])
 
     def test_a_missing_case_is_no_proof(self):
-        for part, kind in (("sessions", "core-writes"), ("sessions", "core-reads"), ("sessions", "core-sessions"),
-                           ("sessions", "core-unproved"), ("sessions", "core-expired"), ("topology", "core-topology")):
+        for part, kind in (("sessions", "core-writes"), ("sessions", "core-reads"), ("sessions", "core-queues"),
+                           ("sessions", "core-sessions"), ("sessions", "core-unproved"), ("sessions", "core-expired"),
+                           ("topology", "core-topology")):
             with self.subTest(kind):
                 stored = self.parts[part]["rows"][kind]
                 removed = stored.pop()
@@ -1245,6 +1506,7 @@ class WholeRun(unittest.TestCase):
         for part, kind, change, code in (
                 ("sessions", "core-writes", dict(lineage=None), "other-lineage"),
                 ("sessions", "core-reads", dict(leased_since=1), "other-backend"),
+                ("sessions", "core-queues", dict(left=dict(active=1, queued=0, connections=0)), "slot-left"),
                 ("sessions", "core-sessions", dict(requests=1), "kept"),
                 ("sessions", "core-unproved", dict(reason="NODE_EVIDENCE"), "unproved"),
                 ("sessions", "core-expired", dict(left=60), "backends-left"),

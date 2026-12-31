@@ -363,9 +363,37 @@ class DeadlineAuditTests(unittest.TestCase):
                 record["finished"] = record["submitted"] + 0.6
                 self.assert_finds(evidence, "gate-late-reject", "check_gate")
 
+    def test_a_rejection_while_a_read_without_time_kept_its_place(self):
+        """A read whose time has ended takes no place in the queue from one that still has time."""
+        for simulated in (simulate_deadline(D_PAUSED), o2.simulate(o2.TINY)):
+            arm, waiting, rejected = simulated["meta"]["arm"], [], {}
+            for event in simulated["events"]:
+                if event["event"] == "enqueue":
+                    waiting.append(event["request"])
+                elif event["event"] in ("handoff", "expire"):
+                    waiting.remove(event["request"])
+                elif event["event"] == "reject":
+                    # The last rejection that each waiting read saw.
+                    rejected.update(dict.fromkeys(waiting, event["t"]))
+            self.assertGreater(len(rejected), 2)
+            for request, t in list(rejected.items())[:3]:
+                for left, found in ((-1e-5, True), (0.0, False)):
+                    evidence = copy.deepcopy(simulated)
+                    record = next(r for r in evidence["records"] if r["request"] == request)
+                    if "admission" in arm:
+                        record["deadline_at"] = t + arm["reserve_s"] + left
+                    else:
+                        record["submitted"] = t + arm["reserve_s"] - arm["budget_s"] + left
+                    with self.subTest(arm=arm["name"], request=request, left=left):
+                        if found:
+                            self.assert_finds(evidence, "gate-early-reject", "check_gate")
+                        else:
+                            self.assertNotIn("gate-early-reject", self.findings(evidence))
+
     def test_what_the_gate_did_with_a_read_after_or_before_the_end_of_its_time(self):
         """For the gate of the suite and for the one of the client."""
-        slack = audit.BUDGET_SLACK_S
+        # Little more than what lies between the two readings of the clock that give the client this time.
+        slack = 0.05
         for simulated in (simulate_deadline(D_PAUSED), o2.simulate(o2.TINY)):
             arm = simulated["meta"]["arm"]
             for kind, code, left, found in (

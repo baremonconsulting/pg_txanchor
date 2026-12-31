@@ -128,6 +128,28 @@ class GateTests(unittest.TestCase):
         self.assertAlmostEqual(29.999, requests.admissions["r1"].queued_s, places=6)
         self.assertEqual((1, 0), gate.state())
 
+    def test_only_the_clock_of_the_gate_ends_the_time_of_a_request(self):
+        """A thread that wakes up too early has not lost its place."""
+        gate, requests = self.gate()
+        gate.enter(FAR, "holder")
+        woken, wait = threading.Semaphore(0), threading.Event.wait
+
+        def early(event, timeout=None):
+            if timeout is None:
+                return wait(event)
+            answer = wait(event, min(timeout, 0.001))
+            woken.release()
+            return answer
+
+        with mock.patch.object(threading.Event, "wait", early):
+            requests.wait("r1", self.clock.now + 30)
+            for _ in range(3):
+                self.assertTrue(woken.acquire(timeout=5))
+            self.assertEqual((1, 1), gate.state())
+            gate.leave("holder")
+            self.assertEqual("admitted", requests.status("r1"))
+        self.assertEqual([("admit", "holder"), ("enqueue", "r1"), ("handoff", "r1")], self.names(gate))
+
     def test_the_slot_skips_expired_requests_and_goes_to_the_oldest_that_has_time(self):
         gate, requests = self.gate(queue_limit=6)
         gate.enter(FAR, "holder")

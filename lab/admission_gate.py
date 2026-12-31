@@ -88,10 +88,13 @@ class AdmissionGate:
                 self._arrive(ticket)
             if ticket.status is not None:
                 return Admission(ticket.status, 0.0)
-            ticket.ready.wait(max(0.0, deadline - self._clock()))
-            with self._lock:
-                if ticket.status is None:
-                    self._expire(ticket, self._clock())
+            while ticket.status is None:
+                ticket.ready.wait(max(0.0, deadline - self._clock()))
+                with self._lock:
+                    now = self._clock()
+                    # A wait can end too early.  The time of the request ends when this clock says so.
+                    if ticket.status is None and deadline <= now:
+                        self._expire(ticket, now)
             return Admission(ticket.status, self._clock() - arrived)
         except BaseException:
             self._withdraw(ticket)

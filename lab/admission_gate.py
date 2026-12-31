@@ -5,13 +5,20 @@ At most `limit` requests hold a slot at a time, and at most `queue_limit` wait f
 first-in, first-out order.  A request that finds every slot taken and the queue full is
 rejected at once.  A waiting request gives up at its deadline, so the time it spends in
 the queue counts towards its total budget.  A released slot passes straight to the
-oldest waiter; a newcomer never overtakes it.  `limit=None` admits every request and
-only counts them: the laboratory's control without a gate.
+oldest waiter that still has time; a newcomer never overtakes it.  `limit=None` sets no
+bound and only counts: the laboratory's control without a gate.
+
+No request gets a slot at or after its deadline (TXA-69).  The gate looks at the clock
+under its lock, once for each decision: when a request arrives, and when a slot passes on.
+A request whose time ended in the queue counts as expired from that look on, also when its
+thread has not run yet: it takes no slot and no place in the queue.  The hand-over is the
+admission.  Who gets a slot in time and runs later keeps it, and looks at its own deadline.
 
 Every change of the counts is appended to `events` under the gate's lock, with the
-monotonic time, so that the occupancy and the queue length can be replayed exactly.
-With `record=False` nothing is kept and `events` is None.  Since TXA-57 the reference
-client holds such a gate for its own reader sessions (DirectClient read_limit).
+monotonic time of the decision, so that the occupancy, the queue length and the time left
+to each request can be replayed exactly.  With `record=False` nothing is kept and `events`
+is None.  Since TXA-57 the reference client holds such a gate for its own reader sessions
+(DirectClient read_limit).
 """
 
 import threading
@@ -22,16 +29,20 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class Admission:
-    status: str  # "admitted", "rejected" or "expired"
+    # "admitted"; "rejected": every slot and every place in the queue is taken; "expired": the time of the
+    # request ended in the queue; "late": it had none left when it arrived, so it never queued.
+    status: str
     queued_s: float
 
 
 class _Ticket:
-    __slots__ = ("name", "granted", "ready")
+    """One request at the gate.  It waits as long as it has no status."""
 
-    def __init__(self, name):
-        self.name = name
-        self.granted = False
+    __slots__ = ("name", "deadline", "status", "ready")
+
+    def __init__(self, name, deadline):
+        self.name, self.deadline = name, deadline
+        self.status = None
         self.ready = threading.Event()
 
 
@@ -46,60 +57,104 @@ class AdmissionGate:
         self._clock = clock
         self._lock = threading.Lock()
         self._changed = threading.Condition(self._lock)
-        self._active = 0
+        # Who holds a slot, by name.
+        self._holders = []
         self._queue = deque()
         self.events = [] if record else None
 
-    def _log(self, event, name, **details):
+    def _log(self, event, name, now, **details):
         if self.events is not None:
-            self.events.append(dict(t=self._clock(), event=event, request=name,
-                                    active=self._active, queued=len(self._queue), **details))
+            self.events.append(dict(t=now, event=event, request=name,
+                                    active=len(self._holders), queued=len(self._queue), **details))
         self._changed.notify_all()
 
     def state(self):
         with self._lock:
-            return self._active, len(self._queue)
+            return len(self._holders), len(self._queue)
 
     def wait_until(self, predicate, timeout):
         """For tests: wait until predicate(active, queued) holds."""
         with self._changed:
-            return self._changed.wait_for(lambda: predicate(self._active, len(self._queue)), timeout)
+            return self._changed.wait_for(lambda: predicate(len(self._holders), len(self._queue)), timeout)
 
     def enter(self, deadline, name):
-        """Take a slot, waiting in the queue until `deadline` (monotonic seconds) at most."""
-        start = self._clock()
-        with self._lock:
-            if self.limit is None or (self._active < self.limit and not self._queue):
-                self._active += 1
-                self._log("admit", name)
-                return Admission("admitted", 0.0)
-            if len(self._queue) >= self.queue_limit:
-                self._log("reject", name)
-                return Admission("rejected", 0.0)
-            if deadline <= start:
-                self._log("late", name)
-                return Admission("expired", 0.0)
-            ticket = _Ticket(name)
-            self._queue.append(ticket)
-            self._log("enqueue", name)
-        ticket.ready.wait(max(0.0, deadline - self._clock()))
-        with self._lock:
-            if ticket.granted:
-                return Admission("admitted", self._clock() - start)
-            self._queue.remove(ticket)
-            self._log("expire", name)
-            return Admission("expired", self._clock() - start)
+        """Take a slot, waiting in the queue until `deadline` (monotonic seconds) at most.
+
+        An exception that ends the wait from outside takes the request out of the gate as well: out of
+        the queue, or off the slot that it was given at the same moment."""
+        arrived, ticket = self._clock(), _Ticket(name, deadline)
+        try:
+            with self._lock:
+                self._arrive(ticket)
+            if ticket.status is not None:
+                return Admission(ticket.status, 0.0)
+            ticket.ready.wait(max(0.0, deadline - self._clock()))
+            with self._lock:
+                if ticket.status is None:
+                    self._expire(ticket, self._clock())
+            return Admission(ticket.status, self._clock() - arrived)
+        except BaseException:
+            self._withdraw(ticket)
+            raise
 
     def leave(self, name):
-        """Release the slot of an admitted request; the oldest waiter takes it over."""
+        """Release the slot of an admitted request; the oldest waiter that has time takes it over."""
         with self._lock:
-            if self._active < 1:
-                raise RuntimeError(f"{name} left the gate without a slot")
-            if self._queue:
-                ticket = self._queue.popleft()
-                ticket.granted = True
-                ticket.ready.set()
-                self._log("handoff", ticket.name, released=name)
-            else:
-                self._active -= 1
-                self._log("leave", name)
+            self._release(name)
+
+    def _withdraw(self, ticket):
+        """Nobody will come back for this ticket."""
+        with self._lock:
+            if ticket.status == "admitted":
+                self._release(ticket.name)
+            elif ticket in self._queue:
+                self._queue.remove(ticket)
+                self._log("withdraw", ticket.name, self._clock())
+
+    # The rest runs under the lock.
+
+    def _arrive(self, ticket):
+        """Decide about a new request, or let it wait."""
+        now = self._clock()
+        self._expire_waiting(now)
+        if ticket.deadline <= now:
+            ticket.status = "late"
+            self._log("late", ticket.name, now)
+        elif self.limit is None or (len(self._holders) < self.limit and not self._queue):
+            self._admit(ticket)
+            self._log("admit", ticket.name, now)
+        elif len(self._queue) >= self.queue_limit:
+            ticket.status = "rejected"
+            self._log("reject", ticket.name, now)
+        else:
+            self._queue.append(ticket)
+            self._log("enqueue", ticket.name, now)
+
+    def _admit(self, ticket):
+        ticket.status = "admitted"
+        self._holders.append(ticket.name)
+
+    def _expire(self, ticket, now):
+        ticket.status = "expired"
+        self._queue.remove(ticket)
+        ticket.ready.set()
+        self._log("expire", ticket.name, now)
+
+    def _expire_waiting(self, now):
+        """Take everyone out of the queue whose time is over, in the order of arrival."""
+        for ticket in [ticket for ticket in self._queue if ticket.deadline <= now]:
+            self._expire(ticket, now)
+
+    def _release(self, name):
+        if name not in self._holders:
+            raise RuntimeError(f"{name} left the gate without a slot")
+        now = self._clock()
+        self._expire_waiting(now)
+        self._holders.remove(name)
+        if self._queue:
+            ticket = self._queue.popleft()
+            self._admit(ticket)
+            ticket.ready.set()
+            self._log("handoff", ticket.name, now, released=name)
+        else:
+            self._log("leave", name, now)

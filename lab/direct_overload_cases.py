@@ -294,15 +294,13 @@ class Runner:
 
 class NamedGate:
     """The reference client's admission gate, logged under each request's name instead of
-    the client's ticket, with the admission of each request (TXA-57, O2-D).  A request
+    the client's number for it, with the admission of each request (TXA-57, O2-D).  A request
     names itself in `current` before it opens its reader session."""
 
     def __init__(self, gate):
         self.gate = gate
         self.current = threading.local()
         self.admissions = {}
-        self._names = {}
-        self._lock = threading.Lock()
 
     @property
     def events(self):
@@ -311,19 +309,13 @@ class NamedGate:
     def state(self):
         return self.gate.state()
 
-    def enter(self, latest, ticket):
-        name = self.current.request
-        with self._lock:
-            self._names[ticket] = name
-        admission = self.gate.enter(latest, name)
-        with self._lock:
-            self.admissions[name] = admission
+    def admit(self, ticket):
+        ticket.name = self.current.request
+        admission = self.admissions[ticket.name] = self.gate.admit(ticket)
         return admission
 
-    def leave(self, ticket):
-        with self._lock:
-            name = self._names.pop(ticket)
-        self.gate.leave(name)
+    def settle(self):
+        self.gate.settle()
 
 
 class DeadlineRunner(Runner):

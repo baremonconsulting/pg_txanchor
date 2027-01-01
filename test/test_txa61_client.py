@@ -1,8 +1,8 @@
 """TXA-61: what a request gets back from the client, for both of its callers.
 
 The receipt workload and the application table call the same cycle.  Around it the client keeps the
-deadline, the bounds, the envelope and the counters.  A workload's own check comes last and can
-only refuse."""
+deadline, the bounds, the envelope and the counters.  A workload's own check comes after the cycle
+and can only refuse, and the last look at the deadline comes after both."""
 
 import dataclasses
 import functools
@@ -602,10 +602,9 @@ class WorkloadCheckTests(unittest.TestCase):
         self.assertEqual(("HISTORY_UNKNOWN", None, None, "SATISFIED"),
                          (done.outcome, done.held, done.decision.held, done.decision.outcome))
         clock = Clock()
-        with mock.patch.object(sb.client.DirectSession, "_report_timeout",
-                               side_effect=lambda *ignored: setattr(clock, "now", clock.now + 10)):
-            done = finished(operation(), deadline=Deadline(5, clock=clock))
-        self.assertEqual(("TIMEOUT", None, None), (done.outcome, done.held, done.decision.held))
+        done = finished(operation(lambda held: setattr(clock, "now", clock.now + 10)), deadline=Deadline(5, clock=clock))
+        self.assertEqual(("TIMEOUT", None, None, "SATISFIED"),
+                         (done.outcome, done.held, done.decision.held, done.decision.outcome))
 
     @both
     def test_a_result_beyond_its_limits_is_refused_and_never_shortened(self, caller):
@@ -815,7 +814,7 @@ class DeadlineTests(unittest.TestCase):
             clock.now += 2
             return backend
 
-        direct = Client()
+        direct = Client(read_reserve_s=0)
         direct.backends = [late]
         result = direct.read_once("reader", "dependency", DEPENDENCY, deadline=Deadline(1, clock=clock))
         self.assertEqual(("TIMEOUT", "CONNECTION"), (result.outcome, result.reason))
@@ -841,10 +840,11 @@ class DeadlineTests(unittest.TestCase):
         clock = Clock()
         session, _ = opened(self, Backend(), deadline=Deadline(5, clock=clock))
 
-        def pause(*ignored):
+        def pause(held):
             clock.now += 10
 
-        with mock.patch.object(session, "_report_timeout", side_effect=pause):
+        operation = sb.receipts.ReceiptRead if caller.name == "receipt" else sb.application._RowRead
+        with mock.patch.object(operation, "check", side_effect=pause):
             result = caller.read(session)
         self.assertEqual(("TIMEOUT", "DEADLINE", None, "SATISFIED"),
                          (result.outcome, result.reason, caller.rows(result), result.envelope.core))

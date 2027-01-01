@@ -8,17 +8,21 @@ backend of the case is left."""
 
 import ctypes
 import os
+import signal
+import threading
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import asdict
+from functools import partial
 from threading import Timer
 from types import SimpleNamespace
 
 import psycopg2
 from psycopg2 import _psycopg
 
+import admission_gate
 import application_profile
 import contract_sql
 import receipt_workload
@@ -45,6 +49,12 @@ BACKEND_START_SQL = """
     SELECT (extract(epoch FROM backend_start - '2000-01-01 00:00:00+00'::timestamptz) * 1000000)::bigint
     FROM pg_stat_activity WHERE pid = %s
 """
+# The sessions of a login besides one.
+BESIDE_SQL = """
+    SELECT coalesce(array_agg(pid ORDER BY pid), '{}') FROM pg_stat_activity WHERE usename = %s AND pid <> %s
+"""
+# How long the driver waits for what a correct client and a correct server do at once.
+SOON_S = 10
 LIBRARY = "pg_txanchor"
 OTHER_USER = "txa61_other"
 
@@ -276,6 +286,13 @@ class Sessions:
                 require(time.monotonic() < stop, f"backends of the case are still there: {backends}")
                 time.sleep(0.002)
 
+    def beside(self, session, user):
+        """The other sessions of a login on the reader.  The server ends one a little after its client has closed it."""
+        observer, own, stop = self.observers[self.reader.name], session._identity[2], time.monotonic() + SOON_S
+        while (others := value(observer, BESIDE_SQL, user, own)) and time.monotonic() < stop:
+            time.sleep(0.002)
+        return others
+
     def capture(self, caller, case, during=None, *, request=None, transport="direct", session=None, deadline=None,
                 group, keep=None, **options):
         """One write of the plan and what the writer holds for it afterwards.
@@ -294,9 +311,9 @@ class Sessions:
                 begun = time.monotonic()
                 # The statements of the cycle, apart from those of the other client before and after it.
                 with self.fixture.logged(row, "cycle"):
-                    result = caller.capture(session, request, **options)
-                row.update(recorded(result), token=caller.token(result), seconds=time.monotonic() - begun,
-                           lineage=caller.lineage(result), trace=list(session.trace))
+                    result = caller.capture(session, request, deadline=deadline, **options)
+                row.update(looks(deadline), **recorded(result), token=caller.token(result),
+                           seconds=time.monotonic() - begun, lineage=caller.lineage(result), trace=list(session.trace))
 
             with ExitStack() as after:
                 if session is not None:
@@ -320,8 +337,8 @@ class Sessions:
             row["commit"] = dict(asdict(record_verified(observer, anchor)), xid=anchor.xid, request=anchor.request,
                                  status=value(observer, "SELECT pg_xact_status(%s::xid8)", str(anchor.xid)))
 
-    def read(self, caller, case, dependency, during=None, *, node=None, transport="direct", session=None, group,
-             keep=None, **options):
+    def read(self, caller, case, dependency, during=None, *, node=None, transport="direct", session=None,
+             deadline=None, group, keep=None, **options):
         """One read of the plan, and what the writer holds for the request that issued its dependency."""
         node, (request, captured) = node or self.reader, dependency
         with self.fixture.recorded("core-reads", group=group, case=case, caller=caller.name, request=request,
@@ -331,15 +348,16 @@ class Sessions:
                 row.update(leased(session, self.observers[node.name]))
                 if during is not None:
                     during(session, row, after)
-                result = caller.read(session, request, captured, **options)
-                row.update(recorded(result), value=caller.returned(result), trace=list(session.trace))
+                result = caller.read(session, request, captured, deadline=deadline, **options)
+                row.update(looks(deadline), **recorded(result), value=caller.returned(result),
+                           trace=list(session.trace))
 
             with ExitStack() as after:
                 if session is not None:
                     session.trace.clear()
                     cycle(session)
                 else:
-                    with caller.client.open(node.name) as own:
+                    with caller.client.open(node.name, deadline=deadline) as own:
                         cycle(own)
             row["effects"] = caller.effects(self.observers[self.writer.name], request)
             row["xid"] = parse_exact_token(caller.token(captured)).xid
@@ -566,26 +584,291 @@ def unproved(run):
     run.declare()
 
 
+def at_once(ask):
+    """What requests of another thread get on a session, and after how many seconds.
+
+    They need no server and come while the first request holds the lease.  One that waited for the lease would
+    wait for the thread that is here."""
+    begun, pool = time.monotonic(), ThreadPoolExecutor(1)
+    try:
+        return pool.submit(ask).result(SOON_S), time.monotonic() - begun
+    except TimeoutError:
+        raise RuntimeError("another request waited for the session") from None
+    finally:
+        pool.shutdown(wait=False)
+
+
+def another_read(caller, session, dependency):
+    """What another read gets on a session, of the same workload and of the receipt workload."""
+    request, captured = dependency
+    answers = [caller.read(session, request, captured)]
+    if not isinstance(caller, ReceiptCaller):
+        answers.append(session.protected_read(request, caller.token(captured), lineage=caller.lineage(captured)))
+    return [recorded(answer) for answer in answers]
+
+
+def another_write(caller, session, request):
+    """The same for a write."""
+    answers = [caller.capture(session, request)]
+    if not isinstance(caller, ReceiptCaller):
+        answers.append(session.capture(request, "op-another"))
+    return [recorded(answer) for answer in answers]
+
+
 def second_request(run):
     """A session serves one request: another one is refused at once, whoever sends it."""
     for caller in run.callers:
-        dependency = request, captured = run.dependency(caller, f"second-request-{caller.name}")
+        dependency = run.dependency(caller, f"second-request-{caller.name}")
 
         def during(session, row, after):
             def ask():
-                # The answer needs no server: it comes while the first request holds the lease.
-                begun = time.monotonic()
-                answers = [caller.read(session, request, captured)]
-                if not isinstance(caller, ReceiptCaller):
-                    # The other workload, on the same session.
-                    answers.append(session.protected_read(request, caller.token(captured),
-                                                          lineage=caller.lineage(captured)))
-                row["second"] = [recorded(answer) for answer in answers]
-                row["second_seconds"] = time.monotonic() - begun
+                row["second"], seconds = at_once(partial(another_read, caller, session, dependency))
+                row["second_seconds"] = [seconds]
 
             at(session, "pre_snapshot", ask)
 
         run.read(caller, "second-request", dependency, during, group="kept")
+
+
+class WatchedDeadline(Deadline):
+    """A deadline that keeps when its request looked at it and what it saw there, from the start of the budget.
+
+    `before` and `after` are run once, before the next look and after it.  Only the thread of the request asks
+    whether the time has ended; the watchdog asks how much is left."""
+
+    def __init__(self, seconds):
+        super().__init__(seconds)
+        self.looks, self.before, self.after = [], None, None
+        self._began = self.at - seconds
+
+    def since(self):
+        return time.monotonic() - self._began
+
+    def expired(self):
+        self._run("before")
+        looked, ended = self.since(), super().expired()
+        self.looks.append([looked, ended])
+        self._run("after")
+        return ended
+
+    def _run(self, moment):
+        action = getattr(self, moment)
+        setattr(self, moment, None)
+        if action is not None:
+            action()
+
+
+def looks(deadline):
+    """What the driver keeps of a watched deadline once the caller has its result."""
+    return dict(looks=deadline.looks, returned=deadline.since()) if isinstance(deadline, WatchedDeadline) else {}
+
+
+def at_check(session, action):
+    """Run an action in the workload's own check of the next read, when its cycle has decided."""
+    run_read = session.run_read
+
+    def checked(prepare, request, **options):
+        # The requests after this one find the session as it was.
+        del session.run_read
+
+        def prepared():
+            read = prepare()
+            check = read.operation.check
+
+            def acting(held):
+                action()
+                return check(held)
+
+            read.operation.check = acting
+            return read
+
+        return run_read(prepared, request, **options)
+
+    session.run_read = checked
+
+
+def stop(session, deadline, action, *, fixed):
+    """Run an action when the cycle of the next request has decided: before its last look at the deadline, or with
+    `fixed` right after it."""
+    def after_the_look():
+        deadline.after = action
+
+    def before_the_look():
+        deadline.before = action
+
+    if session._writer:
+        at(session, "captured", after_the_look if fixed else before_the_look)
+    else:
+        at_check(session, after_the_look if fixed else action)
+
+
+def stopped(run):
+    """A request owns its session until its result is fixed, and its deadline counts until then."""
+    for caller in run.callers:
+        dependency = run.dependency(caller, f"stopped-reads-{caller.name}")
+        with caller.client.open(writer=True) as writer, caller.client.open(run.reader.name) as reader:
+            for case, planned in plan.STOPPED.items():
+                for session, send in ((writer, partial(run.capture, caller, case)),
+                                      (reader, partial(run.read, caller, case, dependency))):
+                    # The time counts from here, and a stop that lets it end waits for that.
+                    deadline = WatchedDeadline(plan.STOP_BUDGET)
+
+                    def during(session, row, after):
+                        def ask():
+                            row["asked"].append(deadline.since())
+                            answers, seconds = at_once(
+                                partial(another_write, caller, session, row["another"]) if session._writer else
+                                partial(another_read, caller, session, dependency))
+                            row["second"] += answers
+                            row["second_seconds"].append(seconds)
+
+                        def act():
+                            begun, row["steps"] = deadline.since(), len(session.trace)
+                            ask()
+                            if planned.ends:
+                                time.sleep(max(0.0, deadline.remaining()) + 0.01)
+                                # The time of the first request is over, and its result still is not out.
+                                ask()
+                            row["stopped"] = begun, deadline.since()
+
+                        if session._writer:
+                            row["another"] = f"{row['request']}-another"
+                            after.callback(lambda: row.update(another_effects=caller.effects(
+                                run.observers[run.writer.name], row["another"])))
+                        stop(session, deadline, act, fixed=planned.fixed)
+
+                    send(during, session=session, deadline=deadline, group="stopped",
+                         keep=dict(stopped=None, steps=None, asked=[], second=[], second_seconds=[]))
+            run.capture(caller, "after-stops", session=writer, group="stopped")
+            run.read(caller, "after-stops", dependency, session=reader, group="stopped")
+
+
+class Interrupted(Exception):
+    """The caller of a request does not wait for its result any longer."""
+
+
+@contextmanager
+def interruptible():
+    """The main thread can be interrupted, also while it waits for a lock.  Yields the function that does it."""
+    def interrupt(signum, frame):
+        raise Interrupted
+
+    previous = signal.signal(signal.SIGUSR1, interrupt)
+    try:
+        yield partial(signal.pthread_kill, threading.get_ident(), signal.SIGUSR1)
+    finally:
+        signal.signal(signal.SIGUSR1, previous)
+
+
+@contextmanager
+def only_when_woken():
+    """A read that waits does not look for a free slot by itself.  That would hide that nobody told it of one."""
+    seconds, admission_gate.LOOK_S = admission_gate.LOOK_S, 3600.0
+    try:
+        yield
+    finally:
+        admission_gate.LOOK_S = seconds
+
+
+def queued_reads(client, label, case, read):
+    """Send the reads of a queue case to a client with one slot, one after another, and give the slot back at the
+    moment at which the request at the head of the queue ends.  The last ones find the slot free.
+
+    Nothing passes the gate meanwhile, as when the process of the client stands still.  `read` runs one read on its
+    session and returns what the evidence keeps of it."""
+    gate, began, answers = client.admission, time.monotonic(), {}
+    holding, go = threading.Event(), threading.Event()
+
+    def since():
+        return time.monotonic() - began
+
+    def send(name, hold=False):
+        """One read, from its arrival at the client to its result."""
+        deadline = Deadline(max(0.001, client.read_reserve_s + plan.queue(case)[name][0]))
+        # A request whose time is over arrives when it is over.
+        while plan.queue(case)[name][1] == ("TIMEOUT", "DEADLINE") and not deadline.expired():
+            time.sleep(0.001)
+        row = answers[name] = dict(request=name, latest=deadline.at - client.read_reserve_s - began, arrived=since())
+        try:
+            with client.open(label, deadline=deadline) as session:
+                if hold:
+                    at(session, "pre_snapshot", lambda: (holding.set(), require(go.wait(60), "nobody let the read go")))
+                row.update(read(session))
+        except Refusal as refusal:
+            row.update(not_opened(refusal), value=None, trace=[])
+        except Interrupted:
+            row.update(outcome=None)
+        row["returned"] = since()
+
+    def reached(waiting):
+        require(gate.wait_until(lambda active, queued: queued == waiting, 30), f"{case}: {waiting} reads never waited")
+
+    def rest(pool, interrupt):
+        """Everything after the arrival of the request in the main thread."""
+        reached(1)
+        sent = []
+        for waiting, name in enumerate(plan.QUEUE_BEHIND, 2):
+            if waiting <= gate.queue_limit:
+                sent.append(pool.submit(send, name))
+                reached(waiting)
+            else:
+                send(name)
+        with gate._lock:
+            go.set()
+            limit = time.monotonic() + SOON_S
+            while client.connections.open(label):
+                require(time.monotonic() < limit, f"{case}: the first read kept its connection")
+                time.sleep(0.001)
+            if plan.QUEUED[case][1] is None:
+                interrupt()
+            else:
+                time.sleep(max(0.0, answers[case]["latest"] - since()))
+            # The first read, and the one that ends in the queue, reach the gate.
+            time.sleep(0.05)
+        return sent
+
+    with ThreadPoolExecutor(len(plan.QUEUE_BEHIND) + 2) as pool, interruptible() as interrupt:
+        first = pool.submit(send, "first", hold=True)
+        first.add_done_callback(lambda _: holding.set())
+        require(holding.wait(30) and not first.done(), f"{case}: the first read did not wait: {answers.get('first')}, "
+                                                       f"{first.done() and first.exception()}")
+        others = pool.submit(rest, pool, interrupt)
+        send(case)
+        for item in (first, *others.result()):
+            item.result()
+    # Nobody holds the slot or waits for it.
+    for name in plan.QUEUE_AFTER:
+        send(name)
+    return dict(
+        reads=[answers[name] for name in plan.queue(case)],
+        events=[dict(event, t=event["t"] - began) for event in gate.events],
+        left=dict(zip(("active", "queued"), gate.state()), connections=client.connections.open(label)),
+        counted={labels[1]: count for labels, count in client.counters.snapshot().items() if labels[0] == "admission"})
+
+
+def queued(run):
+    """The slot of a reader comes back while the next one in the queue runs out of time or is interrupted."""
+    observer = run.observers[run.writer.name]
+    for caller in run.callers:
+        for case in plan.QUEUED:
+            # A client of its own: its counters and the log of its gate begin with the case, and it reads
+            # what it wrote itself.
+            caller.renew(**plan.QUEUE_LIMITS, admission_log=True)
+            request, captured = run.dependency(caller, f"{case}-{caller.name}")
+
+            def read(session):
+                begun = time.monotonic()
+                others, alone_after = run.beside(session, caller.reader_user), time.monotonic() - begun
+                result = caller.read(session, request, captured)
+                return dict(recorded(result), value=caller.returned(result), trace=list(session.trace),
+                            others=others, alone_after=alone_after)
+
+            with run.fixture.recorded("core-queues", case=case, caller=caller.name, request=request,
+                                      key=caller.key(request), token=caller.token(captured), user=caller.reader_user,
+                                      xid=parse_exact_token(caller.token(captured)).xid,
+                                      effects=caller.effects(observer, request)) as row, only_when_woken():
+                row.update(queued_reads(caller.client, run.reader.name, case, read))
+        caller.renew()
 
 
 def loaded(run, *cases):
@@ -840,6 +1123,8 @@ def sessions(fixture):
         replaced(run)
         exchanged(run)
         second_request(run)
+        stopped(run)
+        queued(run)
         kept(run)
         loaded(run, "by-negotiation", "extended-protocol", "extended-negotiation", "session-preload")
         unproved(run)

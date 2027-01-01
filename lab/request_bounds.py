@@ -46,11 +46,12 @@ class NotWatched(RuntimeError):
 
 
 class Watched:
-    """One running operation.  `expired` and `abandoned` say what the watchdog has done to it."""
+    """One running operation.  `expired` and `abandoned` say what the watchdog has done to it.  The operation sets
+    `over` when it has ended; from then on the watchdog leaves it alone."""
 
     def __init__(self, deadline, expire, abandon):
         self.deadline = deadline
-        self.expired = self.abandoned = False
+        self.expired = self.abandoned = self.over = False
         self._expire, self._abandon = expire, abandon
 
     def _serve(self, grace_s, counters):
@@ -85,11 +86,16 @@ class Watchdog:
 
     At the deadline it runs the `expire` action of the operation, `grace_s` later its `abandon`
     action.  Actions must not block.  They run under the lock that an operation takes to leave, so
-    none of them can hit a later operation.  The thread starts with the first operation and ends by
-    itself when there was none for a while."""
+    none of them can hit a later operation.  An operation that an exception from outside stopped at
+    the edge of its `with` statement leaves only when Python destroys that exception; until then the
+    actions can hit a later operation of its session.  The thread starts with the first operation and
+    ends by itself when there was none for a while."""
 
     def __init__(self, *, grace_s=HARD_GRACE_S, linger_s=LINGER_S, counters=None):
-        self._condition = threading.Condition(threading.Lock())
+        # Every method takes the lock itself: the `with` of a condition is a function of its own, and an exception
+        # at its end would leave the lock taken for good.
+        self._lock = threading.Lock()
+        self._condition = threading.Condition(self._lock)
         self._operations = set()
         self._thread = None
         self._wake_at = None
@@ -107,31 +113,36 @@ class Watchdog:
             self._enter(operation)
             yield operation
         finally:
+            # One store, which no exception can split.  An operation that is stopped before it can leave is
+            # forgotten when the watchdog looks at it next.
+            operation.over = True
             if os.getpid() == self._process:
-                with self._condition:
+                with self._lock:
                     self._operations.discard(operation)
                     if self._closed and not self._operations:
                         self._condition.notify_all()
 
     def _enter(self, operation):
-        with self._condition:
+        with self._lock:
             if self._closed:
                 raise NotWatched("the client is closed")
             self._operations.add(operation)
             self._used = True
             if self._thread is None or not self._thread.is_alive():
-                self._thread = threading.Thread(target=self._run, name="txanchor-watchdog", daemon=True)
+                thread = threading.Thread(target=self._run, name="txanchor-watchdog", daemon=True)
                 self._wake_at = None
                 try:
-                    self._thread.start()
+                    thread.start()
                 except RuntimeError as error:
                     raise NotWatched("the watchdog thread did not start") from error
+                self._thread = thread
             elif self._wake_at is not None and time.monotonic() + operation.deadline.remaining() < self._wake_at:
                 self._condition.notify_all()
 
     def _run(self):
-        with self._condition:
+        with self._lock:
             while True:
+                self._operations = {operation for operation in self._operations if not operation.over}
                 due = [left for left in (operation._serve(self._grace, self._counters)
                                          for operation in tuple(self._operations)) if left is not None]
                 if not due:
@@ -146,17 +157,17 @@ class Watchdog:
             self._thread = None
 
     def thread(self):
-        with self._condition:
+        with self._lock:
             return self._thread
 
     def watched(self):
-        with self._condition:
-            return len(self._operations)
+        with self._lock:
+            return sum(not operation.over for operation in self._operations)
 
     def close(self, timeout_s):
         """Refuse new operations, serve the running ones, and wait for the thread to end.
         Returns False when it still runs after `timeout_s`."""
-        with self._condition:
+        with self._lock:
             self._closed = True
             self._condition.notify_all()
             thread = self._thread
@@ -164,6 +175,16 @@ class Watchdog:
             thread.join(timeout_s)
             return not thread.is_alive()
         return True
+
+
+class Place:
+    """One connection to a target, for the ConnectionBound.  Whoever opens it sets `gone` when it is closed.  That is
+    one store, which no exception can split."""
+
+    __slots__ = ("target", "gone")
+
+    def __init__(self, target):
+        self.target, self.gone = target, False
 
 
 class ConnectionBound:
@@ -175,26 +196,21 @@ class ConnectionBound:
             raise ValueError("the connection bound is a finite number that leaves room for a session")
         self.limit, self._kept = limit, kept_for_cancel
         self._lock = threading.Lock()
-        self._open = {}
+        self._places = []
 
-    def take(self, target, *, cancel=False):
+    def take(self, place, *, cancel=False):
+        """Count a connection until its place is gone.  Returns False when its target has no room for it."""
         with self._lock:
-            count = self._open.get(target, 0)
+            self._places = [other for other in self._places if not other.gone]
+            count = sum(other.target == place.target for other in self._places)
             if count >= (self.limit if cancel else self.limit - self._kept):
                 return False
-            self._open[target] = count + 1
+            self._places.append(place)
             return True
-
-    def give_back(self, target):
-        with self._lock:
-            count = self._open.get(target, 0)
-            if count < 1:
-                raise RuntimeError("no connection to this target is counted")
-            self._open[target] = count - 1
 
     def open(self, target):
         with self._lock:
-            return self._open.get(target, 0)
+            return sum(place.target == target and not place.gone for place in self._places)
 
 
 class Cancels:
@@ -208,29 +224,30 @@ class Cancels:
         self._threads = set()
 
     def start(self, target, send):
-        if not self._bound.take(target, cancel=True):
+        place = Place(target)
+        if not self._bound.take(place, cancel=True):
             self._counters.add("deadline", "cancel_skipped")
             return False
-        thread = threading.Thread(target=self._run, args=(target, send), name="txanchor-cancel", daemon=True)
+        thread = threading.Thread(target=self._run, args=(place, send), name="txanchor-cancel", daemon=True)
         with self._lock:
             self._threads.add(thread)
         try:
             thread.start()
         except BaseException:
-            self._leave(thread, target)
+            self._leave(thread, place)
             raise
         return True
 
-    def _run(self, target, send):
+    def _run(self, place, send):
         try:
             send()
         except Exception:
             self._counters.add("deadline", "cancel_failed")
         finally:
-            self._leave(threading.current_thread(), target)
+            self._leave(threading.current_thread(), place)
 
-    def _leave(self, thread, target):
-        self._bound.give_back(target)
+    def _leave(self, thread, place):
+        place.gone = True
         with self._lock:
             self._threads.discard(thread)
 

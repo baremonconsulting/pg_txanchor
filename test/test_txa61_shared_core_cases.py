@@ -4,12 +4,16 @@ The relay finds a statement by its beginning, and the audit reads the server's l
 the statements.  Both have to know what the client really sends: these tests take it from cycles of
 either caller on a scripted backend."""
 
+import itertools
 import json
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from collections import defaultdict
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -19,8 +23,8 @@ sys.path.insert(0, str(ROOT / "test"))
 import scripted_backend as sb  # noqa: E402
 from test_txa61_client import CALLERS as CLIENTS  # noqa: E402
 
-cases, driver, audit, plan = sb.load("shared_core_cases", "verify_shared_core", "audit_shared_core",
-                                     "shared_core_plan")
+cases, driver, audit, plan = sb.load("shared_core_cases", "verify_shared_core", "audit_shared_core", "shared_core_plan")
+backend_lease, admission_gate = sb.load("backend_lease", "admission_gate")
 CALLERS = {caller.name: caller for caller in cases.CALLERS.values()}
 
 
@@ -30,10 +34,13 @@ def literal(value):
     return str(value) if isinstance(value, int) else f"'{value}'"
 
 
+def text_of(sql, params):
+    return sql % tuple(map(literal, params)) if params else sql
+
+
 def sent(backend):
     """The statements as a server logs them: with their values, in single spaces."""
-    return [" ".join((sql % tuple(map(literal, params)) if params else sql).split())
-            for sql, params in backend.log]
+    return [" ".join(text_of(sql, params).split()) for sql, params in backend.log]
 
 
 def kind(sql):
@@ -180,6 +187,287 @@ class RowTests(unittest.TestCase):
         with mock.patch.object(cases, "value", lambda connection, sql, *params: asked.append((sql, *params)) or 99):
             self.assertEqual(dict(leased=4711, leased_since=99), cases.leased(session, "observer"))
         self.assertEqual([(cases.BACKEND_START_SQL, 4711)], asked)
+
+
+class LoggingBackend(sb.Backend):
+    """A scripted backend with a server log, and with the rows that the driver's own callers write."""
+
+    def __init__(self, run, node, user, pid):
+        super().__init__(writer=node == "writer", pid=pid)
+        self._server, self._written, self.login = (run, node), None, (node, user)
+        run.log(node, pid, f"connection authorized: user={user} database=postgres SSL enabled")
+
+    def answer(self, sql, params):
+        run, node = self._server
+        run.log(node, self.pid, f"statement: {text_of(sql, params)}")
+        answer = super().answer(sql, params)
+        if sql in (sb.receipts.WRITE_SQL, sb.application.WRITE_SQL["insert"]):
+            self._written = params[0]
+        elif sql == sb.statements.COMMIT_SQL and self._written is not None:
+            run.committed.add(self._written)
+        return answer
+
+    def default(self, sql, params):
+        if sql == sb.application.WRITE_SQL["insert"]:
+            return (*params, "(0,1)")
+        if sql == sb.application._RowRead.statement:
+            self.rows = ((params[0], 1000 + params[0]),)
+        return super().default(sql, params)
+
+
+class ScriptedClient(sb.Client):
+    """The laboratory's client whose servers are a rehearsal."""
+
+    def __init__(self, authority_file, *, user, reader_user, passfile, **options):
+        super().__init__(declarations=authority_file, unbound_tokens=False, **options)
+        self.user, self.reader_user = user, reader_user
+        self._servers = authority_file.servers
+
+    def _connect(self, endpoint, declaration, *, user=None, **options):
+        self.dials.append(endpoint.label)
+        return self._servers.connect(endpoint.label, user)
+
+
+class Rehearsal(cases.Sessions):
+    """The driver's own groups with scripted servers in place of the real ones, for one caller."""
+
+    def __init__(self, caller):
+        self.logs, self.rows, self.committed = defaultdict(bytearray), defaultdict(list), set()
+        self.writer, self.reader = (SimpleNamespace(name=name) for name in ("writer", "reader"))
+        self.observers, self.differences, self.backends = dict(writer=None, reader=None), [], []
+        declarations = sb.Declarations()
+        declarations.servers = self.fixture = self
+        # What the callers and the groups ask the fixture for.
+        self.client, self.passfile, self.app_passfile = SimpleNamespace(authority_file=declarations), "/p", "/p"
+        self.await_replay = lambda node, end: None
+        caller = cases.CALLERS[caller](self, ScriptedClient)
+        caller.effects = lambda observer, request: self.effects(caller, request)
+        self.callers = [caller]
+
+    def connect(self, node, user):
+        self.backends.append(LoggingBackend(self, node, user, 4100 + len(self.backends)))
+        return self.backends[-1]
+
+    def log(self, node, pid, message):
+        message = message.replace("\n", "\n\t")
+        self.logs[node] += f"2026-12-31 21:00:00.000 UTC [{pid}] LOG:  {message}\n".encode()
+
+    @contextmanager
+    def logged(self, row, name):
+        before = {node: len(self.logs[node]) for node in ("writer", "reader")}
+        yield
+        row[name] = {node: [begin, len(self.logs[node])] for node, begin in before.items()}
+
+    @contextmanager
+    def recorded(self, kind, **row):
+        with self.logged(row, "logs"):
+            yield row
+        self.rows[kind].append(json.loads(json.dumps(row)))
+
+    def effects(self, caller, request):
+        """What the writer would hold for a request."""
+        key = caller.key(request)
+        row = [request, "op", sb.XID] if caller.name == "receipt" else [[key, 1000 + key]]
+        return [dict(value=row, xid=str(sb.XID))] if key in self.committed else []
+
+    def examine(self, caller, row):
+        row["effects"] = self.effects(caller, row["request"])
+        if row["token"] is not None:
+            row["commit"] = dict(outcome="VERIFIED", status="committed", request=row["request"], xid=sb.XID,
+                                 observed=dict(start=sb.START, end=sb.END, commit_time_us=820000000001000000))
+
+    def value(self, connection, sql, *params):
+        """When a backend began, the other sessions of a login, and that none of an ended case is left."""
+        if sql == cases.BESIDE_SQL:
+            user, pid = params
+            return [backend.pid for backend in self.backends
+                    if backend.login == ("reader", user) and backend.pid != pid and not backend.closed]
+        began = sb.STARTED - datetime(2000, 1, 1, tzinfo=timezone.utc)
+        return began // timedelta(microseconds=1) if sql == cases.BACKEND_START_SQL else 0
+
+    def run(self, group):
+        with mock.patch.object(cases, "value", self.value):
+            group(self)
+        self.callers[0].client.close()
+
+    def judged(self):
+        """What the audit finds in the evidence of the group, by case and side."""
+        lineages, found = {str(timeline): value for timeline, value in sb.LINEAGE.items()}, {}
+        for kind, judge in (("core-writes", lambda case: audit.audit_write(case, lineages)),
+                            ("core-reads", self.judge_read), ("core-queues", audit.audit_queue)):
+            for row in self.rows[kind]:
+                case = audit.Case({node: bytes(log) for node, log in self.logs.items()}, row)
+                judge(case)
+                found[kind, row["case"]] = case.found
+        return found
+
+    @staticmethod
+    def judge_read(case):
+        audit.audit_read(case, "reader", case.row["effects"])
+        audit.disturbed_read(case)
+
+
+class OwnThreadLock:
+    """A lock that keeps out only the thread that has it."""
+
+    def __init__(self):
+        self._owners = []
+
+    def acquire(self, blocking=True):
+        if threading.get_ident() in self._owners:
+            return False
+        self._owners.append(threading.get_ident())
+        return True
+
+    def release(self):
+        self._owners.remove(threading.get_ident())
+
+
+class PatientLock(OwnThreadLock):
+    """A lock for which every other thread waits."""
+
+    def __init__(self):
+        super().__init__()
+        self._lock = threading.Lock()
+
+    def acquire(self, blocking=True):
+        return threading.get_ident() not in self._owners and self._lock.acquire() and super().acquire()
+
+    def release(self):
+        super().release()
+        self._lock.release()
+
+
+class RehearsalTests(unittest.TestCase):
+    """The driver holds a request where the plan says, and the audit agrees with what it keeps of it.
+
+    Everything between the driver and the servers is real here: the callers, the client, its gate and its
+    threads."""
+
+    def rehearse(self, caller, group, *, differs=False):
+        run = Rehearsal(caller)
+        self.addCleanup(lambda: [backend.dispose() for backend in run.backends])
+        run.run(group)
+        if not differs:
+            self.assertEqual([], run.differences)
+        return run
+
+    def queue(self, caller, seconds=0.1):
+        """The cases of the reader queue, with little time for the read that expires."""
+        with mock.patch.dict(plan.QUEUED, {"expired-in-queue": (seconds, plan.QUEUED["expired-in-queue"][1])}):
+            return self.rehearse(caller, cases.queued)
+
+    def test_a_request_owns_its_session_until_its_result_is_fixed(self):
+        for caller in CALLERS:
+            with self.subTest(caller=caller), mock.patch.object(plan, "STOP_BUDGET", 0.5):
+                run = self.rehearse(caller, cases.stopped)
+                found = run.judged()
+                self.assertEqual({(kind, name) for kind in ("core-writes", "core-reads")
+                                  for name in (*plan.STOPPED, "after-stops")}, set(found))
+                self.assertEqual({}, {name: codes for name, codes in found.items() if codes})
+                # The receipt workload asks as well on a session of the application.
+                asked = {"receipt": 1, "application": 2}[caller]
+                for kind in ("core-writes", "core-reads"):
+                    self.assertEqual([(1 + stop.ends) * asked for stop in plan.STOPPED.values()],
+                                     [len(row["second"]) for row in run.rows[kind] if row["case"] in plan.STOPPED])
+
+    def test_a_session_that_is_closed_to_its_own_thread_only(self):
+        """The others ask from another thread, as other requests of a process do."""
+        for caller in CALLERS:
+            for group in (cases.stopped, cases.second_request):
+                with self.subTest(caller=caller, group=group.__name__):
+                    with mock.patch.object(plan, "STOP_BUDGET", 0.2), \
+                            mock.patch.object(backend_lease, "Lock", OwnThreadLock):
+                        found = self.rehearse(caller, group, differs=True).judged()
+                    found = {name: {code for code, _ in codes} for name, codes in found.items()
+                             if name[1] != "after-stops"}
+                    self.assertTrue(found and all("second-request" in codes for codes in found.values()), found)
+
+    def test_another_request_that_waits_for_the_session_stops_the_run(self):
+        for caller in CALLERS:
+            for group in (cases.stopped, cases.second_request):
+                with self.subTest(caller=caller, group=group.__name__), mock.patch.object(cases, "SOON_S", 0.1), \
+                        mock.patch.object(backend_lease, "Lock", PatientLock), \
+                        self.assertRaisesRegex(RuntimeError, "waited for the session"):
+                    self.rehearse(caller, group)
+
+    def test_the_slot_of_a_reader_that_comes_back_when_the_next_one_ends(self):
+        for caller in CALLERS:
+            with self.subTest(caller=caller):
+                found = self.queue(caller, 0.5).judged()
+                self.assertEqual({("core-queues", name): [] for name in plan.QUEUED}, found)
+
+    def test_a_reader_that_leaves_its_session_open(self):
+        """Its slot and its place have come back, and the server still has the session."""
+        for caller in CALLERS:
+            with self.subTest(caller=caller), mock.patch.object(cases, "SOON_S", 0.2), \
+                    mock.patch.object(LoggingBackend, "close"):
+                found = self.queue(caller).judged()
+                self.assertEqual({("core-queues", name): {"connections"} for name in plan.QUEUED},
+                                 {name: {code for code, _ in codes} for name, codes in found.items()})
+
+    def test_a_reader_whose_session_ends_late(self):
+        """The client says that the connection is closed, and the server still has the session for a while."""
+        close = LoggingBackend.close
+
+        def close_later(backend):
+            threading.Timer(0.3, close, (backend,)).start()
+
+        for caller in CALLERS:
+            with self.subTest(caller=caller), mock.patch.object(plan, "LINGER_SECONDS", 0.1), \
+                    mock.patch.object(LoggingBackend, "close", close_later):
+                found = self.queue(caller).judged()
+                self.assertEqual({("core-queues", name) for name in plan.QUEUED},
+                                 {name for name, codes in found.items() if "connections" in dict(codes)})
+
+    def test_a_slot_that_comes_back_before_the_connection_stops_the_run(self):
+        """Only the client knows when it closed a connection, so the driver looks at that before the slot passes on."""
+        for caller in CALLERS:
+            with self.subTest(caller=caller), mock.patch.object(cases, "SOON_S", 0.05), \
+                    mock.patch.object(LoggingBackend, "close", lambda backend: time.sleep(0.4)), \
+                    self.assertRaisesRegex(RuntimeError, "kept its connection"):
+                self.queue(caller)
+
+    def test_a_slot_that_nobody_is_told_of(self):
+        """A read that waits would find its slot by itself a little later."""
+        class Asleep(admission_gate.Ticket):
+            """A request that nothing wakes."""
+
+            def __init__(self, name, deadline):
+                super().__init__(name, deadline)
+                self.wake = SimpleNamespace(acquire=self.wake.acquire, release=lambda: None)
+
+        behind = {name: (0.5, plan.RELEASED) for name in ("next", "last")}
+        for caller in CALLERS:
+            with self.subTest(caller=caller), mock.patch.object(sb.client, "Ticket", Asleep), \
+                    mock.patch.object(admission_gate, "LOOK_S", 0.05), mock.patch.dict(plan.QUEUE_BEHIND, behind):
+                found = self.queue(caller).judged()
+                self.assertEqual({("core-queues", name) for name in plan.QUEUED},
+                                 {name for name, codes in found.items() if "late" in dict(codes)})
+                self.assertEqual(0.05, admission_gate.LOOK_S)
+
+    def test_an_error_of_a_queued_read_stops_the_run(self):
+        """The first read holds the slot, the second waits in a thread of its own, and the fourth comes at the end."""
+        for caller in CALLERS:
+            for failed in (1, 2, 4):
+                reads = itertools.count(1)
+
+                def beside(session, user):
+                    if next(reads) == failed:
+                        raise RuntimeError("no answer")
+                    return []
+
+                with self.subTest(caller=caller, failed=failed), \
+                        mock.patch.object(Rehearsal, "beside", side_effect=beside), \
+                        self.assertRaisesRegex(RuntimeError, "no answer"):
+                    self.queue(caller)
+
+    def test_the_driver_leaves_the_signal_as_it_was(self):
+        previous = cases.signal.getsignal(cases.signal.SIGUSR1)
+        with cases.interruptible() as interrupt, self.assertRaises(cases.Interrupted):
+            interrupt()
+            time.sleep(5)
+        self.assertEqual(previous, cases.signal.getsignal(cases.signal.SIGUSR1))
 
 
 class DriverTests(unittest.TestCase):

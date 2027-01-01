@@ -24,7 +24,8 @@ def load_driver(name="direct_overload_cases"):
     return module
 
 
-AdmissionGate = load_driver("admission_gate").AdmissionGate
+gates = load_driver("admission_gate")
+AdmissionGate = gates.AdmissionGate
 
 
 class AdmissionGateTests(unittest.TestCase):
@@ -101,7 +102,7 @@ class AdmissionGateTests(unittest.TestCase):
     def test_a_deadline_in_the_past_never_waits(self):
         gate = AdmissionGate(limit=1, queue_limit=4)
         gate.enter(time.monotonic() + 5, "r1")
-        self.assertEqual("expired", gate.enter(time.monotonic() - 1, "r2").status)
+        self.assertEqual("late", gate.enter(time.monotonic() - 1, "r2").status)
         self.assertEqual((1, 0), gate.state())
 
     def test_no_queue_rejects_when_full(self):
@@ -818,7 +819,7 @@ class AuditTests(unittest.TestCase):
         gate.enter(start + 5, "r1")
         expired = threading.Thread(target=gate.enter, args=(start + 0.1, "r2"))
         expired.start()
-        self.assertEqual("expired", gate.enter(start - 1, "r3").status)
+        self.assertEqual("late", gate.enter(start - 1, "r3").status)
         expired.join(2)
         gate.leave("r1")
         self.assertEqual(["admit", "enqueue", "late", "expire", "leave"], [e["event"] for e in gate.events])

@@ -6,8 +6,9 @@ DirectSession runs a registered operation of a caller through the one protected 
 protected_cycle.py.  The receipt workload and the application table of application_profile.py are
 callers of the same session and of the same cycle.
 
-What a caller gets back is decided in this order: the cycle, then the deadline, then the workload's
-own check.  The last two can only refuse.  Nothing here is a stable interface."""
+What a caller gets back is decided in this order: the cycle, then the workload's own check, then the
+last look at the deadline.  The last two can only refuse.  The session belongs to the request until
+that look has fixed the result.  Nothing here is a stable interface."""
 
 import math
 import os
@@ -22,7 +23,7 @@ from pathlib import Path
 import psycopg2
 from psycopg2.extensions import libpq_version
 
-from admission_gate import AdmissionGate
+from admission_gate import AdmissionGate, Ticket
 from backend_lease import VerifiedBackend
 from contract_sql import CANCEL_SQL, MAX_WAIT_MS, STATEMENT_TIMEOUT_S, startup_options
 from cycle_counters import CycleCounters
@@ -34,7 +35,7 @@ from protected_cycle import (
     READ_REFUSALS, UNBOUND, WRITE_REFUSALS, StatementFailed, WriteDecision, read_cycle, write_cycle,
 )
 from receipt_workload import ReceiptRead, ReceiptWrite
-from request_bounds import HARD_GRACE_S, Cancels, ConnectionBound, Deadline, NotWatched, Watchdog
+from request_bounds import HARD_GRACE_S, Cancels, ConnectionBound, Deadline, NotWatched, Place, Watchdog
 from timeout_record import fingerprint
 
 REQUEST = re.compile(r"[A-Za-z0-9_.-]{1,64}")
@@ -196,8 +197,13 @@ class DirectSession:
                 self._client._cancel_backend, self._endpoint, self._declaration,
                 self._client.user if self._writer else self._client.reader_user, pid, started))
 
-    def _run(self, deadline, prepare, cycle, finished=None):
-        """Lease the backend, run one cycle under the watchdog, and end the lease."""
+    def _run(self, deadline, prepare, cycle, classify):
+        """Lease the backend, run one cycle under the watchdog, and return what `classify` makes of its
+        decision.
+
+        The lease ends after that.  As long as the result of this request is open, another one on the
+        session is refused with LEASE_BUSY.  The watchdog looks at the cycle alone: afterwards no
+        statement runs that it could end."""
         with self._backend.lease(deadline, prepare) as lease:
             watched = None
             try:
@@ -216,9 +222,7 @@ class DirectSession:
                     self._transport.discard(cause)
                 if cause is not None:
                     self._client.counters.add("lease", cause)
-            if finished is not None:
-                finished(decision)
-            return decision
+            return classify(decision)
 
     def run_read(self, prepare, request, *, wait_ms=None, deadline=None):
         """Run a registered read through the protected cycle.
@@ -227,8 +231,9 @@ class DirectSession:
         backend is reserved for the request; see VerifiedBackend.lease.  A token without its issuing
         lineage is no dependency, except for a client of the laboratory (`unbound_tokens`).
         `operation.check` is the workload's own check of the held value.  It runs only after the cycle
-        has decided SATISFIED in time, and all it can do is refuse."""
-        read = lineage = decision = held = None
+        has decided SATISFIED in time, and all it can do is refuse.  Nothing interrupts it: a check that
+        does not return keeps the result and the session."""
+        read = lineage = None
 
         def prepared():
             nonlocal read, lineage
@@ -238,34 +243,41 @@ class DirectSession:
             if lineage is None and self._client.unbound_tokens:
                 lineage = UNBOUND
 
+        def result(outcome, reason, **options):
+            binding = None if lineage is None else "none" if lineage is UNBOUND else "issuing-lineage"
+            return self._client.read_result(request, outcome, reason, binding=binding, **options)
+
+        def classify(decision):
+            outcome, reason = decision.outcome, decision.reason
+            if outcome == "SATISFIED" and not deadline.expired():
+                try:
+                    with refusals_only(READ_REFUSALS):
+                        read.operation.check(decision.held)
+                except Refusal as refusal:
+                    outcome, reason = refusal.outcome, refusal.reason
+            # The result is what this look finds.  How late the caller gets it changes nothing any more.
+            in_time = not deadline.expired()
+            if not in_time:
+                outcome, reason = "TIMEOUT", reason or "DEADLINE"
+            if outcome != "SATISFIED":
+                # Rows that are not released stay with nobody.
+                decision = replace(decision, held=None)
+            self._report_timeout(decision, request, read.anchor)
+            return result(outcome, reason, decision=decision, held=decision.held, in_time=in_time)
+
         try:
             self._client.require_own_process()
             deadline = self._budget(deadline)
             if self._writer:
                 raise Refusal("UNSUPPORTED", "WRITER_SESSION")
-            decision = self._run(
+            return self._run(
                 deadline, prepared,
                 lambda lease: read_cycle(lease, read.operation, read.anchor, lineage=lineage, wait_ms=wait_ms,
                                          phase=self._observed),
-                lambda decided: self._report_timeout(decided, request, read.anchor))
-            in_time = not deadline.expired()
-            if not in_time:
-                raise Refusal("TIMEOUT", decision.reason or "DEADLINE")
-            if decision.outcome == "SATISFIED":
-                with refusals_only(READ_REFUSALS):
-                    read.operation.check(decision.held)
-                held = decision.held
-            outcome, reason = decision.outcome, decision.reason
+                classify)
         except Refusal as refusal:
-            outcome, reason = refusal.outcome, refusal.reason
-            if decision is None:
-                in_time = _in_time(deadline)
-        if held is None and decision is not None:
-            # Rows that are not released stay with nobody.
-            decision = replace(decision, held=None)
-        binding = None if lineage is None else "none" if lineage is UNBOUND else "issuing-lineage"
-        return self._client.read_result(request, outcome, reason, decision=decision, held=held, in_time=in_time,
-                                        binding=binding)
+            # No cycle ran.
+            return result(refusal.outcome, refusal.reason, in_time=_in_time(deadline))
 
     def run_write(self, prepare, request, *, report=False, require_lineage=False, read_transaction_id=True,
                   deadline=None):
@@ -282,21 +294,24 @@ class DirectSession:
                 raise Refusal("INVALID_TOKEN", "REQUEST_ID")
             operation = prepare()
 
+        def classify(decision):
+            in_time = not deadline.expired()
+            outcome = decision.outcome
+            if not in_time and decision.state in {NOT_STARTED, NOT_COMMITTED}:
+                outcome = "TIMEOUT"
+            return self._client.write_result(request, outcome, decision.reason, decision=decision, in_time=in_time)
+
         try:
             self._client.require_own_process()
             deadline = self._budget(deadline)
             if not self._writer:
                 raise Refusal("UNSUPPORTED", "READER_SESSION")
-            decision = self._run(deadline, prepared, lambda lease: write_cycle(
+            return self._run(deadline, prepared, lambda lease: write_cycle(
                 lease, operation, request, report=report, require_lineage=require_lineage,
-                read_transaction_id=read_transaction_id, phase=self._observed))
+                read_transaction_id=read_transaction_id, phase=self._observed), classify)
         except Refusal as refusal:
+            # No cycle ran.
             return self._client.refused_write(request, refusal, deadline)
-        in_time = not deadline.expired()
-        outcome = decision.outcome
-        if not in_time and decision.state in {NOT_STARTED, NOT_COMMITTED}:
-            outcome = "TIMEOUT"
-        return self._client.write_result(request, outcome, decision.reason, decision=decision, in_time=in_time)
 
     def _report_timeout(self, decision, request, anchor):
         """Hand a TIMEOUT to the diagnostics after the outcome is fixed.
@@ -481,9 +496,10 @@ class DirectClient:
     def open(self, label=None, *, writer=False, deadline=None):
         """A session for one logical request, under its deadline.
 
-        A reader first takes a slot: a full queue is REJECTED at once, and the time in the queue
-        counts towards the deadline.  A reader leaves the queue with TIMEOUT when only read_reserve_s
-        is left, since its WAIT keeps that reserve."""
+        A reader first takes a slot.  The time in the queue counts towards the deadline.  Once only
+        read_reserve_s is left a reader gets TIMEOUT and no slot, on arrival as in the queue: the
+        reserve belongs to the checks after its WAIT, whether it waits or not.  A reader that still
+        has time is REJECTED at once when the queue is full."""
         self.require_own_process()
         if not isinstance(deadline, Deadline):
             raise Refusal("UNSUPPORTED:DEADLINE_REQUIRED")
@@ -496,27 +512,40 @@ class DirectClient:
             with self._session(endpoint, declaration, True, deadline) as session:
                 yield session
             return
-        ticket = next(self._tickets)
-        admission = self.admission.enter(time.monotonic() + deadline.remaining() - self.read_reserve_s, ticket)
-        self.counters.add("admission", admission.status)
-        if admission.status != "admitted":
-            raise Refusal("TIMEOUT" if admission.status == "expired" else "REJECTED", "READ_QUEUE")
+        ticket = Ticket(next(self._tickets), time.monotonic() + deadline.remaining() - self.read_reserve_s)
         try:
+            admission = self.admission.admit(ticket)
+            self.counters.add("admission", admission.status)
+            if admission.status == "late":
+                raise Refusal("TIMEOUT", "DEADLINE" if deadline.expired() else "RESERVE")
+            if admission.status != "admitted":
+                raise Refusal("TIMEOUT" if admission.status == "expired" else "REJECTED", "READ_QUEUE")
             with self._session(endpoint, declaration, False, deadline) as session:
                 yield session
         finally:
-            if os.getpid() == self._process:
-                self.admission.leave(ticket)
+            # This store gives back what the read had at the gate, whatever an exception stops after it.
+            ticket.gone = True
+            try:
+                self._settle()
+            except BaseException:
+                # Once more: a read that waits for the slot may not have the time to find it by itself.
+                self._settle()
+                raise
+
+    def _settle(self):
+        """Let the gate look who comes next.  A forked process leaves the gate alone."""
+        if os.getpid() == self._process:
+            self.admission.settle()
 
     @contextmanager
     def _session(self, endpoint, declaration, writer, deadline):
         if deadline.expired() or deadline.remaining(HARD_GRACE_S) < CONNECT_MINIMUM_S:
             raise Refusal("TIMEOUT", "DEADLINE")
-        if not self.connections.take(endpoint.label):
-            self.counters.add("admission", "connection_limit")
-            raise Refusal("REJECTED:CONNECTION_LIMIT")
-        connection = session = None
+        place, connection, session = Place(endpoint.label), None, None
         try:
+            if not self.connections.take(place):
+                self.counters.add("admission", "connection_limit")
+                raise Refusal("REJECTED:CONNECTION_LIMIT")
             # An answer that the driver cannot decode is a defect here as well.
             with refusals_only(WRITE_REFUSALS if writer else READ_REFUSALS):
                 # libpq counts connect_timeout in whole seconds, so a connect can outlast the deadline.
@@ -532,15 +561,17 @@ class DirectClient:
                 session = self.session_class(self, connection, endpoint, declaration, writer, deadline)
             yield session
         finally:
-            # A forked process inherits the session of this one and must leave it alone.
-            if os.getpid() == self._process:
+            # What an exception stops in one of these blocks is done by the next one.
+            try:
+                if session is not None:
+                    session.dispose()
+            finally:
                 try:
-                    if session is not None:
-                        session.dispose()
-                    elif connection is not None:
+                    # A forked process inherits the session of this one and must leave it alone.
+                    if connection is not None and os.getpid() == self._process:
                         connection.close()
                 finally:
-                    self.connections.give_back(endpoint.label)
+                    place.gone = True
 
     def capture_once(self, request, operation, payload="txa4-receipt", *, deadline, **options):
         """One write from its arrival to its result.  A refusal before the session exists is a result

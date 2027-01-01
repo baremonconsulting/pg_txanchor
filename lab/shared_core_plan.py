@@ -174,6 +174,55 @@ LOADING = {"by-negotiation": 1, "extended-protocol": 1, "extended-negotiation": 
 # --- Requests that share a session. --------------------------------------------------------------------
 REQUESTS = 5
 KEPT = ("kept-writes", "kept-reads")
+# The workloads whose requests a session of each caller can serve.
+SERVED = {"receipt": ("receipt",), "application": ("application", "receipt")}
+# What "at once" may take: the answer to a request that is refused without a statement, and the return of an
+# interrupted caller.  Neither of them waits for anybody.
+AT_ONCE_SECONDS = 1.0
+# A session may outlive the close of its client by this much on the server.
+LINGER_SECONDS = 0.5
+
+# --- The cycle has decided, and its caller does not have the result yet. --------------------------------
+class Stop(NamedTuple):
+    """A request stands still and another one asks for its session.
+
+    A read stands in the workload's own check, and a write before the client looks at the deadline for the
+    last time.  With `fixed` either stands right after that look, which fixes the result.  With `ends` its
+    time ends meanwhile."""
+    fixed: bool
+    ends: bool
+    read: tuple
+    write: tuple
+
+
+STOP_BUDGET = 2.0
+STOPPED = {
+    "open-result": Stop(False, False, RELEASED, EXACT),
+    # The row stays with nobody, and the write is committed all the same.
+    "open-result-expired": Stop(False, True, ("TIMEOUT", "DEADLINE"), EXACT),
+    # It was decided in time, however late it comes.
+    "fixed-result-late": Stop(True, True, RELEASED, EXACT),
+}
+
+# --- Readers wait for the only slot of their client. ------------------------------------------------------
+QUEUE_LIMITS = dict(read_limit=1, read_queue=3)
+# The requests in the order of their arrival, the seconds that each has beyond the reserve of a read, and
+# what it gets.  The one of a case waits at the head of the queue.  Its time ends, or its caller is
+# interrupted and gets nothing, while the first request gives its slot back.
+QUEUED = {"expired-in-queue": (2.0, ("TIMEOUT", "READ_QUEUE")), "interrupted-in-queue": (60.0, None)}
+QUEUE_BEHIND = {"next": (60.0, RELEASED), "last": (60.0, RELEASED), "reserve-left": (-0.5, ("TIMEOUT", "RESERVE")),
+                "nothing-left": (-1.0, ("TIMEOUT", "DEADLINE")), "one-too-many": (60.0, ("REJECTED", "READ_QUEUE"))}
+# These come once all others have gone.  A free slot changes nothing for a read without time.
+QUEUE_AFTER = {"free-slot-reserve-left": (-0.5, ("TIMEOUT", "RESERVE")),
+               "free-slot-nothing-left": (-1.0, ("TIMEOUT", "DEADLINE")), "free-slot": (60.0, RELEASED)}
+
+
+def queue(case):
+    """Every request of a queue case, in the order of arrival."""
+    return {"first": (60.0, RELEASED), case: QUEUED[case], **QUEUE_BEHIND, **QUEUE_AFTER}
+
+
+# --- Changed roles, users and settings. ---------------------------------------------------------------------
 # What a reader may not hold, and what it needs, granted or revoked between two reads of one session.
 # The check answers for the current role and what it inherits: a role that the login may only switch to
 # is not seen.
@@ -235,9 +284,9 @@ EQUAL_HISTORY = "equal-history-lost"
 UNDISTURBED_WRITES = {*(f"load-{name}" for name in LOADING), *(f"kept-{number}" for number in range(REQUESTS)),
                       *(f"after-checkpoint-{number}" for number in range(AFTER_CHECKPOINT)),
                       *ENVIRONMENTS, "with-transaction-id", "without-transaction-id", "writer-user-before",
-                      "writer-user-able-before", "writer-user-able"}
+                      "writer-user-able-before", "writer-user-able", "after-stops"}
 UNDISTURBED_READS = {*(f"kept-{number}" for number in range(REQUESTS)), *(f"before-{name}" for name in ROLES),
-                     *ENVIRONMENTS, "second-request", "reader-user-before", f"role-{SWITCH}"}
+                     *ENVIRONMENTS, "second-request", "after-stops", "reader-user-before", f"role-{SWITCH}"}
 
 
 def _exchanged(swaps, caller):
@@ -248,6 +297,7 @@ def write_cases(caller):
     """Every write of the suite for one caller, with what it has to answer."""
     return {**{f"{way}-{boundary}": expected for way in WAYS for boundary, (_, expected) in REPLACED_WRITES.items()},
             **_exchanged(SWAPPED_WRITES, caller), **{name: expected for name, (_, expected) in LOST_WRITES.items()},
+            **{name: stop.write for name, stop in STOPPED.items()},
             **dict.fromkeys(UNDISTURBED_WRITES, EXACT), "writer-user": USERS["writer-user"], "hostile-path": HOSTILE}
 
 
@@ -259,6 +309,7 @@ def read_cases():
     """Every read of the sessions, with what it has to answer: both callers get the same."""
     return {**{f"{way}-{boundary}": ("TOPOLOGY_CHANGED", "CONNECTION") for way in WAYS for boundary in REPLACED_READS},
             **{f"moved-{name}": expected for name, (_, _, expected) in SWAPPED_READS.items()},
+            **{name: stop.read for name, stop in STOPPED.items()},
             **{f"role-{name}": (outcome, outcome.partition(":")[2] or None) for name, outcome in ROLES.items()},
             **dict.fromkeys(UNDISTURBED_READS, RELEASED), "reader-user": USERS["reader-user"],
             "lost-read": ("TOPOLOGY_CHANGED", "CONNECTION_LOST")}

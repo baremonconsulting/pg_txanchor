@@ -42,6 +42,8 @@ LINGER_S = 0.5          # a backend may outlive its client's close by this much
 LAG_MAX_S = 0.25        # the latest start of a request after its scheduled arrival
 LAG_P99_S = 0.05
 BUDGET_SLACK_S = 0.25   # scheduling slack on top of the budget
+ROUNDED_S = 2e-6        # two times of the evidence, each rounded to a microsecond
+EARLY_SLACK_S = 0.05    # the client reads its clock twice to tell the gate when the time of a read ends
 WAKEUP_SLACK_S = 0.5    # replay may cover a target this long before a WAIT times out
 RECOVERY_S = 2.0        # after a resume, requests arriving this much later must succeed
 MARK_SLACK_S = 0.5
@@ -160,16 +162,17 @@ class Arm:
 
     def early(self, record):
         """What a read can get before its cycle.  One that has a session has a cycle, unless its time ends
-        between the two.  The client turns a read away when its queue is full or takes too long, and then its
-        gate did not let it in, or when the time that is left is not enough for a cycle.  Without a gate the
-        server may have no connection left for it."""
+        between the two.  The client turns a read away when its queue is full or takes too long, or when the
+        read has only its reserve left on arrival, and then its gate did not let it in.  It does so as well
+        when the time that is left is not enough for a cycle.  Without a gate the server may have no
+        connection left for it."""
         if "reader_pid" in record:
             return {"TIMEOUT:DEADLINE"} if self.deadline else set()
         if not self.deadline:
             return {"AUTHORITY_UNKNOWN:CONNECTION"} if self.arm["name"] == "no-gate" else set()
-        if record.get("gate") in ("rejected", "expired"):
-            return {"REJECTED:READ_QUEUE", "TIMEOUT:READ_QUEUE"}
-        return {"TIMEOUT:CONNECTION", "TIMEOUT:DEADLINE"}
+        return {"rejected": {"REJECTED:READ_QUEUE"}, "expired": {"TIMEOUT:READ_QUEUE"},
+                "late": {"TIMEOUT:RESERVE", "TIMEOUT:DEADLINE"}}.get(
+                    record.get("gate"), {"TIMEOUT:CONNECTION", "TIMEOUT:DEADLINE"})
 
     def find(self, code, detail):
         self.findings.append((code, detail))
@@ -232,17 +235,32 @@ class Arm:
                                      f"max {max(lags):.4f} s")
 
     # --- C2: the gate ----------------------------------------------------------------------
+    def time_ended(self, record):
+        """When the time of a read ends at the gate.  With only the reserve of its budget left it has none
+        for a WAIT."""
+        ends = (record.get("deadline_at", math.inf) if self.deadline else
+                record.get("submitted", math.inf) + self.arm["budget_s"])
+        return ends - self.arm["reserve_s"]
+
     def check_gate(self):
         active = queued = 0
         holders, waiting = set(), []
         bounded = self.arm["limit"] is not None
         rejected = full = False
+        ended = {record["request"]: self.time_ended(record) for record in self.requests}
         for event in self.events:
             kind, name = event["event"], event["request"]
+            left = ended.get(name, event["t"]) - event["t"]
+            if kind in ("admit", "enqueue", "handoff") and left < -ROUNDED_S:
+                self.find("gate-expired-admission", f"{kind} of {name} {-left:.6f} s after its time")
+            if kind in ("expire", "late") and left > EARLY_SLACK_S:
+                self.find("gate-early-expiry", f"{kind} of {name} {left:.3f} s before the end of its time")
             if bounded and kind == "reject":
                 rejected = True
-                if (active, queued) != (self.arm["limit"], self.arm["queue_limit"]):
-                    self.find("gate-early-reject", f"{name} rejected at {active}/{queued} at {event['t']}")
+                over = [other for other in waiting if ended.get(other, math.inf) < event["t"] - ROUNDED_S]
+                if (active, queued) != (self.arm["limit"], self.arm["queue_limit"]) or over:
+                    self.find("gate-early-reject", f"{name} rejected at {active}/{queued} at {event['t']}, the time of "
+                                                   f"{over} had ended")
             if bounded and kind == "admit" and queued > 0:
                 self.find("gate-overtake", f"{name} admitted while {queued} waited at {event['t']}")
             if kind == "admit":

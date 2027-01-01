@@ -150,7 +150,7 @@ Where the evidence ends:
 
 ## Shared protected cycle checks
 
-The receipt client and the bounded application profile run through one protected cycle. The [lab guide](../lab/README.md#validate-txa-61) describes its parts and its rules. The unit tests `test/test_txa61_*.py` and `test/test_txa59_lineage_binding.py` run the cycle, the lease, the direct adapter and the bounds against scripted answers. The table names the live suites that run both workloads through each case that the direct profile covers.
+The receipt client and the bounded application profile run through one protected cycle. The [lab guide](../lab/README.md#validate-txa-61) describes its parts and its rules. The unit tests `test/test_txa61_*.py` and `test/test_txa59_lineage_binding.py` run the cycle, the lease, the direct adapter and the bounds against scripted answers. `test/test_txa68_request_ownership.py` and `test/test_txa69_admission_expiry.py` stop a request, its clock and the queue of the client at chosen places, and end a read with an exception at each step at which the client takes or gives back a slot or a connection. The table names the live suites that run both workloads through each case that the direct profile covers.
 
 | Case | Suites for both workloads |
 | --- | --- |
@@ -165,6 +165,8 @@ The receipt client and the bounded application profile run through one protected
 | A topology change after the read and before its release | `lab/verify_shared_core.py` (`designated-at-release`, `undesignated-at-release`) |
 | A cascading standby, and the promotion of its upstream before or during the read, designated or not | `lab/verify_shared_core.py` |
 | Library loads, requests that share a session, privileges and users that change, settings of the login and of the environment, many requests that expire together | `lab/verify_shared_core.py` |
+| A request of another thread for a session whose first request is not decided yet, and a deadline that passes before or after the last look at it | `lab/verify_shared_core.py` (`open-result`, `open-result-expired`, `fixed-result-late`) |
+| A slot that comes back while the next reader runs out of time or is interrupted, readers that arrive too late at a taken and at a free slot, and a full queue | `lab/verify_shared_core.py` (`expired-in-queue`, `interrupted-in-queue`) |
 | Deadline, bounded queue and timeout record | `lab/verify_deadline.py`, `lab/verify_overload.py`, `lab/verify_timeout_record.py`, each with `--caller receipt` and `--caller application`; not run in CI |
 
 The candidate matrix, the direct protocol suite and the runtime suite run the receipt client, and the application proof runs the application profile. Every audit of a read compares what the cycle decided with what the caller got. A read that only the workload's own check refused is a finding, because another workload on the same cycle would have received the row. The two exceptions are the limitation witnesses of an equal history, which the audits report apart. A request can also be refused before its cycle begins. Each suite names the cases for which that is right, with their answers, and any other result without the decision, the steps and the backend of a cycle is a finding.
@@ -175,6 +177,7 @@ Where the evidence ends:
 
 - The exchange of a backend below a connection is made by a relay of the laboratory, on connections without TLS that only a client of the suite accepts. The suite shows what the cycle decides from the answers alone. The direct adapter excludes such an intermediary by its authenticated connection.
 - Four exchanges on the write path, and one promotion that nobody designated but that has the history of the designated one, do not show in the answers of the servers. The suite keeps them as limitation witnesses, described in the [lab guide](../lab/README.md#validate-txa-61), and each must go on showing its limitation. They are neither a pass nor a failure.
+- The stops of a request, and the moment at which a slot comes back, are made inside the client of the suite. They show who owns a session, what the deadline decides and who gets a slot. They measure no response time, and nothing bounds the time that a workload's own check takes. The live suite interrupts a read only in the queue; the other places are covered by unit tests with a scripted server. The server logs show that a reader came in after the last statement of the one before it. At most half a second after the reader had its session, the server no longer listed the session of the one before. That the connection was closed before the slot passed on is known from the client alone.
 - One transport adapter and one topology provider exist. Unit tests drive the cycle through leases that are written from its interface alone, without a server. No other adapter has been tested against a server.
 - All runs use the pinned PostgreSQL 19.0 build on Linux x86-64, loopback connections and psycopg2.
 

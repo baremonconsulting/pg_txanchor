@@ -4,6 +4,7 @@ and the read.  These tests need no server: they check the plan, the gate wrapper
 names the client's tickets, the request runner against stand-in sessions and the
 audit's deadline checks against simulated evidence."""
 
+import copy
 import itertools
 import json
 import pathlib
@@ -22,7 +23,7 @@ sys.path.insert(0, str(ROOT / "test"))
 import test_txa27_overload as o2  # noqa: E402  (loaders, simulator and the TXA-27 arms)
 import whole_results as whole  # noqa: E402
 
-driver, audit, AdmissionGate = o2.driver, o2.audit, o2.AdmissionGate
+driver, audit, AdmissionGate, Ticket = o2.driver, o2.audit, o2.AdmissionGate, o2.gates.Ticket
 
 D_PAUSED = dict(o2.TINY, name="deadline-paused", admission="client")
 D_SLOW_OVER = dict(o2.SLOW_OVER, name="deadline-slow-over", admission="client")
@@ -138,11 +139,13 @@ class PlanTests(unittest.TestCase):
 class NamedGateTests(unittest.TestCase):
     def test_tickets_are_logged_under_the_request_names(self):
         gate = driver.NamedGate(AdmissionGate(limit=1, queue_limit=0))
+        first, second = (Ticket(number, time.monotonic() + 5) for number in (1, 2))
         gate.current.request = "o2-a"
-        self.assertEqual("admitted", gate.enter(time.monotonic() + 5, 1).status)
+        self.assertEqual("admitted", gate.admit(first).status)
         gate.current.request = "o2-b"
-        self.assertEqual("rejected", gate.enter(time.monotonic() + 5, 2).status)
-        gate.leave(1)
+        self.assertEqual("rejected", gate.admit(second).status)
+        first.gone = True
+        gate.settle()
         self.assertEqual([(e["event"], e["request"]) for e in gate.events],
                          [("admit", "o2-a"), ("reject", "o2-b"), ("leave", "o2-a")])
         self.assertEqual({name: a.status for name, a in gate.admissions.items()},
@@ -181,17 +184,18 @@ class FakeClient:
     @contextmanager
     def open(self, label=None, *, writer=False, deadline=None):
         self.opens.append(("writer" if writer else label, deadline))
-        ticket = None
-        if not writer and self.admission is not None:
-            ticket = next(self._tickets)
-            admission = self.admission.enter(deadline.at - self.reserve_s, ticket)
-            if admission.status != "admitted":
-                raise driver.Refusal("TIMEOUT" if admission.status == "expired" else "REJECTED")
+        if writer or self.admission is None:
+            yield FakeSession(self, writer)
+            return
+        ticket = Ticket(next(self._tickets), deadline.at - self.reserve_s)
         try:
+            admission = self.admission.admit(ticket)
+            if admission.status != "admitted":
+                raise driver.Refusal("REJECTED" if admission.status == "rejected" else "TIMEOUT")
             yield FakeSession(self, writer)
         finally:
-            if ticket is not None:
-                self.admission.leave(ticket)
+            ticket.gone = True
+            self.admission.settle()
 
 
 def deadline_runner(client, gate, **options):
@@ -218,8 +222,7 @@ class DeadlineRunnerTests(unittest.TestCase):
     def test_a_full_client_queue_is_rejected_without_a_reader(self):
         gate = driver.NamedGate(AdmissionGate(limit=1, queue_limit=0))
         client = FakeClient(gate)
-        gate.current.request = "holder"
-        gate.enter(time.monotonic() + 5, 99)
+        gate.gate.enter(time.monotonic() + 5, "holder")
         record = deadline_runner(client, gate).run(1, "o2-r1-x-1", 0.0)
         self.assertEqual(("REJECTED", "rejected"), (record["outcome"], record["gate"]))
         self.assertNotIn("reader_pid", record)
@@ -228,20 +231,27 @@ class DeadlineRunnerTests(unittest.TestCase):
     def test_a_queued_read_runs_out_of_time_as_timeout(self):
         gate = driver.NamedGate(AdmissionGate(limit=1, queue_limit=1))
         client = FakeClient(gate, reserve_s=0.5)
-        gate.current.request = "holder"
-        gate.enter(time.monotonic() + 5, 99)
+        gate.gate.enter(time.monotonic() + 5, "holder")
         start = time.monotonic()
         record = deadline_runner(client, gate, budget_s=0.7).run(1, "o2-r1-x-1", 0.0)
         self.assertEqual(("TIMEOUT", "expired"), (record["outcome"], record["gate"]))
         self.assertLess(time.monotonic() - start, 0.6)
         self.assertGreater(record["queued_s"], 0.1)
 
+    def test_a_read_that_has_only_its_reserve_left_gets_no_free_slot(self):
+        """The capture took the time that a read could wait."""
+        gate = driver.NamedGate(AdmissionGate(limit=1, queue_limit=1))
+        client = FakeClient(gate, reserve_s=0.5)
+        record = deadline_runner(client, gate, budget_s=0.4).run(1, "o2-r1-x-1", 0.0)
+        self.assertEqual(("TIMEOUT", "late", 0.0), (record["outcome"], record["gate"], record["queued_s"]))
+        self.assertNotIn("reader_pid", record)
+        self.assertEqual(([], (0, 0)), (client.reads, gate.state()))
+
     def test_an_admitted_read_records_its_queue_time(self):
         gate = driver.NamedGate(AdmissionGate(limit=1, queue_limit=1))
         client = FakeClient(gate)
-        gate.current.request = "holder"
-        gate.enter(time.monotonic() + 5, 99)
-        threading.Timer(0.1, gate.leave, args=(99,)).start()
+        gate.gate.enter(time.monotonic() + 5, "holder")
+        threading.Timer(0.1, gate.gate.leave, args=("holder",)).start()
         record = deadline_runner(client, gate).run(1, "o2-r1-x-1", 0.0)
         self.assertEqual(("SATISFIED", "admitted"), (record["outcome"], record["gate"]))
         self.assertGreater(record["queued_s"], 0.05)
@@ -287,7 +297,12 @@ class DeadlineAuditTests(unittest.TestCase):
         for gate, outcome, reason, found in (
                 ("rejected", "REJECTED", "READ_QUEUE", False), ("rejected", "REJECTED", "CONNECTION_LIMIT", True),
                 ("rejected", "REJECTED", None, True), ("rejected", "TIMEOUT", "DEADLINE", True),
+                ("rejected", "TIMEOUT", "READ_QUEUE", True),
                 ("expired", "TIMEOUT", "READ_QUEUE", False), ("expired", "TIMEOUT", "CONNECTION", True),
+                ("expired", "REJECTED", "READ_QUEUE", True), ("expired", "TIMEOUT", "RESERVE", True),
+                ("late", "TIMEOUT", "RESERVE", False), ("late", "TIMEOUT", "DEADLINE", False),
+                ("late", "TIMEOUT", "READ_QUEUE", True), ("late", "REJECTED", "READ_QUEUE", True),
+                ("admitted", "TIMEOUT", "RESERVE", True),
                 ("admitted", "TIMEOUT", "CONNECTION", False), ("admitted", "TIMEOUT", "DEADLINE", False),
                 ("admitted", "TIMEOUT", "WAIT", True), ("admitted", "TIMEOUT", "READ_QUEUE", True),
                 ("admitted", "REJECTED", "READ_QUEUE", True), (None, "REJECTED", "READ_QUEUE", True)):
@@ -347,6 +362,61 @@ class DeadlineAuditTests(unittest.TestCase):
                 record = next(r for r in evidence["records"] if r["outcome"] == "REJECTED")
                 record["finished"] = record["submitted"] + 0.6
                 self.assert_finds(evidence, "gate-late-reject", "check_gate")
+
+    def test_a_rejection_while_a_read_without_time_kept_its_place(self):
+        """A read whose time has ended takes no place in the queue from one that still has time."""
+        for simulated in (simulate_deadline(D_PAUSED), o2.simulate(o2.TINY)):
+            arm, waiting, rejected = simulated["meta"]["arm"], [], {}
+            for event in simulated["events"]:
+                if event["event"] == "enqueue":
+                    waiting.append(event["request"])
+                elif event["event"] in ("handoff", "expire"):
+                    waiting.remove(event["request"])
+                elif event["event"] == "reject":
+                    # The last rejection that each waiting read saw.
+                    rejected.update(dict.fromkeys(waiting, event["t"]))
+            self.assertGreater(len(rejected), 2)
+            for request, t in list(rejected.items())[:3]:
+                for left, found in ((-1e-5, True), (0.0, False)):
+                    evidence = copy.deepcopy(simulated)
+                    record = next(r for r in evidence["records"] if r["request"] == request)
+                    if "admission" in arm:
+                        record["deadline_at"] = t + arm["reserve_s"] + left
+                    else:
+                        record["submitted"] = t + arm["reserve_s"] - arm["budget_s"] + left
+                    with self.subTest(arm=arm["name"], request=request, left=left):
+                        if found:
+                            self.assert_finds(evidence, "gate-early-reject", "check_gate")
+                        else:
+                            self.assertNotIn("gate-early-reject", self.findings(evidence))
+
+    def test_what_the_gate_did_with_a_read_after_or_before_the_end_of_its_time(self):
+        """For the gate of the suite and for the one of the client."""
+        # Little more than what lies between the two readings of the clock that give the client this time.
+        slack = 0.05
+        for simulated in (simulate_deadline(D_PAUSED), o2.simulate(o2.TINY)):
+            arm = simulated["meta"]["arm"]
+            for kind, code, left, found in (
+                    ("admit", "gate-expired-admission", -1e-5, True), ("admit", "gate-expired-admission", 1e-5, False),
+                    ("handoff", "gate-expired-admission", -1e-5, True),
+                    ("handoff", "gate-expired-admission", 1e-5, False),
+                    ("enqueue", "gate-expired-admission", -1e-5, True),
+                    ("late", "gate-early-expiry", slack + 1e-5, True), ("late", "gate-early-expiry", slack, False),
+                    ("late", "gate-expired-admission", -1e-5, False)):
+                evidence = copy.deepcopy(simulated)
+                event = next(event for event in evidence["events"]
+                             if event["event"] == ("reject" if kind == "late" else kind))
+                event["event"] = kind
+                record = next(r for r in evidence["records"] if r["request"] == event["request"])
+                if "admission" in arm:
+                    record["deadline_at"] = event["t"] + left + arm["reserve_s"]
+                else:
+                    record["submitted"] = event["t"] + left + arm["reserve_s"] - arm["budget_s"]
+                with self.subTest(arm=arm["name"], kind=kind, left=left):
+                    if found:
+                        self.assert_finds(evidence, code, "check_gate")
+                    else:
+                        self.assertNotIn(code, self.findings(evidence))
 
     def test_a_sample_stamped_after_the_snapshot_but_taken_before_it(self):
         # The sampler stamps its local time when the query returns.  On a busy host that can

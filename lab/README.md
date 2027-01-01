@@ -1019,15 +1019,20 @@ or `SATISFIED`. The parts around it can be exchanged without it:
 | Module in `lab/` | What it holds |
 | --- | --- |
 | `protected_cycle.py` | The write sequence, the read sequence and every decision. It knows no driver, connection, address, certificate, statement text or transaction placement, and no deadline, queue or diagnostics. |
-| `backend_lease.py` | The lease: one verified backend for one cycle at a time. It maps what the cycle asks to the statements of the contract. A second request on the same session is refused at once with `UNSUPPORTED`. |
+| `backend_lease.py` | The lease: one verified backend for one request at a time, until its result is decided. It maps what the cycle asks to the statements of the contract. A second request on the same session is refused at once with `UNSUPPORTED`. |
 | `direct_transport.py` | The adapter for direct connections. It proves the node with TLS and the declared certificate, knows whether the connection is still the same one, places the `WAIT` outside a transaction and the read in a read-only one, and reports the transaction status and the warnings of each answer. |
 | `direct_authority.py` | The topology provider: the operator's authority file. |
 | `contract_sql.py`, `negotiation.py`, `registered_read.py` | The statements, the negotiation rules and the form of a bounded read. |
 | `direct_client.py`, `request_bounds.py`, `cycle_counters.py` | Sessions, the deadline, the queue, the connection bound and the counters. |
 | `receipt_workload.py`, `application_profile.py` | The two workloads: their statements, their roles and their own check of the row. |
 
-A result is decided in this order: the cycle, the deadline, the workload's own
-check. The last two can only refuse. Every result carries an envelope with the
+A result is decided in this order: the cycle, the workload's own check, the
+last look at the deadline. The last two can only refuse. The request holds its
+session until then, so another request for that session is refused also while
+the row is checked. The section on the
+[deadline](#end-to-end-deadline-and-bounded-reads) says what that look decides.
+
+Every result carries an envelope with the
 request identifier, the code, the reason, the profile that decided it, the
 provenance mode `trusted-origin`, whether it was decided before the deadline,
 and what the cycle had decided before the workload looked at the row.
@@ -1086,7 +1091,9 @@ accepts.
 | Lost answer | A statement of a write runs and its answer is lost with the connection |
 | Node evidence | The target presents another certificate, the declared certificate has another name, the declared address leads to another node, the server offers no TLS, or the connection was made without it |
 | Library load | The library is loaded by the negotiation, by a statement of the extended protocol before it, by a negotiation in the extended protocol, through `session_preload_libraries` or through `shared_preload_libraries`; the first write then has to succeed |
-| Shared session | Five requests on one session with one negotiation, a second request while one runs, and the first writes after a checkpoint |
+| Shared session | Five requests on one session with one negotiation, a request of another thread while one runs, and the first writes after a checkpoint |
+| Stopped request | A request stands still before its last look at the deadline, with its time ending meanwhile or not, or right after that look until its time is over. The requests that another thread sends on its session meanwhile are refused at once, and the session serves the next request afterwards |
+| Reader queue | A client with one reader session at a time and a queue of three gets ten reads. The first one gives its slot back while the read at the head of the queue runs out of time or is interrupted. The two reads behind it are served one after another in their order. A read that has only its reserve left when it arrives, one that has no time left and one that finds the queue full are refused at once. Three more reads come when the slot is free: the two without time are refused again, and the last one is served |
 | Roles and users | A privilege that the reader must not hold is granted, or one that it needs is revoked, between two reads of a session. The login of the reader joins a role that it may only switch to. The current user of a session changes, for a write also to a user with every privilege that the write needs |
 | Settings | The login or the environment of the client sets a date style, a client encoding, a time zone, a statement timeout or, for a reader, a default isolation level of its own |
 | Expired requests | Thirty writes wait behind one lock when their deadline passes, on the table that they write or on the catalog that their first statement needs. Each result has to come within the bound after its deadline, no cancel request may fail where the table is locked, and the server has to end all their backends |
@@ -1103,7 +1110,17 @@ delivery of its token, that the state of every write is true and is the one
 that follows from the statements in the log, that a released row was read on
 the leased backend and is the row that the write left, that every result names
 its backend and what the cycle decided, that no refused case was refused by the
-workload's check alone, and that each case is what its name says.
+workload's check alone, and that each case is what its name says. The result of
+a stopped request has to say what its last look at the deadline found, and the
+requests that asked for its session meanwhile have to be refused within a
+second and without a statement. For the reader queue the audit replays the log
+of the client's gate: no read gets a slot at or after the end of its time, and
+every slot passes on or comes back exactly once. In these cases a waiting read
+does not look for a slot by itself, so one that nobody told of its slot would
+sleep until its time ends, which is a finding. The servers have to agree with
+that log. They let in the readers that were served and nobody else, each of them
+after the last statement of the one before it. At most half a second after such
+a reader had its session, no other session of that login was left.
 
 Some disturbances do not show in the answers of the servers. The suite keeps
 them as limitation witnesses, and the audit reports them apart:
@@ -1144,7 +1161,7 @@ python3 -B lab/scan_server_logs.py --known-issues lab/known_server_log_issues.js
     --pg-ref REL_19_0 "$proof/shared-core"
 ```
 
-The suite needs a free block of 48 loopback ports and runs for about a minute.
+The suite needs a free block of 48 loopback ports and runs for one to two minutes.
 The audit exits with 0 for `PASS`, 1 for `FAIL` and 2 for `BLOCKED`. The server
 logs hold the texts of all statements of the synthetic workloads, but not the
 statements that create the logins. The suite covers these two workloads, one
@@ -1158,7 +1175,8 @@ front of the reference client sends protected reads with
 open-loop arrivals: each read is dispatched at its scheduled time, whether
 or not earlier reads have finished. An admission gate admits at most a fixed
 number of reads, queues a bounded number in arrival order and rejects the
-rest. Each read's budget starts at the gate, so time in the queue comes off
+rest. It admits no read that has only the reserve of its budget left.
+Each read's budget starts at the gate, so time in the queue comes off
 the `WAIT` limit. The writer connection closes once the token is taken. An
 admitted read keeps its own direct connection until the result is released.
 There is no pooling. The bounds of the client itself are set out of reach in
@@ -1181,13 +1199,15 @@ bystander probes the standby.
 
 The audit reads only the evidence files. It recomputes the seeded schedules
 and replays the gate's event log. It checks the bounds on the gate and on
-the standby, that rejections come at once, the budget, the release of
-writer resources, one connection per read, every `SATISFIED` read against
-the receipt in its snapshot, the genuine COMMIT and the standby's replay
-after the snapshot on the standby's own clock, and the server logs. It checks that
-`unbounded` differs from `paused` only in those limits and reports the two
-side by side. Only a run of all six arms can pass; a clean run of fewer
-arms is reported as `PARTIAL`.
+the standby, that no read was let in or queued after its time, that a read
+is rejected at once, and only when others that still have time fill the
+queue, the budget, the release of writer resources, one connection per
+read, every `SATISFIED` read against the receipt in its snapshot, the
+genuine COMMIT and the standby's replay after the snapshot on the standby's
+own clock, and the server logs. It checks that `unbounded` differs from
+`paused` only in those limits and reports the two side by side. Only a run
+of all six arms can pass; a clean run of fewer arms is reported as
+`PARTIAL`.
 The budget does not cover capture: the summary reports the time from the
 gate and from the arrival to the answer.
 
@@ -1344,8 +1364,9 @@ A request is refused with `UNSUPPORTED:ENVIRONMENT` unless the variable
 could then send a statement while it connects, and no deadline could end it.
 
 A capture reports the state of its write, also after the deadline, and
-never guesses it. `TIMEOUT` means that `COMMIT` was never sent and nothing
-committed. A cancelled `COMMIT` that waited for a synchronous standby
+never guesses it. `TIMEOUT` means that nothing committed: `COMMIT` was not
+sent, or the server answered it with a rollback. A cancelled `COMMIT` that
+waited for a synchronous standby
 stays committed: PostgreSQL returns a warning, the client takes the token
 and returns `EXACT` marked as expired. The standby may still be behind. A
 `COMMIT` without an acknowledgement gives `COMMIT_UNKNOWN`. A confirmed
@@ -1359,18 +1380,76 @@ result decided after the deadline is `TIMEOUT`, never `SATISFIED`. The
 [timeout cause record](#timeout-cause-record-o3) is written only when the
 server's `WAIT` timed out, not when the deadline ended the read.
 
+The last look at the deadline decides the request. It comes after the cycle and,
+for a read, after the workload's own check of the row, and the request holds its
+session until then. A read whose time is over at that look is `TIMEOUT` and
+releases no row. A write keeps the state that its cycle established: a deadline
+that passes after `COMMIT` rolls nothing back. The result says whether that look
+came in time, not when the caller gets it: a thread that is stopped after the
+look returns a result that was decided in time. The deadline is a rule for what
+may be released, not a promise of a response time. Nothing interrupts the
+workload's own check, which is code of the caller. As long as it runs, it keeps
+the session, the reader's slot and the result.
+
 `DirectClient(read_limit=..., read_queue=..., connection_limit=...)` admits at
 most `read_limit` reader sessions at a time, 8 by default, and queues at most
-`read_queue` more in arrival order, 16 by default. A read that finds the queue
-full gets `REJECTED` at once, before it opens a connection. Time in the queue
-counts towards the deadline: a read leaves the queue with `TIMEOUT` when only
-its reserve is left. `connection_limit`, 32 by default, bounds the connections
-to one target, writer sessions and cancels included; a session beyond it gets
+`read_queue` more in arrival order, 16 by default. A read that still has time and
+finds the queue full gets `REJECTED` at once, before it opens a connection. Time
+in the queue counts towards the deadline. At this gate the time of a read ends
+`read_reserve_s` before its deadline, at a free slot as in the queue. The reserve
+belongs to the checks that follow the read's `WAIT`, whether the read has to wait
+or not. The read then gets `TIMEOUT` and no session, even when the standby covers
+its dependency already, so a caller with budgets of about a second has to set a
+smaller reserve. That does not help with a libpq older than 17, which gives a
+connection attempt at least two seconds: there the client refuses a request that
+has less than one second left when it would connect. A slot that comes back goes
+to the oldest read that still has time. A read whose time is over takes neither a
+slot nor a place in the queue from another one. `connection_limit`, 32 by default,
+bounds the connections to one target, writer sessions and cancels included; a
+session beyond it gets
 `REJECTED:CONNECTION_LIMIT`. Every bound is finite and counts the work of one
 client object. Other client objects, processes and applications are not
 counted, and neither are the connections of the diagnostics sampler. A client
 object belongs to the process that made it, and after a fork the child gets
 `REJECTED`.
+
+The client counts what happened at these limits. `client.counters.snapshot()`
+returns the counts under the label `admission`, without an identifier of a
+request, a user or a row:
+
+| Value of `admission` | What happened | Answer to the caller |
+| --- | --- | --- |
+| `admitted` | The read got a slot, at once or from the queue. | The result of the read |
+| `rejected` | The read still had time when it arrived, and every slot and every place in the queue was taken. | `REJECTED:READ_QUEUE` |
+| `expired` | The time of the read ended while it waited in the queue. | `TIMEOUT:READ_QUEUE` |
+| `late` | The read had no more than its reserve left when it arrived. It did not wait. | `TIMEOUT:RESERVE`, or `TIMEOUT:DEADLINE` once its deadline had passed |
+| `connection_limit` | The target already had as many connections as the client allows. A reader counts as `admitted` as well. | `REJECTED:CONNECTION_LIMIT` |
+
+A growing `rejected` means more arrivals than the limits hold, `expired` a queue
+that moves too slowly for the budgets, and `late` time that was spent before the
+read, or a budget that is not larger than the reserve.
+
+An exception from outside, for example from a signal handler, can end a read at
+any place. Its slot or its place in the queue, and its connection, then come
+back wherever the exception came, with two limits:
+
+- A second exception can stop the client while it gives them back. The next
+  request at the gate then completes the rest, or within a second a read that
+  waits there. Until then a slot can stay unused.
+- An exception that comes while the `with` statement of the session begins or
+  ends can hold all of them until Python destroys that exception. Interactive
+  Python keeps the last one, and one that a function kept in a variable can wait
+  for the garbage collector.
+
+Python 3.14 can raise such an exception also between the taking of a lock and
+the block that gives it back. The lock then stays taken, and the client stands
+still. Separate runs with real signals, which are not part of this repository,
+showed this with 3.14.9 and not with 3.11.18 and 3.12.16. 3.13 was not tried.
+
+A read that was interrupted in the queue is not counted, and the log of the gate
+can lack a line. Do not use a session again whose request was interrupted. It
+may refuse every later request with `TOPOLOGY_CHANGED:CONNECTION` or
+`UNSUPPORTED:LEASE_BUSY`, or end one before its time.
 
 Cases O1-D and O3-D run on a writer with one synchronous standby and one
 asynchronous standby for the reads. The client reaches the writer through
@@ -1399,7 +1478,9 @@ checks the `WAIT` time taken from the deadline and the number of records, and
 whether each result says truly that it was decided before its deadline.
 Every `SATISFIED` read must end before its deadline, with the receipt of
 its own write in its snapshot, the released receipt and the `COMMIT`
-record of its transaction. The summary counts false `SATISFIED` results.
+record of its transaction. That is stricter than the rule of the client: a read
+that was decided in time and came back late is a finding here. The summary
+counts false `SATISFIED` results.
 `--caller application` runs the cases with the bounded application profile,
 whose reads are judged by the row of their own write.
 
@@ -1420,10 +1501,12 @@ Each arm runs a client of its own with `read_limit` 8 and `read_queue` 16,
 and the deadline starts with the request, so it covers the capture as well.
 The comparison arm `deadline-unbounded` has the same arrivals and deadline
 without the client's limits. The audit replays the client's admissions
-under the request names. Instead of the gate's budget, it checks that each
+under the request names and compares each of them with the deadline of its
+read. Instead of the gate's budget, it checks that each
 deadline started with its request, that every answer came by the deadline
 plus one second, that no `SATISFIED` result was released after its
-deadline, and that every `WAIT` asked for the time left before the reserve.
+deadline, which again is stricter than the rule of the client, and that every
+`WAIT` asked for the time left before the reserve.
 `deadline-unbounded` must exceed the limits on the waits and backends of the
 standby. Only a run of all three arms can pass. `--caller application` runs
 the arms with the bounded application profile.

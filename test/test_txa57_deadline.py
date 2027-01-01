@@ -224,7 +224,7 @@ class OpenTests(unittest.TestCase):
 
     def test_connect_timeout_follows_the_remaining_budget(self):
         clock = Clock()
-        direct = self.make()
+        direct = self.make(read_reserve_s=0)
         for budget, expected in ((0.3, 1), (2.2, 3), (30, 5)):
             with direct.open("reader", deadline=Deadline(budget, clock=clock)):
                 pass
@@ -245,8 +245,9 @@ class OpenTests(unittest.TestCase):
             clock.now += 2
             return psycopg2.OperationalError("timeout expired")
 
-        direct = self.make(late, psycopg2.OperationalError("refused"))
+        direct = self.make(late, psycopg2.OperationalError("refused"), read_reserve_s=0)
         self.assertEqual("TIMEOUT", self.refusal(direct, deadline=Deadline(1, clock=clock)))
+        self.assertEqual(1, len(direct.dials))
         self.assertEqual("AUTHORITY_UNKNOWN", self.refusal(direct, deadline=Deadline(5)))
 
     def test_full_queue_is_rejected_at_once_without_a_connection(self):
@@ -270,10 +271,10 @@ class OpenTests(unittest.TestCase):
         direct = self.make(read_limit=1, read_queue=1, read_reserve_s=SHORT)
         self.hold(direct)
         start, deadline = time.monotonic(), Deadline(3 * SHORT)
-        with mock.patch.object(direct.admission, "enter", wraps=direct.admission.enter) as enter:
+        with mock.patch.object(direct.admission, "admit", wraps=direct.admission.admit) as admit:
             self.assertEqual("TIMEOUT", self.refusal(direct, deadline=deadline))
         self.assertGreaterEqual(time.monotonic() - start, 1.8 * SHORT)
-        self.assertAlmostEqual(deadline.at - SHORT, enter.call_args.args[0], places=3)
+        self.assertAlmostEqual(deadline.at - SHORT, admit.call_args.args[0].deadline, places=3)
         self.assertEqual(1, len(direct.dials))
 
     def test_a_read_without_time_for_its_reserve_never_queues(self):
@@ -314,7 +315,7 @@ class OpenTests(unittest.TestCase):
             clock.now += 1.4
             return backend
 
-        direct = self.make(late, read_limit=1)
+        direct = self.make(late, read_limit=1, read_reserve_s=0)
         self.assertEqual("TIMEOUT", self.refusal(direct, deadline=Deadline(1, clock=clock)))
         self.assertEqual(([], 1), (backend.statements(), backend.closed))
         self.assertEqual((0, 0), direct.admission.state())
@@ -325,11 +326,12 @@ class OpenTests(unittest.TestCase):
                 backend = Backend()
                 self.addCleanup(backend.dispose)
                 backend.answers[sql] = backend.cut
-                direct = self.make(backend)
+                direct = self.make(backend, read_reserve_s=0)
                 direct.watchdog._grace = SHORT
                 start = time.monotonic()
                 self.assertEqual("TIMEOUT", self.refusal(direct, deadline=Deadline(SHORT)))
                 self.assertLess(time.monotonic() - start, 2 * SHORT + SLACK)
+                self.assertEqual(sql, backend.statements()[-1])
 
     def test_admission_events_are_kept_only_on_request(self):
         self.assertIsNone(self.make(read_limit=2).admission.events)
@@ -392,8 +394,12 @@ class ReadTests(unittest.TestCase):
         self.assertEqual(1500, self.wait_timeout(backend))
 
     def test_no_time_left_to_wait_is_a_timeout_without_waiting(self):
-        session, backend = self.reader(deadline=Deadline(1.5), reserve=1.5)
-        self.assertEqual("TIMEOUT", self.read(session).outcome)
+        """The session was opened in time, and only the reserve is left when the WAIT would begin."""
+        clock = Clock()
+        session, backend = self.reader(deadline=Deadline(3, clock=clock), reserve=1.5)
+        clock.now += 1.5
+        result = self.read(session)
+        self.assertEqual(("TIMEOUT", "RESERVE"), (result.outcome, result.reason))
         self.assertNotIn(statements.WAIT_SQL, backend.statements())
 
     def test_a_read_that_does_not_wait_stays_behind(self):
@@ -402,8 +408,8 @@ class ReadTests(unittest.TestCase):
 
     def test_an_expired_deadline_starts_no_statement(self):
         clock = Clock()
-        session, backend = self.reader(deadline=Deadline(1, clock=clock))
-        clock.now += 1
+        session, backend = self.reader(deadline=Deadline(2, clock=clock))
+        clock.now += 2
         self.assertEqual("TIMEOUT", self.read(session, 1000).outcome)
         self.assertEqual([], backend.statements())
 

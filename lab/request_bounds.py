@@ -87,8 +87,9 @@ class Watchdog:
     At the deadline it runs the `expire` action of the operation, `grace_s` later its `abandon`
     action.  Actions must not block.  They run under the lock that an operation takes to leave, so
     none of them can hit a later operation.  An operation that an exception from outside stopped at
-    the edge of its `with` statement leaves when the program drops that exception.  The thread starts
-    with the first operation and ends by itself when there was none for a while."""
+    the edge of its `with` statement leaves only when Python destroys that exception; until then the
+    actions can hit a later operation of its session.  The thread starts with the first operation and
+    ends by itself when there was none for a while."""
 
     def __init__(self, *, grace_s=HARD_GRACE_S, linger_s=LINGER_S, counters=None):
         # Every method takes the lock itself: the `with` of a condition is a function of its own, and an exception

@@ -1433,12 +1433,13 @@ An exception from outside, for example from a signal handler, can end a read at
 any place. Its slot or its place in the queue, and its connection, then come
 back wherever the exception came, with two limits:
 
-- What the exception stopped half way is completed by the next request at the
-  gate, or within a second by a read that waits there. Until then a slot can
-  stay unused.
+- A second exception can stop the client while it gives them back. The next
+  request at the gate then completes the rest, or within a second a read that
+  waits there. Until then a slot can stay unused.
 - An exception that comes while the `with` statement of the session begins or
-  ends can hold all of them until the program drops that exception. Interactive
-  Python keeps the last one.
+  ends can hold all of them until Python destroys that exception. Interactive
+  Python keeps the last one, and one that a function kept in a variable can wait
+  for the garbage collector.
 
 Python 3.14 can raise such an exception also between the taking of a lock and
 the block that gives it back. The lock then stays taken, and the client stands

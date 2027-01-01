@@ -412,9 +412,15 @@ class RehearsalTests(unittest.TestCase):
                 self.rehearse(caller, cases.queued)
 
     def test_an_error_of_a_queued_read_stops_the_run(self):
+        """Also one in a thread of its own."""
+        def beside(session, user):
+            if threading.current_thread() is not threading.main_thread():
+                raise RuntimeError("no answer")
+            return []
+
         for caller in CALLERS:
             with self.subTest(caller=caller), mock.patch.dict(plan.QUEUED, {"expired-in-queue": (0.1, ("TIMEOUT", "READ_QUEUE"))}), \
-                    mock.patch.object(Rehearsal, "beside", side_effect=RuntimeError("no answer")), \
+                    mock.patch.object(Rehearsal, "beside", side_effect=beside), \
                     self.assertRaisesRegex(RuntimeError, "no answer"):
                 self.rehearse(caller, cases.queued)
 

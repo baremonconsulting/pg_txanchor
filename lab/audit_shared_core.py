@@ -33,8 +33,8 @@ The result has to say what the last look at the deadline found, however late the
 that wait for the only slot of a client have to be served one after another in the order of their arrival,
 none of them at or after the end of its time, and each slot has to come back exactly once: so says the
 gate of the client.  The servers have to agree: they let in the readers that were served and nobody else,
-each of them after the last statement of the one before it and while no other session of that login was
-left.
+each of them after the last statement of the one before it, and a second later at most no other session of
+that login was left.
 
 Some disturbances are invisible in the answers of the servers.  The plan names them as witnesses: only
 the authenticated session of the direct adapter keeps them away from the cycle.  They are reported
@@ -189,7 +189,7 @@ class Case:
         # Without a stop the driver asked once.  It asks for each workload that the session can serve.
         asked, seconds = len(self.row.get("asked", [None])), self.row["second_seconds"]
         self.require(asked > 0 and answers == [busy] * asked * len(plan.SERVED[self.row["caller"]]) and
-                     asked == len(seconds) and max(seconds) <= plan.REFUSED_SECONDS, "second-request",
+                     asked == len(seconds) and max(seconds) <= plan.AT_ONCE_SECONDS, "second-request",
                      f"{answers} after {seconds} s")
         for answer in second:
             for code, detail in judge(answer, []):
@@ -579,13 +579,17 @@ def audit_gate(case, reads):
     for kind, request, _ in found:
         read = reads.get(request)
         if kind in ("late", "reject") and read is not None:
-            case.require(read["returned"] - read["arrived"] <= plan.REFUSED_SECONDS and
+            case.require(read["returned"] - read["arrived"] <= plan.AT_ONCE_SECONDS and
                          (request not in plan.QUEUE_BEHIND or read["returned"] < passed), "late",
                          f"{request} came at {read['arrived']} and had its result at {read['returned']}, the first slot "
                          f"came back at {passed}")
         elif kind == "expire" and read is not None:
             case.require(read["returned"] - read["latest"] <= RETURN_SECONDS, "late",
                          f"{request} had its result at {read['returned']}, its time was {read['latest']}")
+    for name, read in reads.items():
+        case.require(read["outcome"] is not None or read["returned"] - passed <= plan.AT_ONCE_SECONDS, "late",
+                     f"{name} was interrupted when the first slot came back at {passed}, and returned at "
+                     f"{read['returned']}")
 
 
 def audit_queue(case):
@@ -607,8 +611,9 @@ def audit_queue(case):
             case.report(code, f"{name}: {detail}")
         if read["outcome"] == "SATISFIED":
             served.append((read["incarnation"] or {}).get("pid"))
-            case.require(read["others"] == [], "connections",
-                         f"{name}: the server still had {read['others']} of the same login")
+            case.require(read["others"] == [] and read["alone_after"] <= plan.AT_ONCE_SECONDS, "connections",
+                         f"{name}: {read['alone_after']} s after it had its session the server still had "
+                         f"{read['others']} of the same login")
             for code, detail in own_write_findings(read, read["trace"], row["effects"], row["xid"]):
                 case.report(code, f"{name}: {detail}")
     entered = [item for item in case.connections

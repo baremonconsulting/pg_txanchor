@@ -804,8 +804,7 @@ def queued_reads(client, label, case, read):
                 send(name)
         with gate._lock:
             go.set()
-            # The first read asks the server for other sessions before it ends.
-            limit = time.monotonic() + 3 * SOON_S
+            limit = time.monotonic() + SOON_S
             while client.connections.open(label):
                 require(time.monotonic() < limit, f"{case}: the first read kept its connection")
                 time.sleep(0.001)
@@ -847,9 +846,11 @@ def queued(run):
             request, captured = run.dependency(caller, f"{case}-{caller.name}")
 
             def read(session):
+                begun = time.monotonic()
+                others, alone_after = run.beside(session, caller.reader_user), time.monotonic() - begun
                 result = caller.read(session, request, captured)
                 return dict(recorded(result), value=caller.returned(result), trace=list(session.trace),
-                            others=run.beside(session, caller.reader_user))
+                            others=others, alone_after=alone_after)
 
             with run.fixture.recorded("core-queues", case=case, caller=caller.name, request=request,
                                       key=caller.key(request), token=caller.token(captured), user=caller.reader_user,

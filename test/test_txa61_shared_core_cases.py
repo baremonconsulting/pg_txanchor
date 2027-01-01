@@ -402,6 +402,18 @@ class RehearsalTests(unittest.TestCase):
                 self.assertEqual({("core-queues", name): {"connections"} for name in plan.QUEUED},
                                  {name: {code for code, _ in codes} for name, codes in found.items()})
 
+    def test_a_reader_whose_session_ends_late(self):
+        """The client says that the connection is closed, and the server still has the session for a while."""
+        close = LoggingBackend.close
+        short = {"expired-in-queue": (0.1, plan.QUEUED["expired-in-queue"][1])}
+        for caller in CALLERS:
+            with self.subTest(caller=caller), mock.patch.dict(plan.QUEUED, short), \
+                    mock.patch.object(plan, "AT_ONCE_SECONDS", 0.1), \
+                    mock.patch.object(LoggingBackend, "close", lambda backend: threading.Timer(0.3, close, (backend,)).start()):
+                found = self.rehearse(caller, cases.queued).judged()
+                self.assertEqual({("core-queues", name) for name in plan.QUEUED},
+                                 {name for name, codes in found.items() if "connections" in {code for code, _ in codes}})
+
     def test_a_slot_that_comes_back_before_the_connection_stops_the_run(self):
         """Only the client knows when it closed a connection, so the driver looks at that before the slot passes on."""
         for caller in CALLERS:

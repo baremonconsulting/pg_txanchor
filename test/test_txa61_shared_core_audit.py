@@ -732,9 +732,9 @@ class Reads(unittest.TestCase):
                              (dict(value=VALUE), "value-with-refusal")):
             self.assertIn(code, self.judged({**row, "second": [answer, {**answer, **change}]}, log))
         # It was refused at once, and somebody asked at all.
-        for seconds in ([plan.REFUSED_SECONDS + 0.01], [0.001, 0.001], []):
+        for seconds in ([plan.AT_ONCE_SECONDS + 0.01], [0.001, 0.001], []):
             self.assertEqual(self.judged({**row, "second_seconds": seconds}, log), {"second-request"})
-        self.assertEqual(self.judged({**row, "second_seconds": [plan.REFUSED_SECONDS]}, log), set())
+        self.assertEqual(self.judged({**row, "second_seconds": [plan.AT_ONCE_SECONDS]}, log), set())
         del answer["in_time"]
         self.assertEqual(self.judged({**row, "second": [answer]}, log), {"no-envelope"})
 
@@ -843,7 +843,7 @@ class StoppedRequests(unittest.TestCase):
 
     @each
     def test_another_request_waited_for_the_session(self, side, name, row):
-        for seconds in ([*row["second_seconds"][1:], plan.REFUSED_SECONDS + 0.01], row["second_seconds"][1:]):
+        for seconds in ([*row["second_seconds"][1:], plan.AT_ONCE_SECONDS + 0.01], row["second_seconds"][1:]):
             self.assertEqual(self.judged(side, {**row, "second_seconds": seconds}), {"second-request"})
 
     @each
@@ -951,7 +951,8 @@ class ReaderQueue(unittest.TestCase):
                 read.update(outcome=None)
             elif answer == plan.RELEASED:
                 backend = self.BACKENDS[request]
-                read.update(envelope("SATISFIED", backend), value=VALUE, trace=self.trace(backend), others=[])
+                read.update(envelope("SATISFIED", backend), value=VALUE, trace=self.trace(backend), others=[],
+                            alone_after=0.001)
             else:
                 read.update(unopened(answer[0], reason=answer[1]), value=None, trace=[])
             reads.append(read)
@@ -1086,10 +1087,13 @@ class ReaderQueue(unittest.TestCase):
                 log = "".join([*first[:place], second, *first[place:], rest, others])
                 with self.subTest(name=name, place=place):
                     self.assertEqual(self.judged(self.row(name), log), set() if place == 4 else {"connections"})
-            # The one before it had sent its last statement, and the server never ended its session.
+            # The one before it had sent its last statement, and the server never ended its session, or ended it late.
             for request in self.BACKENDS:
-                with self.subTest(name=name, request=request):
-                    self.assertEqual(self.judged(self.changed(name, request, others=[4500])), {"connections"})
+                for change, found in ((dict(others=[4500]), {"connections"}),
+                                      (dict(alone_after=plan.AT_ONCE_SECONDS), set()),
+                                      (dict(alone_after=plan.AT_ONCE_SECONDS + 0.01), {"connections"})):
+                    with self.subTest(name=name, request=request, change=change):
+                        self.assertEqual(self.judged(self.changed(name, request, **change)), found)
 
     def test_the_reads_were_on_the_reader(self):
         for node in ("second", "writer"):
@@ -1101,7 +1105,7 @@ class ReaderQueue(unittest.TestCase):
         refused = ("reserve-left", "nothing-left", "one-too-many")
         for request in (*refused, "free-slot-reserve-left", "free-slot-nothing-left"):
             arrived, = (read["arrived"] for read in self.row(name)["reads"] if read["request"] == request)
-            for seconds, found in ((plan.REFUSED_SECONDS - 0.01, set()), (plan.REFUSED_SECONDS + 0.01, {"late"})):
+            for seconds, found in ((plan.AT_ONCE_SECONDS - 0.01, set()), (plan.AT_ONCE_SECONDS + 0.01, {"late"})):
                 with self.subTest(request=request, seconds=seconds):
                     self.assertEqual(self.judged(self.changed(name, request, returned=arrived + seconds)), found)
         # It had its answer when the slot came back, however soon that was.
@@ -1110,6 +1114,13 @@ class ReaderQueue(unittest.TestCase):
         for request in refused:
             with self.subTest(request=request, passed=passed):
                 self.assertEqual(self.judged(self.changed(name, request, returned=passed)), {"late"})
+
+    def test_an_interrupted_read_returns_at_once(self):
+        name = "interrupted-in-queue"
+        passed, = (event["t"] for event in self.row(name)["events"] if event.get("released") == 1)
+        for seconds, found in ((plan.AT_ONCE_SECONDS, set()), (plan.AT_ONCE_SECONDS + 0.01, {"late"})):
+            with self.subTest(seconds=seconds):
+                self.assertEqual(self.judged(self.changed(name, name, returned=passed + seconds)), found)
 
     def test_the_times_of_the_driver_and_of_the_gate_agree(self):
         for name in plan.QUEUED:

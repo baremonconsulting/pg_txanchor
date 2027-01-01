@@ -176,8 +176,9 @@ REQUESTS = 5
 KEPT = ("kept-writes", "kept-reads")
 # The workloads whose requests a session of each caller can serve.
 SERVED = {"receipt": ("receipt",), "application": ("application", "receipt")}
-# A request that is refused without a statement gets its answer at once.  It waits for nobody.
-REFUSED_SECONDS = 1.0
+# What "at once" may take: the answer to a request that is refused without a statement, the return of an
+# interrupted caller, and the end of a session that its client has closed.  None of them waits for anybody.
+AT_ONCE_SECONDS = 1.0
 
 # --- The cycle has decided, and its caller does not have the result yet. --------------------------------
 class Stop(NamedTuple):

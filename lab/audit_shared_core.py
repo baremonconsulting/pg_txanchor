@@ -33,8 +33,8 @@ The result has to say what the last look at the deadline found, however late the
 that wait for the only slot of a client have to be served one after another in the order of their arrival,
 none of them at or after the end of its time, and each slot has to come back exactly once: so says the
 gate of the client.  The servers have to agree: they let in the readers that were served and nobody else,
-each of them after the last statement of the one before it, and half a second later at most no other session
-of that login was left.
+each of them after the last statement of the one before it, and at most half a second after such a reader
+had its session no other session of that login was left.
 
 Some disturbances are invisible in the answers of the servers.  The plan names them as witnesses: only
 the authenticated session of the direct adapter keeps them away from the cycle.  They are reported
@@ -550,7 +550,7 @@ def gate_logs(name):
 
 def audit_gate(case, reads):
     """The gate served the requests in their order, and nobody at or after the end of its time.  Each slot
-    passed on once, whoever got it was told at once, and no refusal waited for one."""
+    passed on once, whoever got it was told before its time ended, and no refusal waited for one."""
     row, holds, found, own = case.row, (0, 0), [], defaultdict(list)
     # The gate numbers the requests as they arrive.
     numbers = dict(enumerate(reads, 1))

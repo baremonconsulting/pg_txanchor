@@ -1119,8 +1119,8 @@ every slot passes on or comes back exactly once. In these cases a waiting read
 does not look for a slot by itself, so one that nobody told of its slot would
 sleep until its time ends, which is a finding. The servers have to agree with
 that log. They let in the readers that were served and nobody else, each of them
-after the last statement of the one before it, and half a second later at most
-no other session of that login was left.
+after the last statement of the one before it. At most half a second after such
+a reader had its session, no other session of that login was left.
 
 Some disturbances do not show in the answers of the servers. The suite keeps
 them as limitation witnesses, and the audit reports them apart:

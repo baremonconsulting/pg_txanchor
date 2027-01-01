@@ -1430,14 +1430,15 @@ read, or a budget that is not larger than the reserve.
 An exception from outside, for example from a signal handler, can end a read at
 any place. Its slot or its place in the queue, and its connection, then come back
 wherever the exception came. What it stopped half way is completed by the next
-request at the gate, or within a second by a read that waits there. A read that
-was interrupted in the queue is not counted, and the log of the gate can lack a
-line. A session that stays open after its request was interrupted may refuse
-every later request with `TOPOLOGY_CHANGED:CONNECTION` or
-`UNSUPPORTED:LEASE_BUSY`; open a new one. Python 3.14 can raise such an exception
-also between the taking of a lock and the block that gives it back. The lock then
-stays taken, and the client stands still. The tests with real signals showed this
-with 3.14 and not with 3.11 and 3.12.
+request at the gate, or within a second by a read that waits there. An exception
+that comes while the `with` statement of the session begins or ends can hold them
+until the program drops that exception. A read that was interrupted in the queue
+is not counted, and the log of the gate can lack a line. A session that stays open
+after its request was interrupted may refuse every later request with
+`TOPOLOGY_CHANGED:CONNECTION` or `UNSUPPORTED:LEASE_BUSY`; open a new one. Python
+3.14 can raise such an exception also between the taking of a lock and the block
+that gives it back. The lock then stays taken, and the client stands still. The
+tests with real signals showed this with 3.14 and not with 3.11 and 3.12.
 
 Cases O1-D and O3-D run on a writer with one synchronous standby and one
 asynchronous standby for the reads. The client reaches the writer through

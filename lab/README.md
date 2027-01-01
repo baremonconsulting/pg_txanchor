@@ -1117,8 +1117,8 @@ second and without a statement. For the reader queue the audit replays the log
 of the client's gate: no read gets a slot at or after the end of its time, and
 every slot passes on or comes back exactly once. The servers have to agree with
 that log. They let in the readers that were served and nobody else, each of them
-after the last statement of the one before it, and had no other session of that
-login left while one of them read.
+after the last statement of the one before it, and a second later at most no
+other session of that login was left.
 
 Some disturbances do not show in the answers of the servers. The suite keeps
 them as limitation witnesses, and the audit reports them apart:
@@ -1428,17 +1428,25 @@ that moves too slowly for the budgets, and `late` time that was spent before the
 read, or a budget that is not larger than the reserve.
 
 An exception from outside, for example from a signal handler, can end a read at
-any place. Its slot or its place in the queue, and its connection, then come back
-wherever the exception came. What it stopped half way is completed by the next
-request at the gate, or within a second by a read that waits there. An exception
-that comes while the `with` statement of the session begins or ends can hold them
-until the program drops that exception. A read that was interrupted in the queue
-is not counted, and the log of the gate can lack a line. A session that stays open
-after its request was interrupted may refuse every later request with
-`TOPOLOGY_CHANGED:CONNECTION` or `UNSUPPORTED:LEASE_BUSY`; open a new one. Python
-3.14 can raise such an exception also between the taking of a lock and the block
-that gives it back. The lock then stays taken, and the client stands still. The
-tests with real signals showed this with 3.14 and not with 3.11 and 3.12.
+any place. Its slot or its place in the queue, and its connection, then come
+back wherever the exception came, with two limits:
+
+- What the exception stopped half way is completed by the next request at the
+  gate, or within a second by a read that waits there. Until then a slot can
+  stay unused.
+- An exception that comes while the `with` statement of the session begins or
+  ends can hold all of them until the program drops that exception. Interactive
+  Python keeps the last one.
+
+Python 3.14 can raise such an exception also between the taking of a lock and
+the block that gives it back. The lock then stays taken, and the client stands
+still. Separate runs with real signals, which are not part of this repository,
+showed this with 3.14.9 and not with 3.11.18 and 3.12.16.
+
+A read that was interrupted in the queue is not counted, and the log of the gate
+can lack a line. Do not use a session again whose request was interrupted. It
+may refuse every later request with `TOPOLOGY_CHANGED:CONNECTION` or
+`UNSUPPORTED:LEASE_BUSY`, or end one before its time.
 
 Cases O1-D and O3-D run on a writer with one synchronous standby and one
 asynchronous standby for the reads. The client reaches the writer through

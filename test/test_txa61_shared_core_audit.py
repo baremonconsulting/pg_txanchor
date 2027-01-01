@@ -999,7 +999,8 @@ class ReaderQueue(unittest.TestCase):
         for name in plan.QUEUED:
             for request in ("first", "next", "last"):
                 with self.subTest(name=name, request=request):
-                    self.assertEqual(self.judged(self.changed(name, request, latest=0.0)), {"expired-admission"})
+                    self.assertEqual(self.judged(self.changed(name, request, latest=0.0)),
+                                     {"expired-admission", "late"})
 
     def test_a_read_that_was_refused_before_its_time(self):
         for request in ("expired-in-queue", "reserve-left", "nothing-left"):
@@ -1090,8 +1091,7 @@ class ReaderQueue(unittest.TestCase):
             # The one before it had sent its last statement, and the server never ended its session, or ended it late.
             for request in self.BACKENDS:
                 for change, found in ((dict(others=[4500]), {"connections"}),
-                                      (dict(alone_after=plan.AT_ONCE_SECONDS), set()),
-                                      (dict(alone_after=plan.AT_ONCE_SECONDS + 0.01), {"connections"})):
+                                      (dict(alone_after=0.5), set()), (dict(alone_after=0.51), {"connections"})):
                     with self.subTest(name=name, request=request, change=change):
                         self.assertEqual(self.judged(self.changed(name, request, **change)), found)
 
@@ -1114,6 +1114,15 @@ class ReaderQueue(unittest.TestCase):
         for request in refused:
             with self.subTest(request=request, passed=passed):
                 self.assertEqual(self.judged(self.changed(name, request, returned=passed)), {"late"})
+
+    def test_a_read_that_slept_beside_its_slot(self):
+        """Nobody told it that it had one, and it woke when its time ended."""
+        for name in plan.QUEUED:
+            for request in self.BACKENDS:
+                latest, = (read["latest"] for read in self.row(name)["reads"] if read["request"] == request)
+                for seconds, found in ((-0.001, set()), (0, {"late"}), (0.01, {"late"})):
+                    with self.subTest(name=name, request=request, seconds=seconds):
+                        self.assertEqual(self.judged(self.changed(name, request, returned=latest + seconds)), found)
 
     def test_an_interrupted_read_returns_at_once(self):
         name = "interrupted-in-queue"

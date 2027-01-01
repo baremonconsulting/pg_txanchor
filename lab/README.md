@@ -1115,10 +1115,12 @@ a stopped request has to say what its last look at the deadline found, and the
 requests that asked for its session meanwhile have to be refused within a
 second and without a statement. For the reader queue the audit replays the log
 of the client's gate: no read gets a slot at or after the end of its time, and
-every slot passes on or comes back exactly once. The servers have to agree with
+every slot passes on or comes back exactly once. In these cases a waiting read
+does not look for a slot by itself, so one that nobody told of its slot would
+sleep until its time ends, which is a finding. The servers have to agree with
 that log. They let in the readers that were served and nobody else, each of them
-after the last statement of the one before it, and a second later at most no
-other session of that login was left.
+after the last statement of the one before it, and half a second later at most
+no other session of that login was left.
 
 Some disturbances do not show in the answers of the servers. The suite keeps
 them as limitation witnesses, and the audit reports them apart:

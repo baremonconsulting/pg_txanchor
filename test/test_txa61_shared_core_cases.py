@@ -22,8 +22,8 @@ sys.path.insert(0, str(ROOT / "test"))
 import scripted_backend as sb  # noqa: E402
 from test_txa61_client import CALLERS as CLIENTS  # noqa: E402
 
-cases, driver, audit, plan, backend_lease = sb.load("shared_core_cases", "verify_shared_core", "audit_shared_core",
-                                                    "shared_core_plan", "backend_lease")
+cases, driver, audit, plan = sb.load("shared_core_cases", "verify_shared_core", "audit_shared_core", "shared_core_plan")
+backend_lease, admission_gate = sb.load("backend_lease", "admission_gate")
 CALLERS = {caller.name: caller for caller in cases.CALLERS.values()}
 
 
@@ -351,6 +351,11 @@ class RehearsalTests(unittest.TestCase):
             self.assertEqual([], run.differences)
         return run
 
+    def queue(self, caller, seconds=0.1):
+        """The cases of the reader queue, with little time for the read that expires."""
+        with mock.patch.dict(plan.QUEUED, {"expired-in-queue": (seconds, plan.QUEUED["expired-in-queue"][1])}):
+            return self.rehearse(caller, cases.queued)
+
     def test_a_request_owns_its_session_until_its_result_is_fixed(self):
         for caller in CALLERS:
             with self.subTest(caller=caller), mock.patch.object(plan, "STOP_BUDGET", 0.5):
@@ -386,42 +391,59 @@ class RehearsalTests(unittest.TestCase):
                     self.rehearse(caller, group)
 
     def test_the_slot_of_a_reader_that_comes_back_when_the_next_one_ends(self):
-        short = {"expired-in-queue": (0.5, plan.QUEUED["expired-in-queue"][1])}
         for caller in CALLERS:
-            with self.subTest(caller=caller), mock.patch.dict(plan.QUEUED, short):
-                found = self.rehearse(caller, cases.queued).judged()
+            with self.subTest(caller=caller):
+                found = self.queue(caller, 0.5).judged()
                 self.assertEqual({("core-queues", name): [] for name in plan.QUEUED}, found)
 
     def test_a_reader_that_leaves_its_session_open(self):
         """Its slot and its place have come back, and the server still has the session."""
-        short = {"expired-in-queue": (0.1, plan.QUEUED["expired-in-queue"][1])}
         for caller in CALLERS:
-            with self.subTest(caller=caller), mock.patch.dict(plan.QUEUED, short), \
-                    mock.patch.object(cases, "SOON_S", 0.2), mock.patch.object(LoggingBackend, "close"):
-                found = self.rehearse(caller, cases.queued).judged()
+            with self.subTest(caller=caller), mock.patch.object(cases, "SOON_S", 0.2), \
+                    mock.patch.object(LoggingBackend, "close"):
+                found = self.queue(caller).judged()
                 self.assertEqual({("core-queues", name): {"connections"} for name in plan.QUEUED},
                                  {name: {code for code, _ in codes} for name, codes in found.items()})
 
     def test_a_reader_whose_session_ends_late(self):
         """The client says that the connection is closed, and the server still has the session for a while."""
         close = LoggingBackend.close
-        short = {"expired-in-queue": (0.1, plan.QUEUED["expired-in-queue"][1])}
+
+        def close_later(backend):
+            threading.Timer(0.3, close, (backend,)).start()
+
         for caller in CALLERS:
-            with self.subTest(caller=caller), mock.patch.dict(plan.QUEUED, short), \
-                    mock.patch.object(plan, "AT_ONCE_SECONDS", 0.1), \
-                    mock.patch.object(LoggingBackend, "close", lambda backend: threading.Timer(0.3, close, (backend,)).start()):
-                found = self.rehearse(caller, cases.queued).judged()
+            with self.subTest(caller=caller), mock.patch.object(plan, "LINGER_SECONDS", 0.1), \
+                    mock.patch.object(LoggingBackend, "close", close_later):
+                found = self.queue(caller).judged()
                 self.assertEqual({("core-queues", name) for name in plan.QUEUED},
-                                 {name for name, codes in found.items() if "connections" in {code for code, _ in codes}})
+                                 {name for name, codes in found.items() if "connections" in dict(codes)})
 
     def test_a_slot_that_comes_back_before_the_connection_stops_the_run(self):
         """Only the client knows when it closed a connection, so the driver looks at that before the slot passes on."""
         for caller in CALLERS:
-            with self.subTest(caller=caller), mock.patch.dict(plan.QUEUED, {"expired-in-queue": (0.1, ("TIMEOUT", "READ_QUEUE"))}), \
-                    mock.patch.object(cases, "SOON_S", 0.05), \
+            with self.subTest(caller=caller), mock.patch.object(cases, "SOON_S", 0.05), \
                     mock.patch.object(LoggingBackend, "close", lambda backend: time.sleep(0.4)), \
                     self.assertRaisesRegex(RuntimeError, "kept its connection"):
-                self.rehearse(caller, cases.queued)
+                self.queue(caller)
+
+    def test_a_slot_that_nobody_is_told_of(self):
+        """A read that waits would find its slot by itself a little later."""
+        class Asleep(admission_gate.Ticket):
+            """A request that nothing wakes."""
+
+            def __init__(self, name, deadline):
+                super().__init__(name, deadline)
+                self.wake = SimpleNamespace(acquire=self.wake.acquire, release=lambda: None)
+
+        behind = {name: (0.5, plan.RELEASED) for name in ("next", "last")}
+        for caller in CALLERS:
+            with self.subTest(caller=caller), mock.patch.object(sb.client, "Ticket", Asleep), \
+                    mock.patch.object(admission_gate, "LOOK_S", 0.05), mock.patch.dict(plan.QUEUE_BEHIND, behind):
+                found = self.queue(caller).judged()
+                self.assertEqual({("core-queues", name) for name in plan.QUEUED},
+                                 {name for name, codes in found.items() if "late" in dict(codes)})
+                self.assertEqual(0.05, admission_gate.LOOK_S)
 
     def test_an_error_of_a_queued_read_stops_the_run(self):
         """Also one in a thread of its own."""
@@ -431,10 +453,9 @@ class RehearsalTests(unittest.TestCase):
             return []
 
         for caller in CALLERS:
-            with self.subTest(caller=caller), mock.patch.dict(plan.QUEUED, {"expired-in-queue": (0.1, ("TIMEOUT", "READ_QUEUE"))}), \
-                    mock.patch.object(Rehearsal, "beside", side_effect=beside), \
+            with self.subTest(caller=caller), mock.patch.object(Rehearsal, "beside", side_effect=beside), \
                     self.assertRaisesRegex(RuntimeError, "no answer"):
-                self.rehearse(caller, cases.queued)
+                self.queue(caller)
 
     def test_the_driver_leaves_the_signal_as_it_was(self):
         previous = cases.signal.getsignal(cases.signal.SIGUSR1)

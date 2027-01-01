@@ -22,6 +22,7 @@ from types import SimpleNamespace
 import psycopg2
 from psycopg2 import _psycopg
 
+import admission_gate
 import application_profile
 import contract_sql
 import receipt_workload
@@ -759,6 +760,16 @@ def interruptible():
         signal.signal(signal.SIGUSR1, previous)
 
 
+@contextmanager
+def only_when_woken():
+    """A read that waits does not look for a free slot by itself.  That would hide that nobody told it of one."""
+    seconds, admission_gate.LOOK_S = admission_gate.LOOK_S, 3600.0
+    try:
+        yield
+    finally:
+        admission_gate.LOOK_S = seconds
+
+
 def queued_reads(client, label, case, read):
     """Send the reads of a queue case to a client with one slot, one after another, and give the slot back at the
     moment at which the request at the head of the queue ends.  The last ones find the slot free.
@@ -855,7 +866,7 @@ def queued(run):
             with run.fixture.recorded("core-queues", case=case, caller=caller.name, request=request,
                                       key=caller.key(request), token=caller.token(captured), user=caller.reader_user,
                                       xid=parse_exact_token(caller.token(captured)).xid,
-                                      effects=caller.effects(observer, request)) as row:
+                                      effects=caller.effects(observer, request)) as row, only_when_woken():
                 row.update(queued_reads(caller.client, run.reader.name, case, read))
         caller.renew()
 

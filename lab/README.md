@@ -1197,13 +1197,15 @@ bystander probes the standby.
 
 The audit reads only the evidence files. It recomputes the seeded schedules
 and replays the gate's event log. It checks the bounds on the gate and on
-the standby, that no read was let in or queued after its time, that
-rejections come at once, the budget, the release of writer resources, one connection per read, every `SATISFIED` read against
-the receipt in its snapshot, the genuine COMMIT and the standby's replay
-after the snapshot on the standby's own clock, and the server logs. It checks that
-`unbounded` differs from `paused` only in those limits and reports the two
-side by side. Only a run of all six arms can pass; a clean run of fewer
-arms is reported as `PARTIAL`.
+the standby, that no read was let in or queued after its time, that a read
+is rejected at once, and only when others that still have time fill the
+queue, the budget, the release of writer resources, one connection per
+read, every `SATISFIED` read against the receipt in its snapshot, the
+genuine COMMIT and the standby's replay after the snapshot on the standby's
+own clock, and the server logs. It checks that `unbounded` differs from
+`paused` only in those limits and reports the two side by side. Only a run
+of all six arms can pass; a clean run of fewer arms is reported as
+`PARTIAL`.
 The budget does not cover capture: the summary reports the time from the
 gate and from the arrival to the answer.
 

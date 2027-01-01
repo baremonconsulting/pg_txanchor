@@ -1443,7 +1443,7 @@ back wherever the exception came, with two limits:
 Python 3.14 can raise such an exception also between the taking of a lock and
 the block that gives it back. The lock then stays taken, and the client stands
 still. Separate runs with real signals, which are not part of this repository,
-showed this with 3.14.9 and not with 3.11.18 and 3.12.16.
+showed this with 3.14.9 and not with 3.11.18 and 3.12.16. 3.13 was not tried.
 
 A read that was interrupted in the queue is not counted, and the log of the gate
 can lack a line. Do not use a session again whose request was interrupted. It

@@ -442,7 +442,10 @@ def interrupted(run, step, *modules):
     the run had fewer steps.
 
     A step is the start of a function of these modules, a new line in it, or its return.  The `yield` of a generator
-    is none: Python 3.11 would leave it there without its `finally`, which again no signal handler can do."""
+    is none: Python 3.11 would leave it there without its `finally`, which again no signal handler can do.
+
+    Nobody holds the exception afterwards.  One that comes while contextlib enters or leaves a block keeps what the
+    request had as long as somebody does."""
     files, left = {module.__file__ for module in modules}, step
 
     def trace(frame, event, _):

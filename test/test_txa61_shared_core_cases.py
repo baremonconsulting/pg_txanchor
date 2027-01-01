@@ -4,6 +4,7 @@ The relay finds a statement by its beginning, and the audit reads the server's l
 the statements.  Both have to know what the client really sends: these tests take it from cycles of
 either caller on a scripted backend."""
 
+import itertools
 import json
 import sys
 import tempfile
@@ -446,16 +447,20 @@ class RehearsalTests(unittest.TestCase):
                 self.assertEqual(0.05, admission_gate.LOOK_S)
 
     def test_an_error_of_a_queued_read_stops_the_run(self):
-        """Also one in a thread of its own."""
-        def beside(session, user):
-            if threading.current_thread() is not threading.main_thread():
-                raise RuntimeError("no answer")
-            return []
-
+        """The first read holds the slot, the second waits in a thread of its own, and the fourth comes at the end."""
         for caller in CALLERS:
-            with self.subTest(caller=caller), mock.patch.object(Rehearsal, "beside", side_effect=beside), \
-                    self.assertRaisesRegex(RuntimeError, "no answer"):
-                self.queue(caller)
+            for failed in (1, 2, 4):
+                reads = itertools.count(1)
+
+                def beside(session, user):
+                    if next(reads) == failed:
+                        raise RuntimeError("no answer")
+                    return []
+
+                with self.subTest(caller=caller, failed=failed), \
+                        mock.patch.object(Rehearsal, "beside", side_effect=beside), \
+                        self.assertRaisesRegex(RuntimeError, "no answer"):
+                    self.queue(caller)
 
     def test_the_driver_leaves_the_signal_as_it_was(self):
         previous = cases.signal.getsignal(cases.signal.SIGUSR1)

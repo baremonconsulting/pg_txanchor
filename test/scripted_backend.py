@@ -466,10 +466,12 @@ def interrupted(run, step, *modules):
     try:
         run()
     except Interrupted:
-        pass
+        return True
     finally:
         sys.settrace(previous)
-    return left <= 0
+    if left <= 0:
+        raise AssertionError(f"what was stopped at step {step} kept the exception to itself")
+    return False
 
 
 class Clock:

@@ -431,9 +431,10 @@ class Interrupted(BaseException):
     """What ends a request from outside, like KeyboardInterrupt."""
 
 
-# No signal handler raises at these lines: a store of a constant, the call of a function in C right after another
-# store, and a `with` or a `try`, which the interpreter reports once more when the body has ended.  An exception of a
-# trace function there can skip the exit of the block.
+# No signal handler raises at these lines: a store of a constant, the call of a function in C right after such a store
+# (where the gate wakes an expired request, the return of its log is a step of its own), and a `with` or a `try`, which
+# the interpreter reports once more when the body has ended.  An exception of a trace function there can skip the exit
+# of the block.
 _UNINTERRUPTED = re.compile(r"\s*(with |try:|[\w.]+ = (True|False|None)$|ticket\.wake\.release\(\)$)")
 
 

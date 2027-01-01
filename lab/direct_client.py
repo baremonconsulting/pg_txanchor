@@ -525,8 +525,17 @@ class DirectClient:
         finally:
             # This store gives back what the read had at the gate, whatever an exception stops after it.
             ticket.gone = True
-            if os.getpid() == self._process:
-                self.admission.settle()
+            try:
+                self._settle()
+            except BaseException:
+                # Once more: a read that waits for the slot may not have the time to find it by itself.
+                self._settle()
+                raise
+
+    def _settle(self):
+        """Let the gate look who comes next.  A forked process leaves the gate alone."""
+        if os.getpid() == self._process:
+            self.admission.settle()
 
     @contextmanager
     def _session(self, endpoint, declaration, writer, deadline):

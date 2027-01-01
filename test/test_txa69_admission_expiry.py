@@ -643,6 +643,29 @@ class OpenTests(unittest.TestCase):
                     self.unused(direct)
         self.assertGreater(step, 30)
 
+    @both
+    def test_a_session_whose_end_is_interrupted_passes_its_slot_on(self, caller):
+        """At any step of that end.  The read that waits may not have the time to look by itself."""
+        step, stopped, asleep = 0, True, []
+        while stopped:
+            step += 1
+            with self.interruptible(2, read_limit=1, read_queue=1, read_reserve_s=0) as direct, \
+                    mock.patch.object(gates, "LOOK_S", 60):
+                session, results = direct.open("reader", deadline=Deadline(30)), []
+                session.__enter__()
+                neighbour = threading.Thread(target=lambda: results.append(self.read(direct, caller, Deadline(30))))
+                neighbour.start()
+                self.assertTrue(direct.admission.wait_until(lambda active, queued: queued == 1, 5))
+                stopped = interrupted(lambda: session.__exit__(None, None, None), step, sb.client, gates, sb.bounds)
+                if direct.admission.state()[1]:
+                    asleep.append(step)
+                    direct.admission.settle()
+                neighbour.join(10)
+                self.assertEqual(["SATISFIED"], [result.outcome for result in results])
+                self.unused(direct)
+        self.assertEqual([], asleep)
+        self.assertGreater(step, 50)
+
     @contextlib.contextmanager
     def interruptible(self, reads, **options):
         """A client whose waiting threads look around often, and which leaves nothing open for the next step."""

@@ -397,10 +397,26 @@ class RehearsalTests(unittest.TestCase):
         short = {"expired-in-queue": (0.1, plan.QUEUED["expired-in-queue"][1])}
         for caller in CALLERS:
             with self.subTest(caller=caller), mock.patch.dict(plan.QUEUED, short), \
-                    mock.patch.object(cases, "SOON_S", 0.1), mock.patch.object(LoggingBackend, "close"):
+                    mock.patch.object(cases, "SOON_S", 0.2), mock.patch.object(LoggingBackend, "close"):
                 found = self.rehearse(caller, cases.queued).judged()
                 self.assertEqual({("core-queues", name): {"connections"} for name in plan.QUEUED},
                                  {name: {code for code, _ in codes} for name, codes in found.items()})
+
+    def test_a_slot_that_comes_back_before_the_connection_stops_the_run(self):
+        """Only the client knows when it closed a connection, so the driver looks at that before the slot passes on."""
+        for caller in CALLERS:
+            with self.subTest(caller=caller), mock.patch.dict(plan.QUEUED, {"expired-in-queue": (0.1, ("TIMEOUT", "READ_QUEUE"))}), \
+                    mock.patch.object(cases, "SOON_S", 0.05), \
+                    mock.patch.object(LoggingBackend, "close", lambda backend: time.sleep(0.4)), \
+                    self.assertRaisesRegex(RuntimeError, "kept its connection"):
+                self.rehearse(caller, cases.queued)
+
+    def test_an_error_of_a_queued_read_stops_the_run(self):
+        for caller in CALLERS:
+            with self.subTest(caller=caller), mock.patch.dict(plan.QUEUED, {"expired-in-queue": (0.1, ("TIMEOUT", "READ_QUEUE"))}), \
+                    mock.patch.object(Rehearsal, "beside", side_effect=RuntimeError("no answer")), \
+                    self.assertRaisesRegex(RuntimeError, "no answer"):
+                self.rehearse(caller, cases.queued)
 
     def test_the_driver_leaves_the_signal_as_it_was(self):
         previous = cases.signal.getsignal(cases.signal.SIGUSR1)

@@ -804,7 +804,8 @@ def queued_reads(client, label, case, read):
                 send(name)
         with gate._lock:
             go.set()
-            limit = time.monotonic() + 30
+            # The first read asks the server for other sessions before it ends.
+            limit = time.monotonic() + 3 * SOON_S
             while client.connections.open(label):
                 require(time.monotonic() < limit, f"{case}: the first read kept its connection")
                 time.sleep(0.001)

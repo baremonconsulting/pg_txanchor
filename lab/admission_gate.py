@@ -116,8 +116,8 @@ class AdmissionGate:
     def leave(self, name):
         """Release the slot of a request that came with enter()."""
         with self._lock:
-            ticket = next((ticket for ticket in self._tickets if ticket.name == name and
-                           ticket.status == "admitted" and not ticket.gone), None)
+            ticket = next((ticket for ticket in self._tickets
+                           if ticket.name == name and ticket.status == "admitted"), None)
             if ticket is None:
                 raise RuntimeError(f"{name} left the gate without a slot")
             ticket.gone = True

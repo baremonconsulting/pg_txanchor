@@ -154,6 +154,15 @@ class GateTests(unittest.TestCase):
         self.assertEqual("expired", requests.status("r1"))
         self.assertEqual(dict(event="expire", request="r1", active=1, queued=0, t=deadline), gate.events[-1])
 
+    def test_who_takes_an_expired_request_out_wakes_it(self):
+        gate, requests = self.gate()
+        gate.enter(FAR, "holder")
+        with mock.patch.object(gates, "LOOK_S", 60):
+            requests.wait("r1", self.clock.now + 30)
+            self.clock.now += 30
+            gate.settle()
+            self.assertEqual("expired", requests.status("r1"))
+
     def test_the_slot_skips_expired_requests_and_goes_to_the_oldest_that_has_time(self):
         gate, requests = self.gate(queue_limit=6)
         gate.enter(FAR, "holder")
@@ -232,13 +241,17 @@ class GateTests(unittest.TestCase):
 
     def test_only_who_holds_a_slot_can_give_it_back(self):
         """A second return would free the slot of another request."""
-        gate, _ = self.gate(limit=2)
+        gate, requests = self.gate()
         gate.enter(FAR, "r1")
-        gate.enter(FAR, "r2")
-        gate.leave("r1")
-        for name in ("r1", "nobody"):
+        requests.wait("r2", FAR)
+        for name in ("r2", "nobody"):
             with self.subTest(name=name), self.assertRaises(RuntimeError):
                 gate.leave(name)
+        self.assertEqual((1, 1), gate.state())
+        gate.leave("r1")
+        self.assertEqual("admitted", requests.status("r2"))
+        with self.assertRaises(RuntimeError):
+            gate.leave("r1")
         self.assertEqual((1, 0), gate.state())
 
     def interrupted(self, gate, name, deadline=FAR, *, meanwhile=lambda: None, by_name=False):
@@ -353,6 +366,25 @@ class GateTests(unittest.TestCase):
                     self.assertEqual("admitted", requests.status("r2"))
                     gate.leave("r2")
                 self.assertEqual((0, 0), gate.state())
+
+    def test_a_request_that_ends_in_the_middle_of_a_look(self):
+        """Its thread marks the ticket without the lock.  A request that waits has no slot to give back."""
+        class Ending(gates.Ticket):
+            asked = 0
+            gone = property(lambda ticket: ticket._asked() > 1, lambda ticket, value: None)
+
+            def _asked(self):
+                self.asked += 1
+                return self.asked
+
+        gate, _ = self.gate()
+        self.held(gate, "holder")
+        with gate._lock:
+            self.assertTrue(gate._arrive(Ending("r1", FAR)))
+        gate.settle()
+        self.assertEqual((1, 1), gate.state())
+        gate.settle()
+        self.assertEqual([("admit", "holder"), ("enqueue", "r1"), ("withdraw", "r1")], self.names(gate))
 
     def test_the_next_look_completes_an_interrupted_one(self):
         """One of two slots is free again, and four requests wait: one has no time left, one is gone, two are valid."""

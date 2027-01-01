@@ -1097,23 +1097,30 @@ class ReaderQueue(unittest.TestCase):
                 self.assertEqual(self.judged(self.row("expired-in-queue"), node=node), {"connections", "broken-chain"})
 
     def test_a_refusal_does_not_wait_for_a_slot(self):
-        for request in ("reserve-left", "nothing-left", "one-too-many"):
-            with self.subTest(request):
-                self.assertEqual(self.judged(self.changed("expired-in-queue", request, returned=2.08)), {"late"})
-        for request in ("free-slot-reserve-left", "free-slot-nothing-left"):
-            with self.subTest(request):
-                read, = (read for read in self.row("expired-in-queue")["reads"] if read["request"] == request)
-                late = read["arrived"] + plan.REFUSED_SECONDS + 0.01
-                self.assertEqual(self.judged(self.changed("expired-in-queue", request, returned=late)), {"late"})
+        name = "expired-in-queue"
+        refused = ("reserve-left", "nothing-left", "one-too-many")
+        for request in (*refused, "free-slot-reserve-left", "free-slot-nothing-left"):
+            arrived, = (read["arrived"] for read in self.row(name)["reads"] if read["request"] == request)
+            for seconds, found in ((plan.REFUSED_SECONDS - 0.01, set()), (plan.REFUSED_SECONDS + 0.01, {"late"})):
+                with self.subTest(request=request, seconds=seconds):
+                    self.assertEqual(self.judged(self.changed(name, request, returned=arrived + seconds)), found)
+        # It had its answer when the slot came back, however soon that was.
+        name, self.PASSED = "interrupted-in-queue", 0.2
+        passed, = (event["t"] for event in self.row(name)["events"] if event.get("released") == 1)
+        for request in refused:
+            with self.subTest(request=request, passed=passed):
+                self.assertEqual(self.judged(self.changed(name, request, returned=passed)), {"late"})
 
     def test_the_times_of_the_driver_and_of_the_gate_agree(self):
         for name in plan.QUEUED:
             for place, read in enumerate(self.row(name)["reads"], 1):
                 own = [event["t"] for event in self.row(name)["events"]
                        if place in (event["request"], event.get("released"))]
-                for change in (dict(arrived=min(own) + 0.001), dict(returned=max(own) - 0.001)):
+                for change, found in ((dict(arrived=min(own)), set()), (dict(returned=max(own)), set()),
+                                      (dict(arrived=min(own) + 0.001), {"other-times"}),
+                                      (dict(returned=max(own) - 0.001), {"other-times"})):
                     with self.subTest(name=name, request=read["request"], change=change):
-                        self.assertEqual(self.judged(self.changed(name, read["request"], **change)), {"other-times"})
+                        self.assertEqual(self.judged(self.changed(name, read["request"], **change)), found)
             # They came one after another.
             row = self.row(name)
             row["reads"][3]["arrived"] = row["reads"][1]["arrived"] - 0.001

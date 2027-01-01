@@ -73,7 +73,8 @@ class GateTests(unittest.TestCase):
             for limit in (1, None):
                 with self.subTest(deadline=deadline, limit=limit):
                     gate, _ = self.gate(limit, 4 if limit else 0)
-                    self.assertEqual(("late", 0.0), (gate.enter(deadline, "r1").status, gate.enter(deadline, "r2").queued_s))
+                    admissions = [gate.enter(deadline, name) for name in ("r1", "r2")]
+                    self.assertEqual([("late", 0.0)] * 2, [(each.status, each.queued_s) for each in admissions])
                     self.assertEqual((0, 0), gate.state())
                     self.assertEqual([("late", "r1"), ("late", "r2")], self.names(gate))
                     self.assertEqual("admitted", gate.enter(self.clock.now + 0.001, "r3").status)

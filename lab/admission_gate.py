@@ -31,6 +31,8 @@ import threading
 import time
 from dataclasses import dataclass
 
+# How often a request that waits looks by itself.  Every look goes through all requests at the gate, so the cost grows
+# with the square of their number.  It does not show with the 24 that the reference client allows by default.
 LOOK_S = 1.0
 
 
@@ -73,6 +75,8 @@ class AdmissionGate:
         self.events = [] if record else None
 
     def state(self):
+        """How many slots are taken and how many requests wait, as the gate has noted it.  A request that ended a moment
+        ago counts until somebody comes to the gate."""
         with self._lock:
             return self._counts()
 
@@ -184,7 +188,8 @@ class AdmissionGate:
         if not queued or active >= self.limit:
             return False
         ticket = next(ticket for ticket in self._tickets if ticket.status is None)
+        # No exception comes between these two, and no later look would wake the request.
         ticket.status = "admitted"
-        self._log("handoff", ticket.name, now, **details)
         ticket.wake.release()
+        self._log("handoff", ticket.name, now, **details)
         return True

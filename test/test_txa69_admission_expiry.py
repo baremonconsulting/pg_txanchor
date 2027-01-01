@@ -403,6 +403,8 @@ class GateTests(unittest.TestCase):
             first.gone = waiting[1].gone = True
             stopped = sb.interrupted(gate.settle, step, gates)
             with self.subTest(step=step):
+                # Who has the slot runs on at once.  Nobody else would wake it.
+                self.assertFalse(waiting[2].status is not None and waiting[2].wake.locked())
                 gate.settle()
                 self.assertEqual((2, 1), gate.state())
                 self.assertEqual(["expired", None, "admitted", None], [ticket.status for ticket in waiting])
